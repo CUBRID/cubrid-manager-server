@@ -17,8 +17,8 @@
  */
 
 /*
-*  cm_server.autoupdate.cpp
-*/
+ *  cm_server.autoupdate.cpp
+ */
 
 #include "cm_server_autoupdate.h"
 #include "cm_compress.h"

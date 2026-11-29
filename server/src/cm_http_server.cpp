@@ -17,8 +17,8 @@
  */
 
 /*
-*  cm_http_server.cpp -
-*/
+ *  cm_http_server.cpp -
+ */
 
 #include <event2/http.h>
 #include <event2/buffer.h>

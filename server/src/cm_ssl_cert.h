@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_ssl_cert.h - the TLS certificate and private key of the manager server
  *

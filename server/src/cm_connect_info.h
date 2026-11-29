@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_connect_info.h -
  */

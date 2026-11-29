@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_auto_task.cpp -
  */

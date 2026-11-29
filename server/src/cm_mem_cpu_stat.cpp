@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_mem_cpu_stat.cpp - CMS-native ports of CUBRID engine's
  * cm_common/cm_mem_cpu_stat.c cm_get_db_exec_stat ()/cm_get_host_disk_partition_stat ()

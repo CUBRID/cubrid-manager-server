@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_text_encryption.h -
  */

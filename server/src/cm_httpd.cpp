@@ -17,8 +17,8 @@
  */
 
 /*
-*  cm_httpd.cpp
-*/
+ *  cm_httpd.cpp
+ */
 
 #include <ctype.h>
 #include <stdio.h>

@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_server_util.h -
  */

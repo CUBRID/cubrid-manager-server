@@ -16,7 +16,6 @@
  *
  */
 
-
 /*
  * cm_server_status.cpp - cmd_cms_server_status () and the handful of
  * helpers it alone needs.

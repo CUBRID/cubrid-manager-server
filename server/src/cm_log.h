@@ -16,7 +16,6 @@
  *
  */
 
-
 #ifndef __CM_LOG__H__
 #define __CM_LOG__H__
 #include <signal.h>
