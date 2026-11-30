@@ -21,7 +21,7 @@ Permissions required to run this task: one of DBC, DBO, JOB
 | --- | --- |
 | onoff | 1 to send the mail report, 0 not to |
 | smtp_server | SMTP server, `host[:port]` like `smtp_server` of `cm.conf`: a host name or an IPv4 address, or an IPv6 address in `[]`; port 1 to 65535, 25 when left out. Release builds take no port but 25, so that `automail` cannot be pointed at other ports; debug builds take any (for tests). A value in another form fails every mail of the run, without connecting, and is logged |
-| sender | sender address, `user@host` or `name <user@host>` |
+| sender | sender address, `user@host` or `name <user@host>`; a local address without `@` (`root`) is also taken. The receivers of `mail_report` take the same forms |
 | username | SMTP user name; empty for no authentication |
 | password | SMTP password (see below) |
 | authtype | 1: AUTH LOGIN, 2: AUTH PLAIN (default) |

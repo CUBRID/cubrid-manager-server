@@ -20,7 +20,7 @@
   "jobconf": [
    {
     "dbname": "demodb",
-    "receiver": "dba@example.com",
+    "receiver": "root",
     "url_prefix": "http://localhost:8001",
     "period_type": 0,
     "log_type": 0,
@@ -34,11 +34,13 @@
   "token": "",
   "test_expect": "success",
   "test_value": {
+   "response.receiver": "root",
    "response.message": "Mail sent."
   },
   "test_smtp_connections": 1,
   "test_smtp_mail": [
-   "X-Fake-Auth: cmsreport:login-secret-pw"
+   "X-Fake-Auth: cmsreport:login-secret-pw",
+   "To: root"
   ],
   "test_build": "debug"
  }

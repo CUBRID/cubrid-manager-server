@@ -20,6 +20,8 @@ sendmail_request_server_ignored,success
 sendmail_auth,success
 sendmail_html_utf8,success
 sendmail_no_account,success
+// a local address without '@', for a local mail server, as jwSMTP allowed
+sendmail_local_receiver,success
 // refused before connecting
 sendmail_bad_receiver,failure
 sendmail_missing_receiver,failure

@@ -809,6 +809,7 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `sendmail_auth` | `127.0.0.1:25251` | AUTH PLAIN (`authtype` 2)과 AUTH LOGIN (1)으로 성공. 응답에 비밀번호가 없음 |
 | `sendmail_html_utf8` | `127.0.0.1:25251` | 한글 제목과 HTML 본문 (`body_type` 1)으로 성공 |
 | `sendmail_no_account` | `127.0.0.1:25251` | `username`, `password` 없이 성공 (인증 없음) |
+| `sendmail_local_receiver` | `127.0.0.1:25251` | `@` 없는 로컬 주소 (`root`)로 성공. 받은 메일에 `To: root`. jwSMTP와 같은 동작 |
 | `sendmail_bad_receiver` | `127.0.0.1:25251` | CR/LF가 든 수신자: `Failed to send mail.`, 연결 0 |
 | `sendmail_missing_receiver` | `127.0.0.1:25251` | `receiver` 없음: `Parameter(receiver) missing`, 연결 0 |
 | `sendmail_rejected` | `127.0.0.1:25252` | `Failed to send mail.`, 응답에 `554`가 없음, 연결 1 |
@@ -816,7 +817,7 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `sendmail_refused` | `127.0.0.1:25254` | `Failed to send mail.`, 연결 0 |
 | `sendmail_unresolved` | `no-such-host.invalid:25251` | `Failed to send mail.`, 연결 0 |
 | `automail_sent` | (`mail_config.smtp_server`: `127.0.0.1:25251`) | debug 빌드만. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
-| `automail_auth_login` | (`localhost:25251`) | debug 빌드만. AUTH LOGIN (`authtype` 1)으로 `Mail sent.`, 로그인 확인 |
+| `automail_auth_login` | (`localhost:25251`) | debug 빌드만. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
 | `automail_failed` | (`127.0.0.1:25252`, `127.0.0.1:25254`, `bad_host:25251`) | 거부, 연결 거부 (debug 빌드만), 잘못된 형식 (두 빌드) 모두 수신자별 `Failed to send mail.`. 응답에 원인 (`554`, `refused`, `smtp_server`)이 없음. 잘못된 형식은 연결 0 |
 | `automail_release_port` | (`127.0.0.1:25251`) | release 빌드만: 25가 아닌 포트를 받지 않아 `Failed to send mail.`, 연결 0, 응답에 원인이 없음. debug 빌드에서는 건너뜀 |
 | `automail_off` | (`onoff` 0) | 보내지 않음, 연결 0. `mail_report`를 비워 세트가 남긴 설정을 정리 |

@@ -32,7 +32,7 @@ Permissions required to run this task: one of DBC, DBO, MON (debug builds only)
 | task | task name |
 | token | token returned by login |
 | sender | sender address, `user@host` or `name <user@host>` |
-| receiver | receiver address, in the same form |
+| receiver | receiver address, in the same form. A local address without `@` (`root`) is sent as it is, for a local mail server |
 | username | SMTP user name. Optional; without it, or empty, no authentication |
 | password | SMTP password. Optional |
 | authtype | 1: AUTH LOGIN, 2: AUTH PLAIN. Optional, default 2 |

@@ -339,11 +339,13 @@ smtp_base64_encode (const std::string &data)
 
 /*
  * smtp_mailbox_address () - the address of a mailbox written as
- *   "user@host" or "name <user@host>".
+ *   "user@host" or "name <user@host>". A local address without '@' ("root")
+ *   is taken too, as jwSMTP did: a local mail server delivers it.
  *
- *   return: true if mailbox is one of these forms: the address has no space,
- *           '<', '>' or line break, and has a non-empty part on both sides
- *           of its last '@'. false otherwise, with address set to "".
+ *   return: true if mailbox is one of these forms: the address is not empty,
+ *           has no space, '<', '>' or line break, and, when it has '@', a
+ *           non-empty part on both sides of its last '@'. false otherwise,
+ *           with address set to "".
  *   mailbox(in): the mailbox
  *   address(out): the address, without the name and the angle brackets
  */
@@ -379,12 +381,12 @@ smtp_mailbox_address (const std::string &mailbox, std::string &address)
       text = text.substr (lt + 1, gt - lt - 1);
     }
 
-  if (text.find_first_of (" \t<>") != std::string::npos)
+  if (text.empty () || text.find_first_of (" \t<>") != std::string::npos)
     {
       return false;
     }
   at = text.rfind ('@');
-  if (at == std::string::npos || at == 0 || at == text.size () - 1)
+  if (at != std::string::npos && (at == 0 || at == text.size () - 1))
     {
       return false;
     }

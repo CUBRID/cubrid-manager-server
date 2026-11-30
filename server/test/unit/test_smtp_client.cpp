@@ -396,11 +396,12 @@ test_mailbox (void)
   {
     {"a@b", "a@b"}, {"  user@example.com\t", "user@example.com"},
     {"CMS <from@example.com>", "from@example.com"}, {"<x@y>", "x@y"},
-    {"\"Name, Jr\" <a.b+c@sub.example.com>", "a.b+c@sub.example.com"}
+    {"\"Name, Jr\" <a.b+c@sub.example.com>", "a.b+c@sub.example.com"},
+    {"root", "root"}, {"Admin <root>", "root"}
   };
   const char *invalid[] =
   {
-    "", "   ", "a", "@b", "a@", "a b@c", "<>", "Name <a@b", "Name <a@b> x", "Name a@b>",
+    "", "   ", "@b", "a@", "a b@c", "<>", "Name <>", "a b", "Name <a@b", "Name <a@b> x", "Name a@b>",
     "a@b\r\nRCPT TO:<x@y>", "a@b\n", "<a@b>\r"
   };
   std::string address;
