@@ -498,7 +498,8 @@ smtp_subject_header (const std::string &subject)
  *   other characters an atom may have; otherwise, as with "Kim, Minho" or
  *   "a;b", it is written as a quoted-string, '"' and '\' escaped, so that a
  *   receiver does not read it as more addresses. A name already in quotes is
- *   quoted again from what is between them. A name that is not printable
+ *   read as a quoted-string (its escapes undone) and quoted again, so that a
+ *   valid one is written as it was. A name that is not printable
  *   ASCII (another language) is left out: only "<user@host>" is written.
  */
 static std::string
@@ -529,7 +530,17 @@ smtp_mailbox_header (const char *name, const std::string &mailbox, const std::st
 
   if (display.size () >= 2 && display[0] == '"' && display[display.size () - 1] == '"')
     {
-      display = display.substr (1, display.size () - 2);
+      std::string inner = display.substr (1, display.size () - 2);
+
+      display.clear ();
+      for (size_t i = 0; i < inner.size (); ++i)
+	{
+	  if (inner[i] == '\\' && i + 1 < inner.size ())
+	    {
+	      ++i;		/* a quoted-pair: the character after the backslash */
+	    }
+	  display += inner[i];
+	}
     }
   else if (display.find_first_of (specials) == std::string::npos)
     {
