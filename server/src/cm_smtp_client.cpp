@@ -1179,16 +1179,23 @@ smtp_send_result_name (T_SMTP_SEND_RESULT result)
 }
 
 /*
- * smtp_is_host_name () - whether text is a host name: labels of letters,
+ * smtp_is_host_name () - whether name is a host name: labels of letters,
  *   digits and '-' (not first or last), 1 to 63 characters each, separated
- *   by single dots, at most 253 characters in all. A name of digits and
- *   dots only must be an IPv4 address instead.
+ *   by single dots, at most 253 characters in all. One dot at the end (a
+ *   fully qualified name, "smtp.example.com.") is taken, as getaddrinfo ()
+ *   takes it and settings written for jwSMTP may have it. A name of digits
+ *   and dots only must be an IPv4 address instead.
  */
 static bool
-smtp_is_host_name (const std::string &text)
+smtp_is_host_name (const std::string &name)
 {
+  std::string text = name;
   size_t label_len = 0;
 
+  if (text.size () > 1 && text[text.size () - 1] == '.')
+    {
+      text.erase (text.size () - 1);
+    }
   if (text.empty () || text.size () > 253)
     {
       return false;

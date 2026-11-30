@@ -451,7 +451,10 @@ test_server_address (void)
     {"[::1]", "::1", 25},
     {"[2001:db8::25]:587", "2001:db8::25", 587},
     {"[::ffff:192.0.2.1]:25", "::ffff:192.0.2.1", 25},
-    {"a", "a", 25}
+    {"a", "a", 25},
+    {"smtp.example.com.", "smtp.example.com.", 25},
+    {"smtp.example.com.:587", "smtp.example.com.", 587},
+    {"localhost.", "localhost.", 25}
   };
   struct
   {
@@ -476,7 +479,9 @@ test_server_address (void)
     {"smtp-.example.com", SMTP_ADDRESS_BAD_HOST},
     {"smtp..example.com", SMTP_ADDRESS_BAD_HOST},
     {".example.com", SMTP_ADDRESS_BAD_HOST},
-    {"example.com.", SMTP_ADDRESS_BAD_HOST},
+    {"example.com..", SMTP_ADDRESS_BAD_HOST},
+    {".", SMTP_ADDRESS_BAD_HOST},
+    {"192.168.0.1.", SMTP_ADDRESS_BAD_HOST},
     {"999.1.1.1", SMTP_ADDRESS_BAD_HOST},
     {"192.168.0", SMTP_ADDRESS_BAD_HOST},
     {"http://smtp.example.com", SMTP_ADDRESS_BAD_PORT},
@@ -516,6 +521,8 @@ test_server_address (void)
   check (longest.size () == 253 && smtp_parse_server_address (longest + ":25", host, port) == SMTP_ADDRESS_OK,
 	 "host name of 253 characters");
   check (smtp_parse_server_address (longest + "d", host, port) == SMTP_ADDRESS_BAD_HOST, "host name of 254 characters");
+  check (smtp_parse_server_address (longest + ".", host, port) == SMTP_ADDRESS_OK,
+	 "host name of 253 characters and the dot at the end");
   check (smtp_parse_server_address (std::string (64, 'a') + ".com", host, port) == SMTP_ADDRESS_BAD_HOST,
 	 "label of 64 characters");
 }
