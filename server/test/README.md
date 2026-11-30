@@ -818,7 +818,8 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `sendmail_unresolved` | `no-such-host.invalid:25251` | `Failed to send mail.`, 연결 0 |
 | `automail_sent` | (`mail_config.smtp_server`: `127.0.0.1:25251`) | debug 빌드만. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
 | `automail_auth_login` | (`localhost:25251`) | debug 빌드만. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
-| `automail_failed` | (`127.0.0.1:25252`, `127.0.0.1:25254`, `bad!host:25251`) | 거부, 연결 거부 (debug 빌드만), 잘못된 형식 (두 빌드) 모두 수신자별 `Failed to send mail.`. 응답에 원인 (`554`, `refused`, `smtp_server`)이 없음. 잘못된 형식은 연결 0 |
+| `automail_failed` | (`127.0.0.1:25252`, `127.0.0.1:25254`) | debug 빌드만. 거부와 연결 거부 모두 수신자별 `Failed to send mail.`. 응답에 원인 (`554`, `refused`)이 없음 |
+| `automail_config_check` | (`setautojobconf` 로 저장) | 두 빌드. `smtp_server` 가 잘못된 형식 (`bad!host:25251`, `[::1]:70000`)이거나 문자열이 아니면 저장을 거부하고 (`invalid smtp_server of mail_config`), 저장된 값은 그대로임 (`getautojobconf`). 빈 값은 받음 |
 | `automail_release_port` | (`127.0.0.1:25251`) | release 빌드만: 25가 아닌 포트를 받지 않아 `Failed to send mail.`, 연결 0, 응답에 원인이 없음. debug 빌드에서는 건너뜀 |
 | `automail_off` | (`onoff` 0) | 보내지 않음, 연결 0. `mail_report`를 비워 세트가 남긴 설정을 정리 |
 
@@ -830,7 +831,7 @@ release 빌드에 대해 이 세트를 돌리면 모든 sendmail 요청이 `Unde
 `automail`을 호출한다. automail은 release 빌드에도 있지만, release 빌드는 `mail_config`의 25가 아닌 포트를
 받지 않는다. 그래서 가짜 서버로 보내는 automail 요청은 `"test_build": "debug"`이고 release 빌드에서는
 건너뛴다. release 빌드에서는 `automail_release_port`가 그 포트를 접속 없이 거부하는지 확인하고,
-잘못된 형식 (`automail_failed`의 `bad!host`)과 `automail_off`는 두 빌드 모두에서 실행한다.
+저장 시 형식 검사 (`automail_config_check`)와 `automail_off`는 두 빌드 모두에서 실행한다.
 
 실패 네 경우 (`rejected`, `timeout`, `refused`, `unresolved`)는 `status`와 `note`가 모두 같은지를
 `test_value`로 본다. 포트를 생략했을 때의 25는 root 권한이 필요해 이 세트로 확인하지 않고, 단위

@@ -554,6 +554,37 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     }
 
   /*
+   * smtp_server of mail_config is checked here as automail reads it
+   * (host[:port], see ext_exec_mail_report ()), so that a value automail
+   * could not use is refused when it is set rather than found in the log
+   * after the next run. An empty value, mail_config without a mail server,
+   * is taken as before. Which port a release build takes is checked by
+   * automail only.
+   */
+  if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("smtp_server"))
+    {
+      const Json::Value &smtp_server_value = request["jobconf"]["smtp_server"];
+      string smtp_host;
+      unsigned short smtp_port = SMTP_DEFAULT_PORT;
+      T_SMTP_ADDRESS_PARSE address_result;
+
+      if (!smtp_server_value.isString ())
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "smtp_server of mail_config must be a string");
+	}
+      if (!smtp_server_value.asString ().empty ())
+	{
+	  address_result = smtp_parse_server_address (smtp_server_value.asString (), smtp_host, smtp_port);
+	  if (address_result != SMTP_ADDRESS_OK)
+	    {
+	      string note = string ("invalid smtp_server of mail_config: ") + smtp_address_parse_name (address_result);
+
+	      return build_server_header (response, ERR_WITH_MSG, note.c_str ());
+	    }
+	}
+    }
+
+  /*
    * ext_set_auto_jobs () does its own internal read-modify-write of
    * autojobs.conf (load, set this one key, write the whole file back);
    * see the comment in ext_get_auto_start () above for why that needs

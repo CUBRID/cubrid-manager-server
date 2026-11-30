@@ -60,6 +60,9 @@ automail_sent,success
 automail_auth_login,success
 automail_failed,success
 automail_release_port,success
+// setautojobconf refuses a smtp_server automail could not use, and keeps
+// the stored one; an empty one is taken
+automail_config_check,success
 automail_off,success
 
 // leave cm.conf as it was
