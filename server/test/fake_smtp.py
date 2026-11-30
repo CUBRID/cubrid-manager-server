@@ -31,9 +31,12 @@ case picks the behavior by the port it puts in cm.conf smtp_server:
 
 Only Python 3 standard library, as rocky81 (Python 3.6) has it.
 connections () counts the connections all servers accepted, so that a case
-can check that a request connected, or did not.
+can check that a request connected, or did not. mails () lists the mails the
+accepting server took, as text a case can search: the login of the session,
+the headers, and the body decoded from base64.
 """
 
+import base64
 import socket
 import socketserver
 import threading
@@ -49,6 +52,7 @@ SILENT_HOLD_SEC = 40
 
 _lock = threading.Lock()
 _connections = 0
+_mails = []
 _servers = []
 _ipv6 = False
 
@@ -65,6 +69,48 @@ def connections():
     """The number of connections the fake servers accepted so far."""
     with _lock:
         return _connections
+
+
+def mails():
+    """The mails the accepting server took so far, oldest first.
+
+    Each is one text: "X-Fake-Auth: <user>:<password>" when the session
+    logged in, then the headers as sent, an empty line and the body, decoded
+    when it was sent in base64.
+    """
+    with _lock:
+        return list(_mails)
+
+
+def _record_mail(auth, lines):
+    text = []
+    if auth is not None:
+        text.append("X-Fake-Auth: %s:%s" % auth)
+    try:
+        blank = lines.index("")
+    except ValueError:
+        blank = len(lines)
+    headers, body = lines[:blank], lines[blank + 1:]
+    text.extend(headers)
+    text.append("")
+    if any(h.lower().replace(" ", "") == "content-transfer-encoding:base64"
+           for h in headers):
+        try:
+            text.append(base64.b64decode("".join(body)).decode("utf-8",
+                                                               "replace"))
+        except ValueError:
+            text.append("(body is not base64)")
+    else:
+        text.extend(body)
+    with _lock:
+        _mails.append("\n".join(text))
+
+
+def _b64_text(data):
+    try:
+        return base64.b64decode(data).decode("utf-8", "replace")
+    except ValueError:
+        return "(not base64)"
 
 
 def _count_connection():
@@ -109,6 +155,7 @@ class _Handler(socketserver.StreamRequestHandler):
             pass
 
     def converse(self):
+        auth = None
         self.send("220 fake.smtp.test ESMTP\r\n")
         while True:
             line = self.read_line()
@@ -119,24 +166,34 @@ class _Handler(socketserver.StreamRequestHandler):
                 self.send("250-fake.smtp.test\r\n250 AUTH LOGIN PLAIN\r\n")
             elif verb == "AUTH" and line.upper().startswith("AUTH LOGIN"):
                 self.send("334 VXNlcm5hbWU6\r\n")
-                if self.read_line() is None:
+                user = self.read_line()
+                if user is None:
                     return
                 self.send("334 UGFzc3dvcmQ6\r\n")
-                if self.read_line() is None:
+                password = self.read_line()
+                if password is None:
                     return
+                auth = (_b64_text(user), _b64_text(password))
                 self.send("235 2.7.0 accepted\r\n")
             elif verb == "AUTH":
+                # AUTH PLAIN <base64 of "\0user\0password">
+                parts = _b64_text(line.split(" ", 2)[-1]).split("\0")
+                if len(parts) == 3:
+                    auth = (parts[1], parts[2])
                 self.send("235 2.7.0 accepted\r\n")
             elif verb in ("MAIL", "RCPT", "RSET", "NOOP"):
                 self.send("250 ok\r\n")
             elif verb == "DATA":
                 self.send("354 end with .\r\n")
+                lines = []
                 while True:
                     data = self.read_line()
                     if data is None:
                         return
                     if data == ".":
                         break
+                    lines.append(data[1:] if data.startswith("..") else data)
+                _record_mail(auth, lines)
                 self.send("250 2.0.0 queued\r\n")
             elif verb == "QUIT":
                 self.send("221 bye\r\n")

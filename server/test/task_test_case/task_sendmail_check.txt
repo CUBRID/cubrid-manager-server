@@ -48,5 +48,14 @@ sendmail_unset,failure
 cm_conf smtp_server=bad_host:25251
 sendmail_unset,failure
 
+// automail, the only mail of release builds: through smtp_server of
+// mail_config in autojobs.conf, host[:port] (25 without a port). Not debug
+// only, so these run against release builds as well. The last case leaves
+// mail_config off and mail_report empty.
+automail_sent,success
+automail_auth_login,success
+automail_failed,success
+automail_off,success
+
 // leave cm.conf as it was
 cm_conf smtp_server

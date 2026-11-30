@@ -20,7 +20,7 @@ Permissions required to run this task: one of DBC, DBO, JOB
 | **Key** | **Description** |
 | --- | --- |
 | onoff | 1 to send the mail report, 0 not to |
-| smtp_server | host name or IP address of the SMTP server; the port is always 25 |
+| smtp_server | SMTP server, `host[:port]` like `smtp_server` of `cm.conf`: a host name or an IPv4 address, or an IPv6 address in `[]`; port 1 to 65535, 25 when left out. A value in another form fails every mail of the run, without connecting, and is logged |
 | sender | sender address, `user@host` or `name <user@host>` |
 | username | SMTP user name; empty for no authentication |
 | password | SMTP password (see below) |

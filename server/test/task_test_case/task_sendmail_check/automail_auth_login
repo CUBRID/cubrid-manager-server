@@ -1,0 +1,44 @@
+[
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "localhost:25251",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "login-secret-pw",
+   "authtype": 1
+  },
+  "test_expect": "success"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [
+   {
+    "dbname": "demodb",
+    "receiver": "dba@example.com",
+    "url_prefix": "http://localhost:8001",
+    "period_type": 0,
+    "log_type": 0,
+    "next_exec": "2000/01/01 00:00:00"
+   }
+  ],
+  "test_expect": "success"
+ },
+ {
+  "task": "automail",
+  "token": "",
+  "test_expect": "success",
+  "test_value": {
+   "response.message": "Mail sent."
+  },
+  "test_smtp_connections": 1,
+  "test_smtp_mail": [
+   "X-Fake-Auth: cmsreport:login-secret-pw"
+  ]
+ }
+]

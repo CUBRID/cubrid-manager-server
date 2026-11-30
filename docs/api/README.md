@@ -136,7 +136,7 @@ smtp_server=smtp.example.com:587
 - There is no default: when `smtp_server` is not set, `sendmail` fails. A value in another form is written to the error log at startup and taken as not set; CMS still starts.
 - The value is read at startup; restart CMS to change it.
 - `sendmail` is built only in debug builds. A release build ignores `smtp_server` and writes that to the log at startup.
-- The automatic mail report (`automail`) does not use it: it sends through `smtp_server` of `mail_config` in `autojobs.conf` (see [setautojobconf](setautojobconf.md)).
+- The automatic mail report (`automail`) does not use it: it sends through `smtp_server` of `mail_config` in `autojobs.conf`, in the same `host[:port]` form (see [setautojobconf](setautojobconf.md)).
 
 ### Reserved keys
 
