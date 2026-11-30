@@ -491,18 +491,60 @@ smtp_subject_header (const std::string &subject)
 }
 
 /*
- * smtp_mailbox_header () - a From or To header. The mailbox is written as
- *   it is if it is printable ASCII; otherwise (a name in another language)
- *   only its address is written.
+ * smtp_mailbox_header () - a From or To header (RFC 5322) of a mailbox.
+ *
+ *   "user@host" is written as it is. For "name <user@host>" the display name
+ *   is written as it is when it is only letters, digits, spaces and the
+ *   other characters an atom may have; otherwise, as with "Kim, Minho" or
+ *   "a;b", it is written as a quoted-string, '"' and '\' escaped, so that a
+ *   receiver does not read it as more addresses. A name already in quotes is
+ *   quoted again from what is between them. A name that is not printable
+ *   ASCII (another language) is left out: only "<user@host>" is written.
  */
 static std::string
 smtp_mailbox_header (const char *name, const std::string &mailbox, const std::string &address)
 {
-  if (smtp_is_printable_ascii (mailbox))
+  /* the specials of RFC 5322, which an atom cannot have */
+  const char *specials = "()<>[]:;@\\,.\"";
+  std::string header = std::string (name) + ": ";
+  std::string display, quoted;
+  size_t lt = mailbox.find ('<');
+  size_t first, last;
+
+  if (lt == std::string::npos)
     {
-      return std::string (name) + ": " + mailbox + "\r\n";
+      return header + address + "\r\n";
     }
-  return std::string (name) + ": <" + address + ">\r\n";
+
+  first = mailbox.find_first_not_of (" \t");
+  last = mailbox.find_last_not_of (" \t", lt == 0 ? 0 : lt - 1);
+  if (first < lt && last != std::string::npos && last >= first)
+    {
+      display = mailbox.substr (first, last - first + 1);
+    }
+  if (display.empty () || !smtp_is_printable_ascii (display))
+    {
+      return header + "<" + address + ">\r\n";
+    }
+
+  if (display.size () >= 2 && display[0] == '"' && display[display.size () - 1] == '"')
+    {
+      display = display.substr (1, display.size () - 2);
+    }
+  else if (display.find_first_of (specials) == std::string::npos)
+    {
+      return header + display + " <" + address + ">\r\n";
+    }
+
+  for (size_t i = 0; i < display.size (); ++i)
+    {
+      if (display[i] == '"' || display[i] == '\\')
+	{
+	  quoted += '\\';
+	}
+      quoted += display[i];
+    }
+  return header + "\"" + quoted + "\" <" + address + ">\r\n";
 }
 
 /*

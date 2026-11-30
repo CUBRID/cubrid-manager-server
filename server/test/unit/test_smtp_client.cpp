@@ -637,6 +637,29 @@ test_message (void)
   mail.sender = "\xea\xb4\x80\xeb\xa6\xac\xec\x9e\x90 <from@example.com>";
   smtp_build_message (mail, 0, message);
   check (header_of (message, "From") == "From: <from@example.com>", "non-ASCII name: From is the address");
+
+  /* display names with RFC 5322 specials are quoted, so they stay one address */
+  {
+    const char *names[][2] =
+    {
+      {"Kim, Minho <kim@example.com>", "From: \"Kim, Minho\" <kim@example.com>"},
+      {"a;b <x@example.com>", "From: \"a;b\" <x@example.com>"},
+      {"J. Smith <j@example.com>", "From: \"J. Smith\" <j@example.com>"},
+      {"\"Name, Jr\" <n@example.com>", "From: \"Name, Jr\" <n@example.com>"},
+      {"A \"B\" \\C <a@example.com>", "From: \"A \\\"B\\\" \\\\C\" <a@example.com>"},
+      {"  CMS Report   <r@example.com>", "From: CMS Report <r@example.com>"},
+      {"<only@example.com>", "From: <only@example.com>"},
+      {"Admin <root>", "From: Admin <root>"},
+      {"root", "From: root"}
+    };
+
+    for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); ++i)
+      {
+	mail.sender = names[i][0];
+	check (smtp_build_message (mail, 0, message) && header_of (message, "From") == names[i][1],
+	       std::string ("From of '") + names[i][0] + "': " + header_of (message, "From"));
+      }
+  }
 }
 
 /* run one session against a fake server */
