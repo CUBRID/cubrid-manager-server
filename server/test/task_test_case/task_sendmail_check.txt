@@ -54,7 +54,8 @@ sendmail_unset,failure
 // mail_config in autojobs.conf, host[:port] (25 without a port). Only debug
 // builds take a port other than 25, so the requests that send to a fake
 // server run only against debug builds ("test_build"), and
-// automail_release_port checks that a release build refuses the port. The
+// automail_release_port checks that setautojobconf of a release build
+// refuses the port. The
 // last case leaves mail_config off and mail_report empty.
 automail_sent,success
 automail_auth_login,success

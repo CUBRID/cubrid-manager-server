@@ -5,7 +5,7 @@
   "service": "mail_config",
   "jobconf": {
    "onoff": 0,
-   "smtp_server": "127.0.0.1:25251",
+   "smtp_server": "127.0.0.1",
    "sender": "CMS Report <cms@example.com>",
    "username": "cmsreport",
    "password": "report-secret-pw",

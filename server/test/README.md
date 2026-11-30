@@ -820,7 +820,7 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `automail_auth_login` | (`localhost:25251`) | debug 빌드만. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
 | `automail_failed` | (`127.0.0.1:25252`, `127.0.0.1:25254`) | debug 빌드만. 거부와 연결 거부 모두 수신자별 `Failed to send mail.`. 응답에 원인 (`554`, `refused`)이 없음 |
 | `automail_config_check` | (`setautojobconf` 로 저장) | 두 빌드. `smtp_server` 가 잘못된 형식 (`bad!host:25251`, `[::1]:70000`)이거나 문자열이 아니면 저장을 거부하고 (`invalid smtp_server of mail_config`), 저장된 값은 그대로임 (`getautojobconf`). 빈 값은 받음 |
-| `automail_release_port` | (`127.0.0.1:25251`) | release 빌드만: 25가 아닌 포트를 받지 않아 `Failed to send mail.`, 연결 0, 응답에 원인이 없음. debug 빌드에서는 건너뜀 |
+| `automail_release_port` | (`127.0.0.1:25251`) | release 빌드만: `setautojobconf` 가 25가 아닌 포트를 저장하지 않음 (`invalid smtp_server of mail_config: a port other than 25 ...`). debug 빌드에서는 건너뜀 |
 | `automail_off` | (`onoff` 0) | 보내지 않음, 연결 0. `mail_report`를 비워 세트가 남긴 설정을 정리 |
 
 `sendmail`은 디버그 빌드 전용이라 (CBRD-27830) sendmail 요청마다 `"test_debug_only": true`가 있다.
@@ -829,8 +829,9 @@ release 빌드에 대해 이 세트를 돌리면 모든 sendmail 요청이 `Unde
 
 `automail_*` 케이스는 `cm.conf`가 아니라 `setautojobconf`로 `mail_config`와 `mail_report`를 바꾸고
 `automail`을 호출한다. automail은 release 빌드에도 있지만, release 빌드는 `mail_config`의 25가 아닌 포트를
-받지 않는다. 그래서 가짜 서버로 보내는 automail 요청은 `"test_build": "debug"`이고 release 빌드에서는
-건너뛴다. release 빌드에서는 `automail_release_port`가 그 포트를 접속 없이 거부하는지 확인하고,
+받지 않는다 (`setautojobconf` 가 저장을 거부한다). 그래서 가짜 서버 포트를 `mail_config` 에 저장하는 요청과 그 서버로
+보내는 automail 요청은 `"test_build": "debug"`이고 release 빌드에서는 건너뛴다. 포트를 쓰지 않는 `automail_config_check` 와
+`automail_off` 는 `127.0.0.1` (25번)을 저장한다. release 빌드에서는 `automail_release_port`가 `setautojobconf` 에서 그 포트를 거부하는지 확인하고,
 저장 시 형식 검사 (`automail_config_check`)와 `automail_off`는 두 빌드 모두에서 실행한다.
 
 실패 네 경우 (`rejected`, `timeout`, `refused`, `unresolved`)는 `status`와 `note`가 모두 같은지를

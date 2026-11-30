@@ -537,6 +537,41 @@ ext_get_autojob_conf (Json::Value &request, Json::Value &response)
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
+/*
+ * mail_config_server_error () - what automail cannot use in smtp_server of
+ *   mail_config, or "" if nothing: setautojobconf refuses such a value, and
+ *   automail fails the mails of a run with one (a value written into
+ *   autojobs.conf by other means).
+ *
+ *   smtp_server is host[:port] like smtp_server of cm.conf, 25 without a
+ *   port. Release builds take no port but 25: whoever may set mail_config
+ *   could otherwise point automail at any port of any host the CMS host
+ *   reaches and tell from the answer whether it is open. Debug builds take
+ *   any port, so that the tests can use a fake SMTP server.
+ *
+ *   return: "" when the value can be used, otherwise why not
+ *   smtp_server(in): the value
+ *   host(out), port(out): the server, when the value can be used
+ */
+static string
+mail_config_server_error (const string &smtp_server, string &host, unsigned short &port)
+{
+  T_SMTP_ADDRESS_PARSE address_result;
+
+  address_result = smtp_parse_server_address (smtp_server, host, port);
+  if (address_result != SMTP_ADDRESS_OK)
+    {
+      return smtp_address_parse_name (address_result);
+    }
+#if defined (NDEBUG)
+  if (port != SMTP_DEFAULT_PORT)
+    {
+      return "a port other than 25 is taken only by debug builds";
+    }
+#endif
+  return "";
+}
+
 int
 ext_set_autojob_conf (Json::Value &request, Json::Value &response)
 {
@@ -554,19 +589,16 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     }
 
   /*
-   * smtp_server of mail_config is checked here as automail reads it
-   * (host[:port], see ext_exec_mail_report ()), so that a value automail
-   * could not use is refused when it is set rather than found in the log
-   * after the next run. An empty value, mail_config without a mail server,
-   * is taken as before. Which port a release build takes is checked by
-   * automail only.
+   * smtp_server of mail_config is checked here as automail checks it
+   * (mail_config_server_error ()), so that a value automail could not use is
+   * refused when it is set rather than found in the log after the next run.
+   * An empty value, mail_config without a mail server, is taken as before.
    */
   if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("smtp_server"))
     {
       const Json::Value &smtp_server_value = request["jobconf"]["smtp_server"];
-      string smtp_host;
+      string smtp_host, server_error;
       unsigned short smtp_port = SMTP_DEFAULT_PORT;
-      T_SMTP_ADDRESS_PARSE address_result;
 
       if (!smtp_server_value.isString ())
 	{
@@ -574,10 +606,10 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
 	}
       if (!smtp_server_value.asString ().empty ())
 	{
-	  address_result = smtp_parse_server_address (smtp_server_value.asString (), smtp_host, smtp_port);
-	  if (address_result != SMTP_ADDRESS_OK)
+	  server_error = mail_config_server_error (smtp_server_value.asString (), smtp_host, smtp_port);
+	  if (!server_error.empty ())
 	    {
-	      string note = string ("invalid smtp_server of mail_config: ") + smtp_address_parse_name (address_result);
+	      string note = "invalid smtp_server of mail_config: " + server_error;
 
 	      return build_server_header (response, ERR_WITH_MSG, note.c_str ());
 	    }
@@ -1138,7 +1170,6 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   string next_exec, prev_exec, mailhead, mailbody, userpasswd, receiver, detail;
   string smtp_host, smtp_server, address_error;
   unsigned short smtp_port = SMTP_DEFAULT_PORT;
-  T_SMTP_ADDRESS_PARSE address_result;
   char decrypted[PASSWD_LENGTH + 1];
   T_SMTP_SEND_RESULT send_result;
 
@@ -1171,27 +1202,12 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   mail_conf["password"] = decrypted;
 
   /*
-   * smtp_server of mail_config is host[:port] like smtp_server of cm.conf;
-   * without a port it is 25, as it always was. A value in another form
-   * fails every mail of this round without connecting.
-   *
-   * Release builds take no port but 25: whoever may set mail_config could
-   * otherwise point automail at any port of any host the CMS host reaches
-   * and tell from the answer whether it is open. Debug builds take any
-   * port, so that the tests can use a fake SMTP server.
+   * setautojobconf refuses a smtp_server automail cannot use, but a value
+   * written into autojobs.conf by other means is checked again here: one
+   * that cannot be used fails every mail of this run without connecting.
    */
   smtp_server = mail_conf_string (mail_conf, "smtp_server");
-  address_result = smtp_parse_server_address (smtp_server, smtp_host, smtp_port);
-  if (address_result != SMTP_ADDRESS_OK)
-    {
-      address_error = smtp_address_parse_name (address_result);
-    }
-#if defined (NDEBUG)
-  else if (smtp_port != SMTP_DEFAULT_PORT)
-    {
-      address_error = "a port other than 25 is taken only by debug builds";
-    }
-#endif
+  address_error = mail_config_server_error (smtp_server, smtp_host, smtp_port);
 
   cur_time = time (NULL);
   time_to_str (cur_time, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);

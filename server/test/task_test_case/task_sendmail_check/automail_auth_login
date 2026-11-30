@@ -11,7 +11,8 @@
    "password": "login-secret-pw",
    "authtype": 1
   },
-  "test_expect": "success"
+  "test_expect": "success",
+  "test_build": "debug"
  },
  {
   "task": "setautojobconf",

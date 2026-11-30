@@ -11,7 +11,8 @@
    "password": "report-secret-pw",
    "authtype": 2
   },
-  "test_expect": "success"
+  "test_expect": "success",
+  "test_build": "debug"
  },
  {
   "task": "setautojobconf",
@@ -53,7 +54,8 @@
    "password": "report-secret-pw",
    "authtype": 2
   },
-  "test_expect": "success"
+  "test_expect": "success",
+  "test_build": "debug"
  },
  {
   "task": "setautojobconf",
