@@ -38,7 +38,8 @@
    "response.message": "Failed to send mail."
   },
   "test_no_text": "554",
-  "test_smtp_connections": 1
+  "test_smtp_connections": 1,
+  "test_build": "debug"
  },
  {
   "task": "setautojobconf",
@@ -79,7 +80,8 @@
    "response.message": "Failed to send mail."
   },
   "test_no_text": "refused",
-  "test_smtp_connections": 0
+  "test_smtp_connections": 0,
+  "test_build": "debug"
  },
  {
   "task": "setautojobconf",

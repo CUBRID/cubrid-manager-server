@@ -39,6 +39,7 @@
   "test_smtp_connections": 1,
   "test_smtp_mail": [
    "X-Fake-Auth: cmsreport:login-secret-pw"
-  ]
+  ],
+  "test_build": "debug"
  }
 ]

@@ -48,13 +48,15 @@
    "Hi, This is timed log report.",
    "http://localhost:8001"
   ],
-  "test_no_text": "report-secret-pw"
+  "test_no_text": "report-secret-pw",
+  "test_build": "debug"
  },
  {
   "task": "automail",
   "token": "",
   "test_expect": "success",
   "test_no_key": "response",
-  "test_smtp_connections": 0
+  "test_smtp_connections": 0,
+  "test_build": "debug"
  }
 ]

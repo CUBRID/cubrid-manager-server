@@ -1105,7 +1105,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   time_t cur_time;
   char format_time[PATH_MAX], next_exec_time[PATH_MAX];
   string next_exec, prev_exec, mailhead, mailbody, userpasswd, receiver, detail;
-  string smtp_host, smtp_server;
+  string smtp_host, smtp_server, address_error;
   unsigned short smtp_port = SMTP_DEFAULT_PORT;
   T_SMTP_ADDRESS_PARSE address_result;
   char decrypted[PASSWD_LENGTH + 1];
@@ -1143,9 +1143,24 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
    * smtp_server of mail_config is host[:port] like smtp_server of cm.conf;
    * without a port it is 25, as it always was. A value in another form
    * fails every mail of this round without connecting.
+   *
+   * Release builds take no port but 25: whoever may set mail_config could
+   * otherwise point automail at any port of any host the CMS host reaches
+   * and tell from the answer whether it is open. Debug builds take any
+   * port, so that the tests can use a fake SMTP server.
    */
   smtp_server = mail_conf_string (mail_conf, "smtp_server");
   address_result = smtp_parse_server_address (smtp_server, smtp_host, smtp_port);
+  if (address_result != SMTP_ADDRESS_OK)
+    {
+      address_error = smtp_address_parse_name (address_result);
+    }
+#if defined (NDEBUG)
+  else if (smtp_port != SMTP_DEFAULT_PORT)
+    {
+      address_error = "a port other than 25 is taken only by debug builds";
+    }
+#endif
 
   cur_time = time (NULL);
   time_to_str (cur_time, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);
@@ -1197,7 +1212,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       mailbody += build_report_log (log_response);
 
       receiver = mailreport[i]["receiver"].isString () ? mailreport[i]["receiver"].asString () : "";
-      if (address_result == SMTP_ADDRESS_OK)
+      if (address_error.empty ())
 	{
 	  send_result = send_mail_by_conf (smtp_host, smtp_port, mail_conf, receiver, mailhead, mailbody,
 					   SMTP_BODY_HTML, detail);
@@ -1205,8 +1220,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       else
 	{
 	  send_result = SMTP_SEND_INVALID_ARGUMENT;
-	  detail = "smtp_server of mail_config (" + smtp_printable (smtp_server) + "): "
-		   + smtp_address_parse_name (address_result);
+	  detail = "smtp_server of mail_config (" + smtp_printable (smtp_server) + "): " + address_error;
 	}
       if (send_result != SMTP_SEND_OK)
 	{

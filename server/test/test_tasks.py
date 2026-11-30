@@ -497,6 +497,14 @@ helper_procs = []
 #                                  "X-Fake-Auth: <user>:<password>" when it
 #                                  logged in (removed before sending). Only
 #                                  in task_sendmail_check
+#   "test_build": "debug"|"release"
+#                                  send the request only to a manager server
+#                                  of that build; with the other it is not
+#                                  sent and is recorded as skipped, which is
+#                                  not a failure. For a task that exists in
+#                                  both builds but behaves differently (unlike
+#                                  test_debug_only, for a task only debug
+#                                  builds have)
 #   "test_needs_ipv6": true        the request needs the IPv6 loopback (::1):
 #                                  on a host without it (the fake SMTP server
 #                                  could not listen on ::1) the request is not
@@ -1059,6 +1067,11 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_smtp = req.pop("test_smtp_connections", None)
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
+        req_build = req.pop("test_build", None)
+        if req_build not in (None, "debug", "release"):
+            print("\033[31m%s: \"test_build\" must be \"debug\" or "
+                  "\"release\".\033[0m" % taskfile)
+            sys.exit(1)
         if req_smtp_mail is not None and (
                 not isinstance(req_smtp_mail, list)
                 or not all(isinstance(t, str) for t in req_smtp_mail)):
@@ -1079,6 +1092,11 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
             req_smtp = req_smtp_mail = None
             undefined_in_release = True
         label = ("%s[%d]" % (name, index)) if isinstance(request, list) else name
+        if req_build is not None and \
+                req_build != ("debug" if debug_build() else "release"):
+            record_skip(label, taskfile, req.get("task", name),
+                        "only against a %s build" % req_build)
+            continue
         if req_needs_ipv6 and not fake_smtp.ipv6_available():
             record_skip(label, taskfile, req.get("task", name),
                         "no IPv6 loopback (::1) on this host")

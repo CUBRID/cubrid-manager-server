@@ -49,12 +49,15 @@ cm_conf smtp_server=bad_host:25251
 sendmail_unset,failure
 
 // automail, the only mail of release builds: through smtp_server of
-// mail_config in autojobs.conf, host[:port] (25 without a port). Not debug
-// only, so these run against release builds as well. The last case leaves
-// mail_config off and mail_report empty.
+// mail_config in autojobs.conf, host[:port] (25 without a port). Only debug
+// builds take a port other than 25, so the requests that send to a fake
+// server run only against debug builds ("test_build"), and
+// automail_release_port checks that a release build refuses the port. The
+// last case leaves mail_config off and mail_report empty.
 automail_sent,success
 automail_auth_login,success
 automail_failed,success
+automail_release_port,success
 automail_off,success
 
 // leave cm.conf as it was
