@@ -454,7 +454,10 @@ test_server_address (void)
     {"a", "a", 25},
     {"smtp.example.com.", "smtp.example.com.", 25},
     {"smtp.example.com.:587", "smtp.example.com.", 587},
-    {"localhost.", "localhost.", 25}
+    {"localhost.", "localhost.", 25},
+    {"mail_relay", "mail_relay", 25},
+    {"smtp_1.example.com:2525", "smtp_1.example.com", 2525},
+    {"_relay.example.com", "_relay.example.com", 25}
   };
   struct
   {
@@ -474,7 +477,7 @@ test_server_address (void)
     {"[smtp.example.com]", SMTP_ADDRESS_BAD_HOST},
     {"smtp example.com", SMTP_ADDRESS_BAD_HOST},
     {" smtp.example.com", SMTP_ADDRESS_BAD_HOST},
-    {"smtp_1.example.com", SMTP_ADDRESS_BAD_HOST},
+    {"bad!host:25", SMTP_ADDRESS_BAD_HOST},
     {"-smtp.example.com", SMTP_ADDRESS_BAD_HOST},
     {"smtp-.example.com", SMTP_ADDRESS_BAD_HOST},
     {"smtp..example.com", SMTP_ADDRESS_BAD_HOST},

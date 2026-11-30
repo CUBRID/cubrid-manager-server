@@ -89,7 +89,7 @@
   "service": "mail_config",
   "jobconf": {
    "onoff": 1,
-   "smtp_server": "bad_host:25251",
+   "smtp_server": "bad!host:25251",
    "sender": "CMS Report <cms@example.com>",
    "username": "cmsreport",
    "password": "report-secret-pw",

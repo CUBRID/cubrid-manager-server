@@ -47,7 +47,7 @@ sendmail_unresolved,failure
 // still starts
 cm_conf smtp_server=[::1]:70000
 sendmail_unset,failure
-cm_conf smtp_server=bad_host:25251
+cm_conf smtp_server=bad!host:25251
 sendmail_unset,failure
 
 // automail, the only mail of release builds: through smtp_server of

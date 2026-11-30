@@ -1191,11 +1191,14 @@ smtp_send_result_name (T_SMTP_SEND_RESULT result)
 
 /*
  * smtp_is_host_name () - whether name is a host name: labels of letters,
- *   digits and '-' (not first or last), 1 to 63 characters each, separated
- *   by single dots, at most 253 characters in all. One dot at the end (a
- *   fully qualified name, "smtp.example.com.") is taken, as getaddrinfo ()
- *   takes it and settings written for jwSMTP may have it. A name of digits
- *   and dots only must be an IPv4 address instead.
+ *   digits, '_' and '-' ('-' not first or last), 1 to 63 characters each,
+ *   separated by single dots, at most 253 characters in all.
+ *
+ *   Two things a DNS name does not have are taken, as getaddrinfo () takes
+ *   them and settings written for jwSMTP may have them: one dot at the end
+ *   (a fully qualified name, "smtp.example.com.") and '_' (a name in
+ *   /etc/hosts, "mail_relay"). A name of digits and dots only must be an
+ *   IPv4 address instead.
  */
 static bool
 smtp_is_host_name (const std::string &name)
@@ -1219,7 +1222,7 @@ smtp_is_host_name (const std::string &name)
   for (size_t i = 0; i < text.size (); ++i)
     {
       char c = text[i];
-      bool letter_or_digit = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      bool letter_or_digit = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 
       if (c == '.')
 	{
