@@ -1,5 +1,5 @@
 {"task":"setautoexecquery",
 "token":"",
 "dbname":"alatestdb",
-"planlist":[]
+"planlist":[{"queryplan":[]}]
 }

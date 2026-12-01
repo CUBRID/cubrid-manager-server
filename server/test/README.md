@@ -537,7 +537,7 @@ VERSION이 없으면 PRETTY_NAME, "NAME VERSION_ID", NAME 순으로 대신한다
 | `get_mon_statistic,success` | 그때까지 수집된 모니터링 샘플 개수만큼 돌려준다 |
 | `getautoexecqueryerrlog,success` | auto exec query 에러 로그가 영구 누적된다. 게다가 요청이 아니라 **스케줄러**가 append 하므로, 예전처럼 질의를 다음 1분에 예약하면 기준값을 쓴 실행과 검사하는 실행 사이에 잡이 발동했는지가 타이밍 문제였다(지금은 2099년으로 예약해 발동하지 않는다, 4.3 참고). 다른 실행이 남긴 로그도 그대로 읽는다 |
 | `getautoexecqueryerrlog_optional,success` | 위와 같은 로그를 읽는다 |
-| `setautoexecquery_clear,success` | `setautoexecquery`가 등록한 질의를 빈 `planlist`로 지운다. 응답은 status뿐이다 |
+| `setautoexecquery_clear,success` | `setautoexecquery`가 등록한 질의를 빈 `queryplan`(`"planlist":[{"queryplan":[]}]`)으로 지운다. `ext_set_autoexec_query ()`는 `planlist[0].queryplan`이 없으면 `Parameter(planquery) missing`으로 거부하므로 `"planlist":[]`로는 지울 수 없다. 응답은 status뿐이다 |
 
 정규화로 해결되는 것과 그렇지 않은 것의 차이는, 달라지는 부분이 **값 하나인지 구조인지**다.
 값 하나면 `VOLATILE_KEYS` / `VOLATILE_PATTERNS`로 가릴 수 있고, 배열의 길이나 항목 수가
