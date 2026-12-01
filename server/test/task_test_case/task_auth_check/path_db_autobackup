@@ -46,7 +46,7 @@
   "mt": "0",
   "bknum": "1",
   "test_expect": "failure",
-  "test_note": "writing under $CUBRID/bin is not allowed"
+  "test_note": "is not allowed: $CUBRID/bin"
  },
  {
   "task": "setbackupinfo",

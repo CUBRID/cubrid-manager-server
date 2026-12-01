@@ -70,11 +70,11 @@ BEGIN
     BEGIN
         BLOCK "041204b0"
         BEGIN
-            VALUE "CompanyName", "Search Solution Corporation"
+            VALUE "CompanyName", "CUBRID Corporation"
             VALUE "FileDescription", "CUBRID Management Server"
             VALUE "FileVersion", VERSION_STRING
             VALUE "InternalName", "CUBRID Management Server"
-            VALUE "LegalCopyright", "Copyright (C) 2008 Search Solution Corporation. All rights reserved by Search Solution."
+            VALUE "LegalCopyright", "Copyright 2008 Search Solution Corporation, Copyright 2016 CUBRID Corporation"
             VALUE "OriginalFilename", "cm_admin.exe"
             VALUE "ProductName", "CUBRID Management Server"
             VALUE "ProductVersion", VERSION_STRING

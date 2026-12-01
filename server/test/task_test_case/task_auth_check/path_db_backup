@@ -26,7 +26,7 @@
   "level": "0",
   "backupdir": "$CUBRID/bin",
   "test_expect": "failure",
-  "test_note": "writing under $CUBRID/bin is not allowed"
+  "test_note": "is not allowed: $CUBRID/bin"
  },
  {
   "task": "backupdb",
