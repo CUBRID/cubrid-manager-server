@@ -250,6 +250,14 @@ server/test/
 | `$LAST_ASYNC_UUID` | 러너가 마지막으로 따라간 async 작업의 `uuid` (`gettaskstatus` 재조회용, 4.5 참고) |
 
 `$AUTO_*`는 예약 작업(backup/exec query 등)을 “곧 실행되도록” 만들기 위한 것이다.
+`task_result_check`/`task_status_check`의 `setbackupinfo`·`setautoexecquery`는 이것을 쓰지 않고
+**2099-12-31 23:59**로 예약한다. 다음 1분으로 예약하면 잡이 `stopdb` 뒤에 발동할 수 있고, 그러면
+매니저가 꺼진 `alatestdb`에 SA 모드로 백업이나 `csql --SA-mode`를 띄운다. 그 프로세스가 DB를 잡고
+있는 동안 뒤의 `loaddb`(`... is in use by user cubrid on process ...`)와 `restoredb`(`Database(alatestdb)
+is running in standalone mode`)가 간헐적으로 실패했다. `deletebackupinfo`·`setautoexecquery_clear`로
+지우는 것만으로는 막지 못한다: 매니저는 예약 파일을 mtime(초 단위)으로 다시 읽으므로, 같은 초 안의
+등록과 삭제는 삭제가 반영되지 않을 수 있다. 등록·조회 응답은 그대로 검사되고, 실제 실행은 이 세트에서
+검사하지 않는다(실행 결과를 보는 `get*errlog`는 원래 status 전용이다).
 `$TEST_*`는 고정 id(pid `99999`, tranindex `2(+)`)로는 어느 호스트에서도 통과할 수 없던
 두 케이스를 결정적으로 만들기 위한 것이다.
 
@@ -529,8 +537,9 @@ VERSION이 없으면 PRETTY_NAME, "NAME VERSION_ID", NAME 순으로 대신한다
 | `loadaccesslog,success` | 이 테스트가 계속 append 하는 매니저 access 로그를 그대로 돌려준다 |
 | `getloginfo,success` | 실행마다 새로 생기는 서버 error 로그 파일이 목록에 추가된다 |
 | `get_mon_statistic,success` | 그때까지 수집된 모니터링 샘플 개수만큼 돌려준다 |
-| `getautoexecqueryerrlog,success` | auto exec query 에러 로그가 영구 누적된다. 게다가 요청이 아니라 **스케줄러**가 append 하므로(목록의 `setautoexecquery`가 다음 1분에 실행될 질의를 등록한다) 기준값을 쓴 실행과 검사하는 실행 사이에 잡이 발동했는지가 타이밍 문제다. 매번이 아니라 **간헐적**으로 틀어졌다 |
+| `getautoexecqueryerrlog,success` | auto exec query 에러 로그가 영구 누적된다. 게다가 요청이 아니라 **스케줄러**가 append 하므로, 예전처럼 질의를 다음 1분에 예약하면 기준값을 쓴 실행과 검사하는 실행 사이에 잡이 발동했는지가 타이밍 문제였다(지금은 2099년으로 예약해 발동하지 않는다, 4.3 참고). 다른 실행이 남긴 로그도 그대로 읽는다 |
 | `getautoexecqueryerrlog_optional,success` | 위와 같은 로그를 읽는다 |
+| `setautoexecquery_clear,success` | `setautoexecquery`가 등록한 질의를 빈 `queryplan`(`"planlist":[{"queryplan":[]}]`)으로 지운다. `ext_set_autoexec_query ()`는 `planlist[0].queryplan`이 없으면 `Parameter(planquery) missing`으로 거부하므로 `"planlist":[]`로는 지울 수 없다. 응답은 status뿐이다 |
 
 정규화로 해결되는 것과 그렇지 않은 것의 차이는, 달라지는 부분이 **값 하나인지 구조인지**다.
 값 하나면 `VOLATILE_KEYS` / `VOLATILE_PATTERNS`로 가릴 수 있고, 배열의 길이나 항목 수가

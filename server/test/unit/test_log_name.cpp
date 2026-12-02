@@ -326,6 +326,17 @@ test_db_err_log_param (void)
   /* the value: spaces, quotes, comments, a line that goes on */
   err_log_param ("[@demodb]\n  error_log = server/demodb.err  \n", "demodb", "server/demodb.err");
   err_log_param ("[@demodb]\nerror_log=\"server/demo db.err\"\n", "demodb", "server/demo db.err");
+  /* the spaces inside the quotes go too, as ini_str_trim () (review of CUBRID/cubrid#8856) */
+  err_log_param ("[@demodb]\nerror_log=\" server/custom.err \"\n", "demodb", "server/custom.err");
+  err_log_param ("[@demodb]\nerror_log=' server/custom.err '\n", "demodb", "server/custom.err");
+  err_log_param ("[@demodb]\nerror_log=\"\t server/custom.err\t\"\n", "demodb", "server/custom.err");
+  err_log_param ("[@demodb]\nerror_log=\"  \"\n", "demodb", "");
+  /* a quote that is not closed: up to the end of the line, ';' and '#' too */
+  err_log_param ("[@demodb]\nerror_log=\"server/custom.err\n", "demodb", "server/custom.err");
+  err_log_param ("[@demodb]\nerror_log=\"server/a;b#c.err\n", "demodb", "server/a;b#c.err");
+  /* nothing between the quotes: read as an unquoted value */
+  err_log_param ("[@demodb]\nerror_log=\"\"x\n", "demodb", "\"\"x");
+  err_log_param ("[@demodb]\nerror_log=\"''\"\n", "demodb", "");
   err_log_param ("[@demodb]\nerror_log='server/demodb.err' # memo\n", "demodb", "server/demodb.err");
   err_log_param ("[@demodb]\nerror_log=server/demodb.err # memo\n", "demodb", "server/demodb.err");
   err_log_param ("[@demodb]\nerror_log=server/demodb.err;memo\n", "demodb", "server/demodb.err");

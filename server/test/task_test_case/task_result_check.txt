@@ -76,6 +76,7 @@ setautoexecquery
 getautoexecquery
 getautoexecqueryerrlog,success
 getautoexecqueryerrlog_optional,success
+setautoexecquery_clear,success
 getautobackupdberrlog
 getautobackupdberrlog_optional
 deletebackupinfo

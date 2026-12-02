@@ -244,25 +244,32 @@ namespace
   }
 
   /*
-   * The value of "key = value", as ini_parse_line () reads it: the text
-   * between the quotes when it is quoted, otherwise up to ';' or '#', a
-   * comment.
+   * The value of "key = value", as ini_parse_line () reads it with sscanf ()
+   * and ini_str_trim ():
+   *   - "%[^=] = \"%[^\"]\"" or "%[^=] = '%[^\']'": a value that starts with a
+   *     quote is the text after it up to the next one, or to the end of the
+   *     line when it is not closed, if that text is not empty;
+   *   - "%[^=] = %[^;#]": otherwise the text up to ';' or '#', a comment.
+   * Either way the spaces at both ends are removed, inside the quotes too
+   * (error_log=" server/x.err " is server/x.err), and a value that is then
+   * "\"\"" or "''" is empty.
    */
   std::string
   ini_value (const std::string &text)
   {
     const std::string v = trim (text);
+    std::string value;
 
     if (!v.empty () && (v[0] == '"' || v[0] == '\''))
       {
 	const std::string::size_type close = v.find (v[0], 1);
 
-	if (close != std::string::npos)
-	  {
-	    return v.substr (1, close - 1);
-	  }
+	/* not closed: up to the end of the line, as sscanf () reads it */
+	value = (close == std::string::npos) ? v.substr (1) : v.substr (1, close - 1);
       }
-    return trim (v.substr (0, v.find_first_of (";#")));
+    value = value.empty () ? trim (v.substr (0, v.find_first_of (";#"))) : trim (value);
+
+    return (value == "\"\"" || value == "''") ? "" : value;
   }
 
   bool
