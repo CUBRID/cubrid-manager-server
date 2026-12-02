@@ -1,0 +1,18 @@
+[
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "127.0.0.1:25251",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "failure",
+  "test_build": "release",
+  "test_note": "invalid smtp_server of mail_config: a port other than 25 is taken only by debug builds"
+ }
+]

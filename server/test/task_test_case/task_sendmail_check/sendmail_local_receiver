@@ -1,0 +1,18 @@
+{
+ "task": "sendmail",
+ "token": "",
+ "sender": "CMS Test <cms@example.com>",
+ "receiver": "root",
+ "msg_header": "sendmail test",
+ "msg_body": "sendmail test body",
+ "body_type": 0,
+ "test_value": {
+  "status": "success",
+  "note": "none"
+ },
+ "test_smtp_connections": 1,
+ "test_debug_only": true,
+ "test_smtp_mail": [
+  "To: root"
+ ]
+}

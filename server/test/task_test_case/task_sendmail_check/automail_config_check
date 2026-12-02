@@ -1,0 +1,93 @@
+[
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "127.0.0.1",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "success"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "bad!host:25251",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "failure",
+  "test_note": "invalid smtp_server of mail_config: the host must be"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "[::1]:70000",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "failure",
+  "test_note": "invalid smtp_server of mail_config: the port must be"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": 25,
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "failure",
+  "test_note": "smtp_server of mail_config must be a string"
+ },
+ {
+  "task": "getautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "test_expect": "success",
+  "test_value": {
+   "jobconf.smtp_server": "127.0.0.1"
+  }
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "smtp_server": "",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "success"
+ },
+ {
+  "task": "getautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "test_expect": "success",
+  "test_value": {
+   "jobconf.smtp_server": ""
+  }
+ }
+]
