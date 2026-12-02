@@ -262,7 +262,10 @@ namespace
 
     if (!v.empty () && (v[0] == '"' || v[0] == '\''))
       {
-	value = v.substr (1, v.find (v[0], 1) - 1);
+	const std::string::size_type close = v.find (v[0], 1);
+
+	/* not closed: up to the end of the line, as sscanf () reads it */
+	value = (close == std::string::npos) ? v.substr (1) : v.substr (1, close - 1);
       }
     value = value.empty () ? trim (v.substr (0, v.find_first_of (";#"))) : trim (value);
 
