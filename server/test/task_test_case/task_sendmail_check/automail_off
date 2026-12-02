@@ -1,0 +1,46 @@
+[
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 0,
+   "smtp_server": "127.0.0.1",
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "success"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [
+   {
+    "dbname": "demodb",
+    "receiver": "dba@example.com",
+    "url_prefix": "http://localhost:8001",
+    "period_type": 0,
+    "log_type": 0,
+    "next_exec": "2000/01/01 00:00:00"
+   }
+  ],
+  "test_expect": "success"
+ },
+ {
+  "task": "automail",
+  "token": "",
+  "test_expect": "success",
+  "test_no_key": "response",
+  "test_smtp_connections": 0
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [],
+  "test_expect": "success"
+ }
+]
