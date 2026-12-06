@@ -204,6 +204,7 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_log_name.cpp
   ${CMS_SRC_DIR}/cm_task_file.cpp
   ${CMS_SRC_DIR}/cm_smtp_client.cpp
+  ${CMS_SRC_DIR}/cm_db_user_sql.cpp
   )
 
 add_executable(cm_admin ${CM_ADMIN_SOURCES})
