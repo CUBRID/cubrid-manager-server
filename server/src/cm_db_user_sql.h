@@ -69,6 +69,8 @@ typedef enum
 
 #define SQL_PRIV_GRANT_OPTION_SHIFT 8
 
+SQL_BACKSLASH_MODE sql_backslash_mode_of_conf_value (const std::string &no_backslash_escapes);
+
 DB_USER_SQL_STATUS quote_sql_identifier (const std::string &name, std::string &quoted);
 DB_USER_SQL_STATUS quote_sql_class_name (const std::string &name, std::string &quoted);
 DB_USER_SQL_STATUS quote_sql_string (const std::string &value, SQL_BACKSLASH_MODE mode, std::string &quoted);

@@ -99,6 +99,39 @@ string_literal (const std::string &value, SQL_BACKSLASH_MODE mode, DB_USER_SQL_S
 }
 
 static void
+backslash_mode (const std::string &value, SQL_BACKSLASH_MODE expect)
+{
+  SQL_BACKSLASH_MODE got = sql_backslash_mode_of_conf_value (value);
+
+  check_result (("no_backslash_escapes \"" + value + "\"").c_str (), DB_USER_SQL_OK, DB_USER_SQL_OK,
+		got == SQL_BACKSLASH_IS_ESCAPE ? "escape" : "literal", expect == SQL_BACKSLASH_IS_ESCAPE ? "escape" : "literal");
+}
+
+static void
+test_backslash_mode (void)
+{
+  const SQL_BACKSLASH_MODE literal = SQL_BACKSLASH_IS_LITERAL;
+  const SQL_BACKSLASH_MODE escape = SQL_BACKSLASH_IS_ESCAPE;
+
+  /* not set: the default yes */
+  backslash_mode ("", literal);
+  backslash_mode ("yes", literal);
+  backslash_mode ("Y", literal);
+  backslash_mode ("1", literal);
+  backslash_mode ("TRUE", literal);
+  backslash_mode ("on", literal);
+  backslash_mode ("no", escape);
+  backslash_mode ("No", escape);
+  backslash_mode ("N", escape);
+  backslash_mode ("0", escape);
+  backslash_mode ("false", escape);
+  backslash_mode ("OFF", escape);
+  /* not a boolean word: csql does not start then; the default */
+  backslash_mode ("nope", literal);
+  backslash_mode ("no ", literal);
+}
+
+static void
 test_identifier (void)
 {
   identifier ("dba", DB_USER_SQL_OK, "[dba]");
@@ -383,6 +416,7 @@ test_revoke (void)
 int
 main (void)
 {
+  test_backslash_mode ();
   test_identifier ();
   test_class_name ();
   test_string ();

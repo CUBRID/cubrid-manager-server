@@ -286,8 +286,8 @@ namespace
 }
 
 /*
- * Read error_log of the database dbname from cubrid.conf conf, as the server
- * of dbname gets it. ini_parser.c keeps one entry for each "<section>:<key>",
+ * Read the parameter key of the database dbname from cubrid.conf conf, as a
+ * server or a client (csql) of dbname gets it. ini_parser.c keeps one entry for each "<section>:<key>",
  * with the value of its last line, in the order the entries first appear,
  * and system_parameter.c (prm_read_and_parse_ini_file ()) applies them in two
  * passes, for a server:
@@ -297,18 +297,20 @@ namespace
  * In each pass the entry that appears first is applied first, so the later
  * one wins. Thus [@<dbname>] wins over [common], and a value of no section
  * that appears after [@<dbname>] wins over both. Other sections ([service],
- * [standalone], [@<another db>], ...) do not apply to the server.
- *   - "@<dbname>" is case-sensitive, "common" and the key are not.
+ * [standalone], [@<another db>], ...) do not apply to the server; a client
+ * also reads [service], which holds only the parameters of the cubrid
+ * service, and cubrid_ha.conf, neither of which is read here.
+ *   - "@<dbname>" is case-sensitive, "common" and key are not.
  *   - "[]" is not a section name: the section goes on, as in
  *     ini_parse_line (), whose sscanf ("[%[^]]") reads nothing then.
  *   - a value can be quoted, an unquoted value ends at ';' or '#', and a line
  *     that ends with '\' goes on in the next.
- * Returns false when error_log is not set or is empty.
+ * Returns false when key is not set or is empty.
  */
 bool
-ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::string &value)
+ut_get_db_conf_param (std::istream &conf, const std::string &dbname, const std::string &key, std::string &value)
 {
-  /* the entry "<section>:error_log" of ini_parser.c */
+  /* the entry "<section>:<key>" of ini_parser.c */
   struct entry
   {
     bool set;
@@ -317,11 +319,12 @@ ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::str
   };
   entry none = { false, 0, "" }, common = { false, 0, "" }, db = { false, 0, "" };
   const std::string db_section = "@" + dbname;
+  const std::string lower_key = to_lower (key);
   std::string line, next, section;
   int order = 0;
 
   value.clear ();
-  if (dbname.empty ())
+  if (dbname.empty () || key.empty ())
     {
       return false;
     }
@@ -355,7 +358,7 @@ ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::str
 	}
 
       const std::string::size_type eq = line.find ('=');
-      if (eq == std::string::npos || to_lower (trim (line.substr (0, eq))) != "error_log")
+      if (eq == std::string::npos || to_lower (trim (line.substr (0, eq))) != lower_key)
 	{
 	  continue;
 	}
@@ -393,6 +396,17 @@ ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::str
       value = got->value;
     }
   return !value.empty ();
+}
+
+/*
+ * Read error_log of the database dbname from cubrid.conf conf, as the server
+ * of dbname gets it (ut_get_db_conf_param ()).
+ * Returns false when error_log is not set or is empty.
+ */
+bool
+ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::string &value)
+{
+  return ut_get_db_conf_param (conf, dbname, "error_log", value);
 }
 
 /*

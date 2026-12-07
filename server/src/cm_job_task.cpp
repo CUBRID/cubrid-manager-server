@@ -340,6 +340,9 @@ static int run_csql_statement (const char *sql_stat, char *dbname,
 static int write_db_user_sql_file (const char *path, const std::vector<std::string> &statements);
 static int run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int task_code,
 			    char *_dbmt_error);
+static SQL_BACKSLASH_MODE read_db_backslash_mode (const char *dbname);
+static void collect_nv_section_values (nvplist *req, const char *section, std::vector<std::string> &values);
+static int report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
 
@@ -823,10 +826,73 @@ ts_userinfo (nvplist *req, nvplist *res, char *_dbmt_error)
   return ERR_NO_ERROR;
 }
 
+/*
+ * ts_create_user () - createuser: CREATE USER and GRANT, run by csql as one
+ * transaction so that an HA database replicates them to the other nodes
+ * (CBRD-28630). The engine's cm_ts_create_user () made the user through the
+ * C API, which makes no replication log.
+ *
+ *   username       : the user to create; an existing user is an error
+ *   userpass       : its password; missing, "" or "__NULL__" gives a user
+ *                    without one
+ *   groups         : the groups the user becomes a member of
+ *   addmembers     : the users that become members of the user
+ *   authorization  : <class>:<value>, the privileges on each class
+ *                    (build_grant_sql ())
+ *
+ * A group, member or class that does not exist, or a GRANT that the login
+ * user may not give, fails the request and nothing is created.
+ * cm_ts_create_user () skipped them and created the user without them.
+ */
 int
 ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
-  return cm_ts_create_user (req, res, _dbmt_error);
+  const char *user = nv_get_val (req, "username");
+  const char *password = nv_get_val (req, "userpass");
+  std::vector<std::string> groups, members, statements;
+  std::string sql;
+  DB_USER_SQL_STATUS status;
+  int sect, sect_len;
+
+  if (user == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
+  if (password == NULL || uStringEqual (password, "__NULL__"))
+    {
+      password = "";
+    }
+
+  collect_nv_section_values (req, "groups", groups);
+  collect_nv_section_values (req, "addmembers", members);
+
+  status = build_create_user_sql (user, password, groups, members,
+				  read_db_backslash_mode (nv_get_val (req, "_DBNAME")), sql);
+  if (status != DB_USER_SQL_OK)
+    {
+      return report_invalid_db_user_sql (status, _dbmt_error);
+    }
+  statements.push_back (sql);
+
+  nv_locate (req, "authorization", &sect, &sect_len);
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *class_name, *value;
+
+      nv_lookup (req, sect + i, &class_name, &value);
+      if (class_name == NULL || value == NULL)
+	{
+	  continue;
+	}
+      status = build_grant_sql (user, class_name, atoi (value), statements);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+    }
+
+  return run_db_user_sql (req, statements, TS_CREATEUSER, _dbmt_error);
 }
 
 /*
@@ -11928,6 +11994,86 @@ write_db_user_sql_file (const char *path, const std::vector<std::string> &statem
       return ERR_TMPFILE_OPEN_FAIL;
     }
   return ERR_NO_ERROR;
+}
+
+/*
+ * read_db_backslash_mode () - how csql reads a backslash in a string literal
+ * on the database dbname: no_backslash_escapes of dbname in cubrid.conf,
+ * read as ts_get_db_err_log_path () reads error_log. csql runs with the
+ * environment and the cubrid.conf of this process.
+ *
+ * A file that cannot be read gives the default, a backslash that is a
+ * backslash.
+ */
+static SQL_BACKSLASH_MODE
+read_db_backslash_mode (const char *dbname)
+{
+  std::string value;
+
+  if (dbname == NULL || dbname[0] == '\0')
+    {
+      return SQL_BACKSLASH_IS_LITERAL;
+    }
+
+#if !defined (DO_NOT_USE_CUBRIDENV)
+  const std::string conf_file = std::string (sco.szCubrid) + "/conf/" + CUBRID_CUBRID_CONF;
+#else
+  const std::string conf_file = std::string (CUBRID_CONFDIR) + "/" + CUBRID_CUBRID_CONF;
+#endif
+
+  std::ifstream conf (conf_file.c_str ());
+  if (conf)
+    {
+      ut_get_db_conf_param (conf, dbname, "no_backslash_escapes", value);
+    }
+  return sql_backslash_mode_of_conf_value (value);
+}
+
+/*
+ * collect_nv_section_values () - append the values of the entries in the
+ * section of req to values, such as the group names of
+ * "groups":[{"group":"g1"},{"group":"g2"}]. Entries without a value are
+ * skipped.
+ */
+static void
+collect_nv_section_values (nvplist *req, const char *section, std::vector<std::string> &values)
+{
+  int sect, sect_len;
+
+  nv_locate (req, section, &sect, &sect_len);
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *value;
+
+      nv_lookup (req, sect + i, NULL, &value);
+      if (value != NULL)
+	{
+	  values.push_back (value);
+	}
+    }
+}
+
+/*
+ * report_invalid_db_user_sql () - the error of a name or password that a
+ * statement of createuser or updateuser cannot hold (cm_db_user_sql.cpp).
+ * The value is not written: a password must not be.
+ *
+ * return: ERR_WITH_MSG, with _dbmt_error set
+ */
+static int
+report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error)
+{
+  if (status == DB_USER_SQL_INVALID_PASSWORD)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "Invalid password: a control character is not allowed");
+    }
+  else
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
+		"Invalid name: a user, group or class name must not be empty or have ']', a control character or,"
+		" except between the owner and the class name, '.'");
+    }
+  return ERR_WITH_MSG;
 }
 
 /*

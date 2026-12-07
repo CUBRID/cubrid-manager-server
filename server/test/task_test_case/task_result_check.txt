@@ -193,7 +193,13 @@ classinfo
 // optimizedb  # removed: duplicate of the earlier optimizedb; alatestdb is already deleted here
 updateattribute
 userinfo
+// a user name that cannot be quoted as [name] is refused before csql runs
+createuser_badname,failure
 createuser
+// CREATE USER of an existing user fails in csql
+createuser_exists,failure
+// a group that does not exist fails the request (cm_ts_create_user () skipped it)
+createuser_nogroup,failure
 updateuser
 updateuser_nullpasswd,failure
 // omitting "userpass" means "keep the current password", only "__NULL__" and

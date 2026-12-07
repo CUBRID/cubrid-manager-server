@@ -31,6 +31,8 @@
  * Statements are returned without the trailing ';'.
  */
 
+#include <ctype.h>
+
 #include "cm_db_user_sql.h"
 
 namespace
@@ -71,6 +73,39 @@ has_control_char (const std::string &s)
 	}
     }
   return false;
+}
+
+/*
+ * sql_backslash_mode_of_conf_value () - how csql reads a backslash in a
+ * string literal, for the value of no_backslash_escapes in cubrid.conf.
+ *
+ * The false words of the engine's boolean_words (system_parameter.c), in any
+ * case, make a backslash an escape. Anything else, an empty value (not set)
+ * included, is the default yes, under which a backslash is a backslash.
+ *
+ * HA replicates the text of a statement, and applylogdb of another node
+ * reads it again with the cubrid.conf of that node: the nodes need the same
+ * no_backslash_escapes, as for any statement run on the database.
+ */
+SQL_BACKSLASH_MODE
+sql_backslash_mode_of_conf_value (const std::string &no_backslash_escapes)
+{
+  static const char *const false_words[] = { "no", "n", "0", "false", "off" };
+  std::string value;
+
+  for (std::string::size_type i = 0; i < no_backslash_escapes.size (); i++)
+    {
+      value += (char) tolower ((unsigned char) no_backslash_escapes[i]);
+    }
+
+  for (const char *word : false_words)
+    {
+      if (value == word)
+	{
+	  return SQL_BACKSLASH_IS_ESCAPE;
+	}
+    }
+  return SQL_BACKSLASH_IS_LITERAL;
 }
 
 /*
