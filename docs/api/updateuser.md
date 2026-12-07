@@ -11,10 +11,22 @@ Permissions required to run this task: DBO
 | task | task name |
 | token | token returned by login |
 | dbname | database name |
+| dbuser | (optional) DB login user; the DB login of `dbmtuserlogin` when not given |
+| dbpasswd | (optional) password of `dbuser` |
 | username | database user name |
-| userpass | database user password |
-| groups | the groups the database user belongs to |
-| authorization | authorities of this user |
+| userpass | (optional) new password of the database user; the password is kept when not given. `""` and `"__NULL__"` are refused |
+| groups | the groups the database user belongs to after the request. The user leaves its other groups, also when `groups` is not given |
+| removemembers | (optional) users that stop being members of the user |
+| addmembers | (optional) users that become members of the user |
+| authorization | (optional) authorities of this user. When given, the privileges of the user on all classes but system classes are replaced by these; when not given, they are kept |
+
+The task first reads the groups of the user and the classes it has privileges on, then runs only what changes: `ALTER USER [username] PASSWORD '...'`, `ALTER USER [group] DROP MEMBERS` / `ADD MEMBERS [username]`, `ALTER USER [username] DROP MEMBERS` / `ADD MEMBERS` for `removemembers` / `addmembers`, and, when `authorization` is given, `REVOKE ALL PRIVILEGES` on each class the user has privileges on, then a `GRANT` for each class of `authorization`. A privilege on a system class is neither revoked nor given. A request that changes nothing runs no statement.
+
+* The change is made by SQL statements run by csql as one transaction, logged in as the DB login of the request (`dbuser`/`dbpasswd`, or the one of `dbmtuserlogin`). In an HA database the statements are replicated, so the change reaches the standby and replica nodes too. The database must be running in client/server mode; on an HA database, run the task on the CMS of the active node.
+* A user, group, member or class name must not be empty, and must not have `]`, `.` (except between the owner and the class name) or a control character; a password must not have a control character. Such a request fails before any statement runs, and the password is not written in `note`.
+* A password is quoted for `no_backslash_escapes` of the database in `cubrid.conf`, so that a `\` in it stays a `\`. The HA nodes need the same `no_backslash_escapes`, as for any statement replicated between them.
+* `authorization` is a list of `{"<class>":"<value>"}`. Give a class of an owner as `owner.class` (11.2 or later), as `userinfo` lists it. `<value>` is a number: its low byte holds the privileges and the byte above it the privileges given with the grant option. The privileges are SELECT 1, INSERT 2, UPDATE 4, DELETE 8, ALTER 16, INDEX 32 and EXECUTE 64; for example 259 (= 3 + 1 * 256) gives SELECT and INSERT, SELECT with the grant option.
+* A user that does not exist, a group, member or class that does not exist, or a `GRANT` or `REVOKE` the DB login user may not run fails the whole request, and nothing is changed. (Before CBRD-28630, a missing group, member or class, or a failed `GRANT`, was skipped.)
 
 ## Request Sample
 
@@ -38,7 +50,7 @@ Permissions required to run this task: DBO
 | status | execution result, success or failed. |
 | note | if failed, a brief description will be given here; on a successful password change, may instead carry a warning that a manual check is recommended (see below) |
 
-* If `userpass` is given, the database user's password is changed first; that change is what `status` reflects. Updating the encrypted copy of the new password cached in `autoexecquery.conf` (used to run the user's scheduled auto-execute queries) is a separate, best-effort step performed afterward. If that step fails - a lock timeout, a file I/O error, or an internal update error - the password change is **not** rolled back and `status` still reports `"success"`; `note` instead explains that the cached copy in `autoexecquery.conf` may be stale and should be checked manually. Any scheduled auto-execute query for this user could keep using the old password until that is corrected.
+* If `userpass` is given, the database user's password is changed with the rest of the request; that change is what `status` reflects. Updating the encrypted copy of the new password cached in `autoexecquery.conf` (used to run the user's scheduled auto-execute queries) is a separate, best-effort step performed afterward. If that step fails - a lock timeout, a file I/O error, or an internal update error - the password change is **not** rolled back and `status` still reports `"success"`; `note` instead explains that the cached copy in `autoexecquery.conf` may be stale and should be checked manually. Any scheduled auto-execute query for this user could keep using the old password until that is corrected.
 
 ## Response Sample
 
