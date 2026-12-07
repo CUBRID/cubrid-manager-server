@@ -12123,22 +12123,23 @@ run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int t
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbname");
       return ERR_PARAM_MISSING;
     }
-  if (dbuser == NULL)
-    {
-      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
-      return ERR_PARAM_MISSING;
-    }
   if (!_isRegisteredDB (dbname))
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
       return ERR_DB_NONEXISTANT;
     }
 
+  /* the state of the database first, as cm_ts_*_user (): it tells more than a missing login */
   db_mode = cms_database_mode (dbname, &ha_mode);
   if (db_mode != DB_SERVICE_MODE_CS)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
       return (db_mode == DB_SERVICE_MODE_SA) ? ERR_STANDALONE_MODE : ERR_DB_INACTIVE;
+    }
+  if (dbuser == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
+      return ERR_PARAM_MISSING;
     }
 
   if (gen_tempfile_path (input_file, sco.dbmt_tmp_dir, "dbmt_task", task_code, sizeof (input_file)) < 0)
