@@ -207,6 +207,9 @@ createuser_grant
 // a GRANT on a class that does not exist fails the request, and CREATE USER of
 // the same request is not committed
 createuser_grant_noclass,failure
+// yifan_grant has 259 (SELECT and INSERT, SELECT with the grant option) on
+// public.athlete, and yifan_noclass of the failed request does not exist
+userinfo_after_grant
 deleteuser_grant
 updateuser
 updateuser_nullpasswd,failure
@@ -220,6 +223,10 @@ updateuser_grant
 updateuser_regrant
 // a GRANT on a class that does not exist fails the request, nothing is changed
 updateuser_noclass,failure
+// yifan has SELECT on public.game only: updateuser_regrant revoked the
+// privileges on public.athlete, and the REVOKE of the failed
+// updateuser_noclass was rolled back
+userinfo_after_regrant
 // a user that does not exist is found missing before csql runs
 updateuser_notexist,failure
 // a password that cannot be quoted (a newline) is refused before csql runs

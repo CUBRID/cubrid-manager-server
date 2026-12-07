@@ -489,7 +489,7 @@ task_test_case/task_result_check/11_4/<case>.result
 | `getenv`의 `osinfo_detail` | 이 호스트의 os-release로 만든 기대값과 같으면 `$OSINFO_DETAIL`로 환원 (아래 설명) |
 | `VOLATILE_KEYS`의 키 | 값을 `<volatile>`로 치환 |
 | `VOLATILE_PATTERNS`에 걸리는 문자열 | `<timestamp>` / `<date>` / `_<tmpid>`로 치환 |
-| `UNORDERED_LISTS`의 목록 | 정해진 항목으로 정렬 (`getlogfileinfo`의 `logfile`, `dbspaceinfo`의 로그 볼륨, `classinfo`의 `class`) |
+| `UNORDERED_LISTS`의 목록 | 정해진 항목으로 정렬 (`getlogfileinfo`의 `logfile`, `dbspaceinfo`의 로그 볼륨, `classinfo`의 `class`, `userinfo`의 `user`) |
 | `compactdb`의 `log.line` | 각 pass의 클래스 줄을 이름순으로 정렬하고 `<n> instances.`, `<n> objects processed.`의 수를 `<count>`로 치환 |
 
 `VOLATILE_KEYS`는 **키 이름**으로 가린다. 값 전체가 실행마다 바뀌는 것들이다:

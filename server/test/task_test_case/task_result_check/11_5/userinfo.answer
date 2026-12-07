@@ -18,6 +18,12 @@
       },
       {
          "@id": "",
+         "@name": "DBA",
+         "authorization": null,
+         "groups": null
+      },
+      {
+         "@id": "",
          "@name": "INFORMATION_SCHEMA",
          "authorization": [
             {
@@ -120,12 +126,6 @@
                "information_schema.views": "1"
             }
          ],
-         "groups": null
-      },
-      {
-         "@id": "",
-         "@name": "DBA",
-         "authorization": null,
          "groups": null
       }
    ]
