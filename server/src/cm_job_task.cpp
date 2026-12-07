@@ -12402,6 +12402,15 @@ report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error)
  *   - the statements are given in a file, not on the command line, so that a
  *     password in them is not seen in the process list. The file is removed
  *     when csql ends.
+ *   - the password of the login user is given by --password, as every other
+ *     csql run of CMS: csql takes a password only on its command line or
+ *     from a terminal. csql overwrites it with '*' as soon as it reads its
+ *     options (util_hide_password (), Linux only), so it can be seen in the
+ *     process list only until then on Linux, and while csql runs on Windows.
+ *     cm_ts_*_user () logged in through the C API in this process and did
+ *     not show it. Giving it another way (logging in as PUBLIC and then
+ *     CALL login () from the file) would fail on a database whose PUBLIC has
+ *     a password; it is left to a separate issue for all csql runs of CMS.
  *   - csql runs them with --no-auto-commit and stops at the first error, so
  *     they are committed only when all of them succeed.
  *   - lock timeout and isolation are those of the other csql runs of CMS
