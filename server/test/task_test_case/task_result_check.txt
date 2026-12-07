@@ -200,6 +200,14 @@ createuser
 createuser_exists,failure
 // a group that does not exist fails the request (cm_ts_create_user () skipped it)
 createuser_nogroup,failure
+// authorization 259 = SELECT, INSERT and the grant option of SELECT on a demodb
+// table of owner public (11.2 or later): GRANT INSERT and GRANT SELECT ... WITH
+// GRANT OPTION, run in the transaction of CREATE USER
+createuser_grant
+// a GRANT on a class that does not exist fails the request, and CREATE USER of
+// the same request is not committed
+createuser_grant_noclass,failure
+deleteuser_grant
 updateuser
 updateuser_nullpasswd,failure
 // omitting "userpass" means "keep the current password", only "__NULL__" and

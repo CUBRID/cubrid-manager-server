@@ -1,0 +1,7 @@
+{"task":"createuser",
+"token":"",
+"dbname":"demodb",
+"username":"yifan_noclass",
+"userpass":"1111",
+"groups":[{"group":"public"}],
+"authorization":[{"public.no_such_class":"1"}]}
