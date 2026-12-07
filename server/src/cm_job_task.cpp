@@ -74,9 +74,9 @@
 #include "cm_connect_info.h"
 #include "cm_server_autoupdate.h"
 #include "cm_ssl_cert.h"
+#include "cm_db_user_sql.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
-#include "cm_db_user_sql.h"
 #endif
 
 #include <list>
