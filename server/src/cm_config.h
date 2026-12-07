@@ -166,6 +166,8 @@
 #define CSQL_NO_PAGER_L                         "no-pager"
 #define CSQL_SYSADM_S                           12012
 #define CSQL_SYSADM_L                           "sysadm"
+#define CSQL_NO_SINGLE_LINE_S                   12013
+#define CSQL_NO_SINGLE_LINE_L                   "no-single-line"
 
 /* addvoldb option list */
 #define ADDVOL_VOLUME_NAME_S                    'n'

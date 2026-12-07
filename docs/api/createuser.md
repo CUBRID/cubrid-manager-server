@@ -65,7 +65,7 @@ The task runs `CREATE USER [username] [PASSWORD '...'] [GROUPS ...] [MEMBERS ...
 ```
 {
    "__EXEC_TIME" : "44 ms",
-   "note" : "In the command from line 1,<end>ERROR: User \"no_such_group\" is invalid.<end>",
+   "note" : "In the command from line 2,<end>ERROR: User \"no_such_group\" is invalid.<end>",
    "status" : "failure",
    "task" : "createuser"
 }
