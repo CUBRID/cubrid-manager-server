@@ -36,6 +36,8 @@
 #include <windows.h>
 #include <io.h>
 #include <tlhelp32.h>
+#include <sys/types.h>
+#include <sys/stat.h>         /* _S_IREAD, _S_IWRITE */
 #else
 #include <sys/types.h>        /* umask()         */
 #include <sys/stat.h>         /* umask(), stat() */
@@ -74,6 +76,7 @@
 #include "cm_ssl_cert.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
+#include "cm_db_user_sql.h"
 #endif
 
 #include <list>
@@ -334,6 +337,9 @@ static int cmd_changemode (char *dbname, char *modify, char *force,
 			   char *server_mode_out, int mode_len, char *_dbmt_error);
 static int run_csql_statement (const char *sql_stat, char *dbname,
 			       char *dbuser, char *dbpasswd, char *outfilepath, char *_dbmt_error);
+static int write_db_user_sql_file (const char *path, const std::vector<std::string> &statements);
+static int run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int task_code,
+			    char *_dbmt_error);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
 
@@ -823,13 +829,32 @@ ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error)
   return cm_ts_create_user (req, res, _dbmt_error);
 }
 
+/*
+ * ts_delete_user () - deleteuser: DROP USER, run by csql so that an HA
+ * database replicates it to the other nodes (CBRD-28630). The engine's
+ * cm_ts_delete_user () dropped the user through the C API, which makes no
+ * replication log.
+ */
 int
 ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   int retval;
   char *db_uid = nv_get_val (req, "username");
+  std::string sql;
 
-  if ((retval = cm_ts_delete_user (req, res, _dbmt_error)) == ERR_NO_ERROR)
+  if (db_uid == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
+  if (build_drop_user_sql (db_uid, sql) != DB_USER_SQL_OK)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Invalid user name: %s", db_uid);
+      return ERR_WITH_MSG;
+    }
+
+  retval = run_db_user_sql (req, std::vector<std::string> (1, sql), TS_DELETEUSER, _dbmt_error);
+  if (retval == ERR_NO_ERROR)
     {
       auto_conf_execquery_delete_by_dbuser (db_uid);
     }
@@ -11831,6 +11856,184 @@ run_csql_statement (const char *sql_stat, char *dbname, char *dbuser,
     retval = run_child_with_msg (argv, 1, task_name, outfilepath, _dbmt_error, extra_envp);
   }
 
+  return retval;
+}
+
+/*
+ * write_db_user_sql_file () - write statements, each ended by ';', and a
+ * COMMIT into the new file path.
+ *
+ * The file can hold the password of a database user, so it is created
+ * readable and writable by this process' user only, and must not exist.
+ *
+ * return: ERR_NO_ERROR, or ERR_TMPFILE_OPEN_FAIL when the file cannot be
+ *         created or written (it is removed then)
+ */
+static int
+write_db_user_sql_file (const char *path, const std::vector<std::string> &statements)
+{
+  std::string script;
+  size_t done = 0;
+  bool written = true;
+  int fd;
+
+  for (const std::string &statement : statements)
+    {
+      script += statement + ";\n";
+    }
+  script += "COMMIT;\n";
+
+#if defined (WINDOWS)
+  fd = _open (path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+  fd = open (path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+  if (fd < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+
+  while (done < script.size ())
+    {
+#if defined (WINDOWS)
+      int n = _write (fd, script.data () + done, (unsigned int) (script.size () - done));
+#else
+      ssize_t n = write (fd, script.data () + done, script.size () - done);
+#endif
+
+      if (n < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (n <= 0)
+	{
+	  written = false;
+	  break;
+	}
+      done += (size_t) n;
+    }
+
+#if defined (WINDOWS)
+  if (_close (fd) != 0)
+#else
+  if (close (fd) != 0)
+#endif
+    {
+      written = false;
+    }
+
+  if (!written)
+    {
+      unlink (path);
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+  return ERR_NO_ERROR;
+}
+
+/*
+ * run_db_user_sql () - run statements that change database users (createuser,
+ * updateuser, deleteuser) by csql, as one transaction, on the database of
+ * the request, logged in as _DBID / _DBPASSWD.
+ *
+ * Run as SQL statements, the changes are replicated to the other nodes of an
+ * HA database, which changes made through the C API of the engine are not.
+ *   - the database must be running, as for cm_ts_*_user (): a server of
+ *     another mode or no server is an error, csql is not run standalone.
+ *   - an HA database is reached as <dbname>@127.0.0.1, the server of this
+ *     node, as _op_db_login () did.
+ *   - the statements are given in a file, not on the command line, so that a
+ *     password in them is not seen in the process list. The file is removed
+ *     when csql ends.
+ *   - csql runs them with --no-auto-commit and stops at the first error, so
+ *     they are committed only when all of them succeed.
+ *   - lock timeout and isolation are those of the other csql runs of CMS
+ *     (TRANSACTION_NO_WAIT_MODE_ENVP), the ones _op_db_login () set.
+ *
+ * task_code (in) : TS_* of the task, for the name of the file
+ *
+ * return: ERR_NO_ERROR, or an ERR_* with _dbmt_error set; ERR_WITH_MSG with
+ *         the message of csql when a statement fails
+ */
+static int
+run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int task_code, char *_dbmt_error)
+{
+  char dbname_at_hostname[MAXHOSTNAMELEN + DB_NAME_LEN];
+  char cmd_name[CUBRID_CMD_NAME_LEN];
+  char input_file[PATH_MAX];
+  char task_name[TASKNAME_LEN];
+  const char *argv[15];
+  char *dbname, *dbuser, *dbpasswd;
+  int argc = 0;
+  int ha_mode = 0;
+  int retval;
+  T_DB_SERVICE_MODE db_mode;
+
+  dbname = nv_get_val (req, "_DBNAME");
+  dbuser = nv_get_val (req, "_DBID");
+  dbpasswd = nv_get_val (req, "_DBPASSWD");
+
+  if (dbname == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbname");
+      return ERR_PARAM_MISSING;
+    }
+  if (dbuser == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
+      return ERR_PARAM_MISSING;
+    }
+  if (!_isRegisteredDB (dbname))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
+      return ERR_DB_NONEXISTANT;
+    }
+
+  db_mode = cms_database_mode (dbname, &ha_mode);
+  if (db_mode != DB_SERVICE_MODE_CS)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
+      return (db_mode == DB_SERVICE_MODE_SA) ? ERR_STANDALONE_MODE : ERR_DB_INACTIVE;
+    }
+
+  if (gen_tempfile_path (input_file, sco.dbmt_tmp_dir, "dbmt_task", task_code, sizeof (input_file)) < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+  retval = write_db_user_sql_file (input_file, statements);
+  if (retval != ERR_NO_ERROR)
+    {
+      return retval;
+    }
+
+  snprintf (cmd_name, sizeof (cmd_name), "%s/%s%s", sco.szCubrid, CUBRID_DIR_BIN, UTIL_CSQL_NAME);
+  argv[argc++] = cmd_name;
+  argv[argc++] = "--" CSQL_CS_MODE_L;
+  argv[argc++] = "--" CSQL_USER_L;
+  argv[argc++] = dbuser;
+  argv[argc++] = "--" CSQL_PASSWORD_L;
+  argv[argc++] = (dbpasswd != NULL) ? dbpasswd : "";
+  argv[argc++] = "--" CSQL_NO_AUTO_COMMIT_L;
+  argv[argc++] = "--" CSQL_INPUT_FILE_L;
+  argv[argc++] = input_file;
+  if (ha_mode != 0)
+    {
+      append_host_to_dbname (dbname_at_hostname, dbname, sizeof (dbname_at_hostname));
+      argv[argc++] = dbname_at_hostname;
+    }
+  else
+    {
+      argv[argc++] = dbname;
+    }
+  argv[argc++] = NULL;
+
+  snprintf (task_name, sizeof (task_name), "%s", "csql");
+  {
+    const char *extra_envp[] = TRANSACTION_NO_WAIT_MODE_ENVP;
+
+    retval = run_child_with_msg (argv, 1, task_name, NULL, _dbmt_error, extra_envp);
+  }
+
+  unlink (input_file);
   return retval;
 }
 
