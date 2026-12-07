@@ -106,6 +106,26 @@
                "virtual": "normal"
             },
             {
+               "classname": "_db_sensitivity_label",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_sensitivity_label_grade",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_sensitivity_label_info_type",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_sensitivity_label_source",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
                "classname": "_db_serial",
                "owner": "DBA",
                "virtual": "normal"
@@ -236,6 +256,26 @@
                "virtual": "normal"
             },
             {
+               "classname": "db_sensitivity_label",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
+               "classname": "db_sensitivity_label_grade",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
+               "classname": "db_sensitivity_label_info_type",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
+               "classname": "db_sensitivity_label_source",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
                "classname": "db_serial",
                "owner": "DBA",
                "virtual": "view"
@@ -332,6 +372,11 @@
             },
             {
                "classname": "information_schema.schemata",
+               "owner": "INFORMATION_SCHEMA",
+               "virtual": "view"
+            },
+            {
+               "classname": "information_schema.sensitivity_labels",
                "owner": "INFORMATION_SCHEMA",
                "virtual": "view"
             },
