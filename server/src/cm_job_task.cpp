@@ -87,6 +87,7 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include <set>
 #include <algorithm>
 
 #include<assert.h>
@@ -343,6 +344,17 @@ static int run_db_user_sql (nvplist *req, const std::vector<std::string> &statem
 static SQL_BACKSLASH_MODE read_db_backslash_mode (const char *dbname);
 static void collect_nv_section_values (nvplist *req, const char *section, std::vector<std::string> &values);
 static int report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error);
+
+/* the groups and the privileges of a database user, as updateuser finds them before changing them */
+struct db_user_state
+{
+  std::vector<std::string> direct_groups;
+  std::set<std::string> granted_classes;
+};
+
+static int read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error);
+static int read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error);
+static bool contains_db_name (const std::vector<std::string> &names, const std::string &name);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
 
@@ -928,6 +940,32 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
   return retval;
 }
 
+/*
+ * ts_update_user () - updateuser: ALTER USER, REVOKE and GRANT, run by csql
+ * as one transaction so that an HA database replicates them to the other
+ * nodes (CBRD-28630). The engine's cm_ts_update_user () changed the user
+ * through the C API, which makes no replication log.
+ *
+ *   username       : the user to change
+ *   userpass       : the new password, if given; "" and "__NULL__" are refused
+ *   groups         : the groups the user is a member of after the request.
+ *                    The user leaves its other direct groups, also when
+ *                    groups is not given, as cm_ts_update_user () did.
+ *   removemembers  : users that stop being members of the user
+ *   addmembers     : users that become members of the user
+ *   authorization  : when given, the privileges of the user on classes other
+ *                    than system classes are replaced by <class>:<value>
+ *                    (build_grant_sql ()); a system class is skipped
+ *
+ * The groups and the privileges the user has are read first, through the
+ * C API (cm_ts_userinfo (), cm_ts_class_info ()): reading needs no
+ * replication. Only the differences are run as statements.
+ *
+ * A group, member or class that does not exist, or a GRANT or REVOKE the
+ * login user may not run, fails the request and nothing is changed.
+ * cm_ts_update_user () skipped a group, member or class that did not exist,
+ * and a GRANT that failed.
+ */
 int
 ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -935,11 +973,22 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
   const char *new_db_user_pass;
   char *db_name;
   int ret;
+  std::vector<std::string> groups, remove_members, add_members, statements;
+  std::set<std::string> system_classes;
+  db_user_state state;
+  std::string sql;
+  DB_USER_SQL_STATUS status = DB_USER_SQL_OK;
+  int sect, sect_len;
 
   new_db_user_name = nv_get_val (req, "username");
   new_db_user_pass = nv_get_val (req, "userpass");
   db_name = nv_get_val (req, "_DBNAME");
 
+  if (new_db_user_name == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
   if (new_db_user_pass)
     {
       if (uStringEqual (new_db_user_pass, "__NULL__")
@@ -950,10 +999,118 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-  ret = cm_ts_update_user (req, res, _dbmt_error);
+  ret = read_db_user_state (req, new_db_user_name, state, _dbmt_error);
   if (ret != ERR_NO_ERROR)
     {
       return ret;
+    }
+
+  if (new_db_user_pass != NULL)
+    {
+      status = build_alter_user_password_sql (new_db_user_name, new_db_user_pass,
+					      read_db_backslash_mode (db_name), sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+
+  /* the user leaves the direct groups it is not asked to be in, and joins the others */
+  collect_nv_section_values (req, "groups", groups);
+  for (const std::string &group : state.direct_groups)
+    {
+      if (!contains_db_name (groups, group))
+	{
+	  status = build_drop_member_sql (group, new_db_user_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+    }
+  for (const std::string &group : groups)
+    {
+      if (!contains_db_name (state.direct_groups, group))
+	{
+	  status = build_add_member_sql (group, new_db_user_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+    }
+
+  collect_nv_section_values (req, "removemembers", remove_members);
+  for (const std::string &member : remove_members)
+    {
+      status = build_drop_member_sql (new_db_user_name, member, sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+  collect_nv_section_values (req, "addmembers", add_members);
+  for (const std::string &member : add_members)
+    {
+      status = build_add_member_sql (new_db_user_name, member, sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+
+  nv_locate (req, "authorization", &sect, &sect_len);
+  if (sect >= 0)
+    {
+      ret = read_db_system_classes (req, system_classes, _dbmt_error);
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
+
+      for (const std::string &class_name : state.granted_classes)
+	{
+	  if (system_classes.count (class_name) > 0)
+	    {
+	      continue;
+	    }
+	  status = build_revoke_all_sql (new_db_user_name, class_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+
+      for (int i = 0; i < sect_len; i++)
+	{
+	  char *class_name, *value;
+
+	  nv_lookup (req, sect + i, &class_name, &value);
+	  if (class_name == NULL || value == NULL || system_classes.count (class_name) > 0)
+	    {
+	      continue;
+	    }
+	  status = build_grant_sql (new_db_user_name, class_name, atoi (value), statements);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	}
+    }
+
+  if (!statements.empty ())
+    {
+      ret = run_db_user_sql (req, statements, TS_UPDATEUSER, _dbmt_error);
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
     }
 
 #ifndef PK_AUTHENTICAITON
@@ -12051,6 +12208,161 @@ collect_nv_section_values (nvplist *req, const char *section, std::vector<std::s
 	  values.push_back (value);
 	}
     }
+}
+
+/*
+ * contains_db_name () - whether names holds name, compared as the engine
+ * compares user names: without case, for ASCII letters.
+ */
+static bool
+contains_db_name (const std::vector<std::string> &names, const std::string &name)
+{
+  for (const std::string &n : names)
+    {
+      if (uStringEqualIgnoreCase (n.c_str (), name.c_str ()))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * read_db_user_state () - the direct groups of user and the classes it has
+ * privileges on, from the answer of userinfo (cm_ts_userinfo ()):
+ *
+ *   open:user, name:<NAME>, id:..., open:groups, group:<g>..., close:groups,
+ *   open:authorization, <class>:<value>..., close:authorization, close:user
+ *
+ * A class is listed once for each grantor; granted_classes holds it once.
+ *
+ * return: ERR_NO_ERROR, the error of cm_ts_userinfo (), or ERR_WITH_MSG when
+ *         the user does not exist
+ */
+static int
+read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error)
+{
+  nvplist *info = nv_create (5, NULL, "\n", ":", "\n");
+  enum
+  {
+    OUTSIDE, IN_USER, IN_GROUPS, IN_AUTHORIZATION
+  } where = OUTSIDE;
+  bool is_target = false, found = false;
+  int retval;
+
+  if (info == NULL)
+    {
+      return ERR_MEM_ALLOC;
+    }
+
+  retval = cm_ts_userinfo (req, info, _dbmt_error);
+  if (retval != ERR_NO_ERROR)
+    {
+      nv_destroy (info);
+      return retval;
+    }
+
+  for (int i = 0; i < info->nvplist_leng; i++)
+    {
+      char *name, *value;
+
+      nv_lookup (info, i, &name, &value);
+      if (name == NULL || value == NULL)
+	{
+	  continue;
+	}
+
+      if (strcmp (name, "open") == 0)
+	{
+	  if (strcmp (value, "user") == 0)
+	    {
+	      where = IN_USER;
+	      is_target = false;
+	    }
+	  else if (where == IN_USER && strcmp (value, "groups") == 0)
+	    {
+	      where = IN_GROUPS;
+	    }
+	  else if (where == IN_USER && strcmp (value, "authorization") == 0)
+	    {
+	      where = IN_AUTHORIZATION;
+	    }
+	}
+      else if (strcmp (name, "close") == 0)
+	{
+	  where = (strcmp (value, "user") == 0) ? OUTSIDE : IN_USER;
+	}
+      else if (where == IN_USER && strcmp (name, "name") == 0)
+	{
+	  is_target = uStringEqualIgnoreCase (value, user);
+	  found = found || is_target;
+	}
+      else if (is_target && where == IN_GROUPS && strcmp (name, "group") == 0)
+	{
+	  state.direct_groups.push_back (value);
+	}
+      else if (is_target && where == IN_AUTHORIZATION)
+	{
+	  state.granted_classes.insert (name);
+	}
+    }
+  nv_destroy (info);
+
+  if (!found)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "User \"%s\" does not exist.", user);
+      return ERR_WITH_MSG;
+    }
+  return ERR_NO_ERROR;
+}
+
+/*
+ * read_db_system_classes () - the names of the system classes of the
+ * database, from the "systemclass" section of the answer of classinfo
+ * (cm_ts_class_info ()). updateuser leaves the privileges on them alone, as
+ * cm_ts_update_user () did.
+ *
+ * return: ERR_NO_ERROR, or the error of cm_ts_class_info ()
+ */
+static int
+read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error)
+{
+  nvplist *info = nv_create (5, NULL, "\n", ":", "\n");
+  bool in_system = false;
+  int retval;
+
+  if (info == NULL)
+    {
+      return ERR_MEM_ALLOC;
+    }
+
+  retval = cm_ts_class_info (req, info, _dbmt_error);
+  if (retval != ERR_NO_ERROR)
+    {
+      nv_destroy (info);
+      return retval;
+    }
+
+  for (int i = 0; i < info->nvplist_leng; i++)
+    {
+      char *name, *value;
+
+      nv_lookup (info, i, &name, &value);
+      if (name == NULL || value == NULL)
+	{
+	  continue;
+	}
+      if (strcmp (value, "systemclass") == 0 && (strcmp (name, "open") == 0 || strcmp (name, "close") == 0))
+	{
+	  in_system = (strcmp (name, "open") == 0);
+	}
+      else if (in_system && strcmp (name, "classname") == 0)
+	{
+	  system_classes.insert (value);
+	}
+    }
+  nv_destroy (info);
+  return ERR_NO_ERROR;
 }
 
 /*

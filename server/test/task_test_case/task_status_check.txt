@@ -263,6 +263,17 @@ updateuser_nullpasswd,failure
 // omitting "userpass" means "keep the current password", only "__NULL__" and
 // an empty string are rejected (ts_update_user, cm_job_task.cpp:830).
 updateuser_nopasswd
+// authorization 259 on public.athlete: GRANT INSERT and GRANT SELECT ... WITH
+// GRANT OPTION, run with the group changes in one transaction
+updateuser_grant
+// the privileges on public.athlete are revoked and SELECT on public.game is given
+updateuser_regrant
+// a GRANT on a class that does not exist fails the request, nothing is changed
+updateuser_noclass,failure
+// a user that does not exist is found missing before csql runs
+updateuser_notexist,failure
+// a password that cannot be quoted (a newline) is refused before csql runs
+updateuser_badpasswd,failure
 // a user name that cannot be quoted as [name] is refused before csql runs
 deleteuser_badname,failure
 deleteuser
