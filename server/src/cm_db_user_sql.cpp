@@ -458,7 +458,11 @@ build_revoke_all_sql (const std::string &user, const std::string &class_name, st
 /*
  * SQL_SELECT_PARTITIONS - the partitions of the database that the login user
  * can see, one row each: "]<owner>.<partition class>]<owner>.<partitioned
- * class>]", as db_get_class_name () names them (userinfo), lowercase. The
+ * class>]", as db_get_class_name () names them (userinfo), lowercase, for
+ * CUBRID 11.2 or later, whose classes belong to the schema of their owner.
+ * SQL_SELECT_PARTITIONS_WITHOUT_OWNER is the same before 11.2, where a class
+ * name has no owner and db_partition has no owner_name:
+ * "]<partition class>]<partitioned class>]". The
  * ']' around the names find them in any output format of csql, and the
  * alias keeps them out of the column title: a name holding ']' cannot be
  * quoted for a statement anyway (quote_sql_identifier ()).
@@ -469,6 +473,9 @@ build_revoke_all_sql (const std::string &user, const std::string &class_name, st
 const char *const SQL_SELECT_PARTITIONS =
 	"SELECT ']' || LOWER ([owner_name]) || '.' || [partition_class_name] || ']' || LOWER ([owner_name]) || '.'"
 	" || [class_name] || ']' AS [p] FROM [db_partition]";
+
+const char *const SQL_SELECT_PARTITIONS_WITHOUT_OWNER =
+	"SELECT ']' || [partition_class_name] || ']' || [class_name] || ']' AS [p] FROM [db_partition]";
 
 /*
  * parse_partition_row () - the partition and its partitioned class from a

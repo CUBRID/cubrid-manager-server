@@ -12399,7 +12399,9 @@ read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, cha
  * read_db_partitions () - the partitions of the database the login user can
  * see, each with its partitioned class, by csql (SQL_SELECT_PARTITIONS).
  * The relation comes from the catalog, not from the names, as a class may
- * have a name like that of a partition.
+ * have a name like that of a partition. Before CUBRID 11.2 a class name has
+ * no owner, and db_partition no owner_name, so the query has none either
+ * (SQL_SELECT_PARTITIONS_WITHOUT_OWNER).
  *
  * return: ERR_NO_ERROR, or the error of csql
  */
@@ -12417,7 +12419,10 @@ read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_
       return ERR_TMPFILE_OPEN_FAIL;
     }
 
-  retval = run_csql_statement (SQL_SELECT_PARTITIONS, nv_get_val (req, "_DBNAME"), nv_get_val (req, "_DBID"),
+  const char *sql = (CUBRID_VERS (cubrid_version_major, cubrid_version_minor) < 1102)
+		    ? SQL_SELECT_PARTITIONS_WITHOUT_OWNER : SQL_SELECT_PARTITIONS;
+
+  retval = run_csql_statement (sql, nv_get_val (req, "_DBNAME"), nv_get_val (req, "_DBID"),
 			       nv_get_val (req, "_DBPASSWD"), output_file, _dbmt_error);
   if (retval == ERR_NO_ERROR)
     {

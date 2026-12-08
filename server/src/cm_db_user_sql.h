@@ -88,6 +88,7 @@ DB_USER_SQL_STATUS build_drop_user_sql (const std::string &user, std::string &sq
 DB_USER_SQL_STATUS build_grant_sql (const std::string &user, const std::string &class_name, int authorization,
 				    std::vector<std::string> &statements);
 extern const char *const SQL_SELECT_PARTITIONS;
+extern const char *const SQL_SELECT_PARTITIONS_WITHOUT_OWNER;
 bool parse_partition_row (const std::string &line, std::string &partition, std::string &partitioned_class);
 bool is_revoked_with_partitioned_class (const std::string &class_name,
 					const std::map<std::string, std::string> &partition_of,

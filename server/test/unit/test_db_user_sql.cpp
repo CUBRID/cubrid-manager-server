@@ -446,6 +446,8 @@ test_partition (void)
   /* rows of SQL_SELECT_PARTITIONS as csql prints them */
   partition_row ("']public.t__p__p0]public.t]'", true, "public.t__p__p0", "public.t");
   partition_row ("  ']dba.pt__p__p1]dba.pt]'  \n", true, "dba.pt__p__p1", "dba.pt");
+  /* before 11.2: no owner (SQL_SELECT_PARTITIONS_WITHOUT_OWNER) */
+  partition_row ("']pt__p__p0]pt]'", true, "pt__p__p0", "pt");
   partition_row ("p", false, "", "");
   partition_row ("=== <Result of SELECT Command in Line 1> ===", false, "", "");
   partition_row ("2 rows selected. (0.001 sec) Committed.", false, "", "");
