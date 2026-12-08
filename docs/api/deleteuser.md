@@ -55,7 +55,7 @@ The task runs `DROP USER [username]`, and on success removes the auto-execute qu
 ```
 {
    "__EXEC_TIME" : "45 ms",
-   "note" : "In the command from line 2,<end>ERROR: User \"yifan\" is invalid.<end>",
+   "note" : "In the command from line 1,<end>ERROR: User \"yifan\" is invalid.<end>",
    "status" : "failure",
    "task" : "deleteuser"
 }

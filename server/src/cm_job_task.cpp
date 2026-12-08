@@ -12110,11 +12110,19 @@ run_csql_statement (const char *sql_stat, char *dbname, char *dbuser,
 
 /*
  * write_db_user_sql_file () - write statements, each ended by ';', and a
- * COMMIT into the new file path.
+ * COMMIT into the new file path, all on one line.
  *
- * The statements follow SET SYSTEM PARAMETERS 'commit_on_shutdown=no', so
- * that csql, stopping at an error before the COMMIT, rolls the statements
- * before it back when it ends, whatever cubrid.conf sets.
+ * csql runs a file line by line (single-line execution) and runs all the
+ * statements a line completes as one buffer: it stops at the first error in
+ * the buffer, so the COMMIT on the same line runs only when all the
+ * statements before it succeed. Statements on lines of their own would each
+ * run on their own, and csql would go on after one fails and run the COMMIT.
+ * A control character, a line break included, is refused in a name or a
+ * password (cm_db_user_sql.cpp), so a statement cannot break the line.
+ *
+ * The line starts with SET SYSTEM PARAMETERS 'commit_on_shutdown=no', so
+ * that csql, stopping before the COMMIT, rolls the statements back when it
+ * ends, whatever cubrid.conf sets.
  *
  * The file can hold the password of a database user, so it is created
  * readable and writable by this process' user only, and must not exist.
@@ -12125,16 +12133,16 @@ run_csql_statement (const char *sql_stat, char *dbname, char *dbuser,
 static int
 write_db_user_sql_file (const char *path, const std::vector<std::string> &statements)
 {
-  std::string script = "SET SYSTEM PARAMETERS 'commit_on_shutdown=no';\n";
+  std::string script = "SET SYSTEM PARAMETERS 'commit_on_shutdown=no';";
   size_t done = 0;
   bool written = true;
   int fd;
 
   for (const std::string &statement : statements)
     {
-      script += statement + ";\n";
+      script += " " + statement + ";";
     }
-  script += "COMMIT;\n";
+  script += " COMMIT;\n";
 
 #if defined (WINDOWS)
   fd = _open (path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
@@ -12494,13 +12502,13 @@ report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error)
  *     not show it. Giving it another way (logging in as PUBLIC and then
  *     CALL login () from the file) would fail on a database whose PUBLIC has
  *     a password; it is left to a separate issue for all csql runs of CMS.
- *   - csql runs them with --no-auto-commit and --no-single-line, so they
- *     are committed only when all of them succeed: csql reads the file as
- *     one buffer, stops at the first error and rolls back when it ends
- *     (commit_on_shutdown=no, write_db_user_sql_file ()). In its default
- *     single-line execution csql runs each statement on its own, goes on
- *     after one fails and runs the COMMIT at the end, committing the
- *     statements before the error.
+ *   - csql runs them with --no-auto-commit, all on one line of the file, so
+ *     they are committed only when all of them succeed
+ *     (write_db_user_sql_file ()). csql keeps its default single-line
+ *     execution: it parses each line as a buffer that keeps the text of the
+ *     statements, which HA replicates. With --no-single-line it parses the
+ *     file as a stream, keeps no text (sql_user_text), and
+ *     do_replicate_statement () replicates nothing.
  *   - lock timeout and isolation are those of the other csql runs of CMS
  *     (TRANSACTION_NO_WAIT_MODE_ENVP), the ones _op_db_login () set.
  *
@@ -12569,7 +12577,6 @@ run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int t
   argv[argc++] = "--" CSQL_PASSWORD_L;
   argv[argc++] = (dbpasswd != NULL) ? dbpasswd : "";
   argv[argc++] = "--" CSQL_NO_AUTO_COMMIT_L;
-  argv[argc++] = "--" CSQL_NO_SINGLE_LINE_L;
   argv[argc++] = "--" CSQL_INPUT_FILE_L;
   argv[argc++] = input_file;
   if (ha_mode != 0)
