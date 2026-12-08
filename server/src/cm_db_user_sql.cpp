@@ -456,31 +456,69 @@ build_revoke_all_sql (const std::string &user, const std::string &class_name, st
 }
 
 /*
- * is_partition_of_listed_class () - whether class_name is a partition of a
- * partitioned class that classes holds.
+ * SQL_SELECT_PARTITIONS - the partitions of the database that the login user
+ * can see, one row each: "]<owner>.<partition class>]<owner>.<partitioned
+ * class>]", as db_get_class_name () names them (userinfo), lowercase. The
+ * ']' around the names find them in any output format of csql, and the
+ * alias keeps them out of the column title: a name holding ']' cannot be
+ * quoted for a statement anyway (quote_sql_identifier ()).
  *
- * The engine names a partition <class>__p__<partition> (PARTITIONED_SUB_CLASS_TAG
- * of parse_tree.h), so "public.t__p__p0" is a partition of "public.t". Each
- * "__p__" in the name is tried, since the class or the partition may have one
- * in its own name.
+ * db_partition lists the partitions only, not the partitioned classes, and
+ * PUBLIC can read it.
+ */
+const char *const SQL_SELECT_PARTITIONS =
+	"SELECT ']' || LOWER ([owner_name]) || '.' || [partition_class_name] || ']' || LOWER ([owner_name]) || '.'"
+	" || [class_name] || ']' AS [p] FROM [db_partition]";
+
+/*
+ * parse_partition_row () - the partition and its partitioned class from a
+ * line of the output of SQL_SELECT_PARTITIONS.
+ *
+ * return: true and both set when the line holds a row, false otherwise
+ */
+bool
+parse_partition_row (const std::string &line, std::string &partition, std::string &partitioned_class)
+{
+  std::string::size_type first = line.find (']');
+  std::string::size_type second, third;
+
+  if (first == std::string::npos)
+    {
+      return false;
+    }
+  second = line.find (']', first + 1);
+  if (second == std::string::npos)
+    {
+      return false;
+    }
+  third = line.find (']', second + 1);
+  if (third == std::string::npos || second == first + 1 || third == second + 1)
+    {
+      return false;
+    }
+
+  partition = line.substr (first + 1, second - first - 1);
+  partitioned_class = line.substr (second + 1, third - second - 1);
+  return true;
+}
+
+/*
+ * is_revoked_with_partitioned_class () - whether the REVOKE of class_name is
+ * left to that of its partitioned class: class_name is a partition
+ * (partition_of, from SQL_SELECT_PARTITIONS) and its partitioned class is
+ * among revoked_classes.
  *
  * REVOKE on a partitioned class revokes on its partitions too
  * (au_revoke_class ()), and a REVOKE on one of them after it finds no grant
- * and fails; updateuser does not revoke on such a partition on its own.
+ * and fails. A class that is not a partition, whatever its name, is revoked
+ * on its own.
  */
 bool
-is_partition_of_listed_class (const std::string &class_name, const std::set<std::string> &classes)
+is_revoked_with_partitioned_class (const std::string &class_name,
+				   const std::map<std::string, std::string> &partition_of,
+				   const std::set<std::string> &revoked_classes)
 {
-  static const std::string partition_tag = "__p__";
-  std::string::size_type pos = class_name.find (partition_tag);
+  std::map<std::string, std::string>::const_iterator it = partition_of.find (class_name);
 
-  while (pos != std::string::npos)
-    {
-      if (pos > 0 && pos + partition_tag.size () < class_name.size () && classes.count (class_name.substr (0, pos)) > 0)
-	{
-	  return true;
-	}
-      pos = class_name.find (partition_tag, pos + 1);
-    }
-  return false;
+  return it != partition_of.end () && revoked_classes.count (it->second) > 0;
 }

@@ -30,6 +30,7 @@
 
 #include <stdio.h>
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -415,39 +416,58 @@ test_revoke (void)
 }
 
 static void
-partition_of (const std::string &class_name, const std::set<std::string> &classes, bool expect)
+partition_row (const std::string &line, bool expect, const std::string &expect_partition,
+	       const std::string &expect_class)
 {
-  bool got = is_partition_of_listed_class (class_name, classes);
+  std::string partition = untouched, partitioned_class = untouched;
+  bool got = parse_partition_row (line, partition, partitioned_class);
 
-  check_result (("partition of a listed class: \"" + class_name + "\"").c_str (), DB_USER_SQL_OK, DB_USER_SQL_OK,
-		got ? "yes" : "no", expect ? "yes" : "no");
+  check_result (("partition row: \"" + line + "\"").c_str (), DB_USER_SQL_OK, DB_USER_SQL_OK,
+		got ? partition + " of " + partitioned_class : "none",
+		expect ? expect_partition + " of " + expect_class : "none");
+}
+
+static void
+revoked_with (const std::string &class_name, const std::map<std::string, std::string> &partition_of,
+	      const std::set<std::string> &revoked, bool expect)
+{
+  bool got = is_revoked_with_partitioned_class (class_name, partition_of, revoked);
+
+  check_result (("revoked with its partitioned class: \"" + class_name + "\"").c_str (), DB_USER_SQL_OK,
+		DB_USER_SQL_OK, got ? "yes" : "no", expect ? "yes" : "no");
 }
 
 static void
 test_partition (void)
 {
-  std::set<std::string> classes;
+  std::map<std::string, std::string> partition_of;
+  std::set<std::string> revoked;
 
-  classes.insert ("public.t");
-  classes.insert ("public.t__p__p0");
-  classes.insert ("public.a__p__b");
-  classes.insert ("athlete");
+  /* rows of SQL_SELECT_PARTITIONS as csql prints them */
+  partition_row ("']public.t__p__p0]public.t]'", true, "public.t__p__p0", "public.t");
+  partition_row ("  ']dba.pt__p__p1]dba.pt]'  \n", true, "dba.pt__p__p1", "dba.pt");
+  partition_row ("p", false, "", "");
+  partition_row ("=== <Result of SELECT Command in Line 1> ===", false, "", "");
+  partition_row ("2 rows selected. (0.001 sec) Committed.", false, "", "");
+  partition_row ("']]public.t]'", false, "", "");
+  partition_row ("']public.t__p__p0]]'", false, "", "");
+  partition_row ("']public.t__p__p0]public.t'", false, "", "");
 
-  partition_of ("public.t__p__p0", classes, true);
-  partition_of ("public.t__p__p1", classes, true);
-  partition_of ("public.t", classes, false);
-  partition_of ("athlete", classes, false);
-  /* the partitioned class is not in the list */
-  partition_of ("public.u__p__p0", classes, false);
-  partition_of ("athlete__p__x", classes, true);
-  /* a class or a partition with "__p__" in its own name */
-  partition_of ("public.a__p__b__p__p0", classes, true);
-  partition_of ("public.a__p__b", classes, false);
-  partition_of ("public.t__p__p__p__x", classes, true);
-  /* "__p__" without a class or a partition name */
-  partition_of ("__p__p0", classes, false);
-  partition_of ("public.t__p__", classes, false);
-  partition_of ("", classes, false);
+  partition_of["public.t__p__p0"] = "public.t";
+  partition_of["public.t__p__p1"] = "public.t";
+  partition_of["public.u__p__p0"] = "public.u";
+  revoked.insert ("public.t");
+  revoked.insert ("public.t__p__p0");
+  revoked.insert ("public.t__p__archive");
+  revoked.insert ("public.u__p__p0");
+
+  revoked_with ("public.t__p__p0", partition_of, revoked, true);
+  revoked_with ("public.t", partition_of, revoked, false);
+  /* a table of its own with a name like a partition */
+  revoked_with ("public.t__p__archive", partition_of, revoked, false);
+  /* a partition whose partitioned table the user has no privilege on */
+  revoked_with ("public.u__p__p0", partition_of, revoked, false);
+  revoked_with ("athlete", partition_of, revoked, false);
 }
 
 int

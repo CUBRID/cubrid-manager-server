@@ -354,6 +354,7 @@ struct db_user_state
 
 static int read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error);
 static int read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error);
+static int read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_of, char *_dbmt_error);
 static bool contains_db_name (const std::vector<std::string> &names, const std::string &name);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
@@ -956,8 +957,9 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
  *   authorization  : when given, the privileges of the user on classes other
  *                    than system classes are replaced by <class>:<value>
  *                    (build_grant_sql ()); a system class is skipped. A
- *                    partition is not revoked on its own when its
- *                    partitioned class is: that REVOKE revokes on it too.
+ *                    partition (db_partition) is not revoked on its own
+ *                    when its partitioned class is: that REVOKE revokes on
+ *                    it too.
  *
  * REVOKE revokes what the class owner gave when the login user is a DBA or
  * the owner (au_compare_grantor_and_return ()). A privilege the user got from
@@ -983,6 +985,7 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
   int ret;
   std::vector<std::string> groups, remove_members, add_members, statements;
   std::set<std::string> system_classes;
+  std::map<std::string, std::string> partition_of;
   db_user_state state;
   std::string sql;
   DB_USER_SQL_STATUS status = DB_USER_SQL_OK;
@@ -1080,11 +1083,25 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 	{
 	  return ret;
 	}
+      for (const std::string &class_name : state.granted_classes)
+	{
+	  /* the name of every partition has it (PARTITIONED_SUB_CLASS_TAG): read the partitions only then */
+	  if (class_name.find ("__p__") != std::string::npos)
+	    {
+	      ret = read_db_partitions (req, partition_of, _dbmt_error);
+	      if (ret != ERR_NO_ERROR)
+		{
+		  return ret;
+		}
+	      break;
+	    }
+	}
 
       for (const std::string &class_name : state.granted_classes)
 	{
 	  /* a partition loses its privileges by the REVOKE on its partitioned class */
-	  if (system_classes.count (class_name) > 0 || is_partition_of_listed_class (class_name, state.granted_classes))
+	  if (system_classes.count (class_name) > 0
+	      || is_revoked_with_partitioned_class (class_name, partition_of, state.granted_classes))
 	    {
 	      continue;
 	    }
@@ -12376,6 +12393,54 @@ read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, cha
     }
   nv_destroy (info);
   return ERR_NO_ERROR;
+}
+
+/*
+ * read_db_partitions () - the partitions of the database the login user can
+ * see, each with its partitioned class, by csql (SQL_SELECT_PARTITIONS).
+ * The relation comes from the catalog, not from the names, as a class may
+ * have a name like that of a partition.
+ *
+ * return: ERR_NO_ERROR, or the error of csql
+ */
+static int
+read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_of, char *_dbmt_error)
+{
+  char output_file[PATH_MAX];
+  char line[LINE_MAX];
+  std::string partition, partitioned_class;
+  FILE *fp;
+  int retval;
+
+  if (gen_tempfile_path (output_file, sco.dbmt_tmp_dir, "dbmt_task", TS_UPDATEUSER, sizeof (output_file)) < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+
+  retval = run_csql_statement (SQL_SELECT_PARTITIONS, nv_get_val (req, "_DBNAME"), nv_get_val (req, "_DBID"),
+			       nv_get_val (req, "_DBPASSWD"), output_file, _dbmt_error);
+  if (retval == ERR_NO_ERROR)
+    {
+      fp = fopen (output_file, "r");
+      if (fp == NULL)
+	{
+	  retval = ERR_TMPFILE_OPEN_FAIL;
+	}
+      else
+	{
+	  while (fgets (line, sizeof (line), fp) != NULL)
+	    {
+	      if (parse_partition_row (line, partition, partitioned_class))
+		{
+		  partition_of[partition] = partitioned_class;
+		}
+	    }
+	  fclose (fp);
+	}
+    }
+
+  unlink (output_file);
+  return retval;
 }
 
 /*
