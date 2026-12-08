@@ -510,22 +510,120 @@ parse_partition_row (const std::string &line, std::string &partition, std::strin
 }
 
 /*
- * is_revoked_with_partitioned_class () - whether the REVOKE of class_name is
- * left to that of its partitioned class: class_name is a partition
- * (partition_of, from SQL_SELECT_PARTITIONS) and its partitioned class is
- * among revoked_classes.
- *
- * REVOKE on a partitioned class revokes on its partitions too
- * (au_revoke_class ()), and a REVOKE on one of them after it finds no grant
- * and fails. A class that is not a partition, whatever its name, is revoked
- * on its own.
+ * lower_ascii () - name with its ASCII letters in lowercase. The engine keeps
+ * class names in lowercase and compares them without case.
+ */
+static std::string
+lower_ascii (const std::string &name)
+{
+  std::string lower = name;
+
+  for (std::string::size_type i = 0; i < lower.size (); i++)
+    {
+      if (lower[i] >= 'A' && lower[i] <= 'Z')
+	{
+	  lower[i] = (char) (lower[i] - 'A' + 'a');
+	}
+    }
+  return lower;
+}
+
+/*
+ * has_partition_name () - whether class_name could be a partition: the engine
+ * names every partition <class>__p__<partition> (PARTITIONED_SUB_CLASS_TAG
+ * of parse_tree.h). Only then are the partitions read from db_partition
+ * (SQL_SELECT_PARTITIONS); the name alone does not tell a partition.
  */
 bool
-is_revoked_with_partitioned_class (const std::string &class_name,
-				   const std::map<std::string, std::string> &partition_of,
-				   const std::set<std::string> &revoked_classes)
+has_partition_name (const std::string &class_name)
 {
-  std::map<std::string, std::string>::const_iterator it = partition_of.find (class_name);
+  return lower_ascii (class_name).find ("__p__") != std::string::npos;
+}
 
-  return it != partition_of.end () && revoked_classes.count (it->second) > 0;
+/*
+ * find_partitioned_class () - the partitioned class of class_name when
+ * partition_of (from SQL_SELECT_PARTITIONS, lowercase) has it as a
+ * partition, compared without case.
+ *
+ * return: true and partitioned_class set when class_name is a partition
+ */
+bool
+find_partitioned_class (const std::string &class_name, const std::map<std::string, std::string> &partition_of,
+			std::string &partitioned_class)
+{
+  std::map<std::string, std::string>::const_iterator it = partition_of.find (lower_ascii (class_name));
+
+  if (it == partition_of.end ())
+    {
+      return false;
+    }
+  partitioned_class = it->second;
+  return true;
+}
+
+/*
+ * plan_class_revokes () - the classes updateuser revokes all the privileges
+ * of the user on, for the classes it has privileges on.
+ *
+ * SQL refuses GRANT and REVOKE on a partition ("Invalid partition
+ * requests.", name resolution of the engine), while GRANT and REVOKE on a
+ * partitioned class give and take the privileges on its partitions too
+ * (au_grant_class (), au_revoke_class ()). So a partition is revoked through
+ * its partitioned class:
+ *   - a system class is left alone, as cm_ts_update_user () did.
+ *   - for a partition, its partitioned class goes to revoke_classes.
+ *   - when the user has privileges on a partition but none on its
+ *     partitioned class (given through the C API, as db_grant () allowed),
+ *     the partitioned class goes to grant_first_classes too: a GRANT on it
+ *     first gives the user an entry on it and on each partition, so that the
+ *     REVOKE finds them all.
+ *   - any other class goes to revoke_classes.
+ * Each class is listed once, in the order of its name.
+ */
+void
+plan_class_revokes (const std::set<std::string> &granted_classes, const std::set<std::string> &system_classes,
+		    const std::map<std::string, std::string> &partition_of, std::vector<std::string> &revoke_classes,
+		    std::vector<std::string> &grant_first_classes)
+{
+  std::set<std::string> granted_lower, revoke_set, grant_first_set;
+  std::string partitioned_class;
+
+  for (const std::string &class_name : granted_classes)
+    {
+      granted_lower.insert (lower_ascii (class_name));
+    }
+
+  for (const std::string &class_name : granted_classes)
+    {
+      if (system_classes.count (class_name) > 0)
+	{
+	  continue;
+	}
+      if (!find_partitioned_class (class_name, partition_of, partitioned_class))
+	{
+	  revoke_set.insert (class_name);
+	  continue;
+	}
+      if (granted_lower.count (lower_ascii (partitioned_class)) == 0)
+	{
+	  grant_first_set.insert (partitioned_class);
+	}
+      revoke_set.insert (partitioned_class);
+    }
+
+  /* a partitioned class the user has privileges on comes from userinfo, maybe in another case */
+  for (const std::string &class_name : revoke_set)
+    {
+      bool listed = false;
+
+      for (const std::string &other : revoke_classes)
+	{
+	  listed = listed || lower_ascii (other) == lower_ascii (class_name);
+	}
+      if (!listed)
+	{
+	  revoke_classes.push_back (class_name);
+	}
+    }
+  grant_first_classes.assign (grant_first_set.begin (), grant_first_set.end ());
 }

@@ -428,13 +428,39 @@ partition_row (const std::string &line, bool expect, const std::string &expect_p
 }
 
 static void
-revoked_with (const std::string &class_name, const std::map<std::string, std::string> &partition_of,
-	      const std::set<std::string> &revoked, bool expect)
+partitioned_class_of (const std::string &class_name, const std::map<std::string, std::string> &partition_of,
+		      const std::string &expect)
 {
-  bool got = is_revoked_with_partitioned_class (class_name, partition_of, revoked);
+  std::string got = untouched;
+  bool found = find_partitioned_class (class_name, partition_of, got);
 
-  check_result (("revoked with its partitioned class: \"" + class_name + "\"").c_str (), DB_USER_SQL_OK,
-		DB_USER_SQL_OK, got ? "yes" : "no", expect ? "yes" : "no");
+  check_result (("partitioned class of \"" + class_name + "\"").c_str (), DB_USER_SQL_OK, DB_USER_SQL_OK,
+		found ? got : "none", expect.empty () ? "none" : expect);
+}
+
+static std::string
+joined_names (const std::vector<std::string> &names)
+{
+  std::string result;
+
+  for (std::vector<std::string>::size_type i = 0; i < names.size (); i++)
+    {
+      result += (i > 0 ? " " : "") + names[i];
+    }
+  return result;
+}
+
+static void
+revokes (const char *what, const std::set<std::string> &granted, const std::set<std::string> &system_classes,
+	 const std::map<std::string, std::string> &partition_of, const std::string &expect_revoke,
+	 const std::string &expect_grant_first)
+{
+  std::vector<std::string> revoke_classes, grant_first_classes;
+
+  plan_class_revokes (granted, system_classes, partition_of, revoke_classes, grant_first_classes);
+  check_result (what, DB_USER_SQL_OK, DB_USER_SQL_OK,
+		"revoke [" + joined_names (revoke_classes) + "] grant first [" + joined_names (grant_first_classes) + "]",
+		"revoke [" + expect_revoke + "] grant first [" + expect_grant_first + "]");
 }
 
 static void
@@ -458,18 +484,46 @@ test_partition (void)
   partition_of["public.t__p__p0"] = "public.t";
   partition_of["public.t__p__p1"] = "public.t";
   partition_of["public.u__p__p0"] = "public.u";
-  revoked.insert ("public.t");
-  revoked.insert ("public.t__p__p0");
-  revoked.insert ("public.t__p__archive");
-  revoked.insert ("public.u__p__p0");
 
-  revoked_with ("public.t__p__p0", partition_of, revoked, true);
-  revoked_with ("public.t", partition_of, revoked, false);
+  partitioned_class_of ("public.t__p__p0", partition_of, "public.t");
+  partitioned_class_of ("PUBLIC.T__P__P1", partition_of, "public.t");
+  partitioned_class_of ("public.t", partition_of, "");
   /* a table of its own with a name like a partition */
-  revoked_with ("public.t__p__archive", partition_of, revoked, false);
-  /* a partition whose partitioned table the user has no privilege on */
-  revoked_with ("public.u__p__p0", partition_of, revoked, false);
-  revoked_with ("athlete", partition_of, revoked, false);
+  partitioned_class_of ("public.t__p__archive", partition_of, "");
+  partitioned_class_of ("athlete", partition_of, "");
+
+  partition_row ("']PUBLIC.x]y]'", true, "PUBLIC.x", "y");
+
+  std::set<std::string> none, system_classes, granted;
+
+  system_classes.insert ("db_root");
+
+  granted.insert ("public.t");
+  granted.insert ("public.t__p__p0");
+  granted.insert ("public.t__p__p1");
+  granted.insert ("public.t__p__archive");
+  granted.insert ("db_root");
+  revokes ("revoke a partitioned table, not its partitions", granted, system_classes, partition_of,
+	   "public.t public.t__p__archive", "");
+
+  granted.clear ();
+  granted.insert ("public.u__p__p0");
+  granted.insert ("athlete");
+  revokes ("a partition without its partitioned table: grant it first", granted, system_classes, partition_of,
+	   "athlete public.u", "public.u");
+
+  granted.clear ();
+  granted.insert ("PUBLIC.T");
+  granted.insert ("public.t__p__p0");
+  revokes ("the partitioned table in another case", granted, system_classes, partition_of, "PUBLIC.T", "");
+
+  revokes ("no privileges", none, system_classes, partition_of, "", "");
+
+  /* has_partition_name () */
+  partitioned_class_of ("", partition_of, "");
+  check_result ("has_partition_name", DB_USER_SQL_OK, DB_USER_SQL_OK,
+		std::string (has_partition_name ("public.t__p__p0") ? "y" : "n") + (has_partition_name ("T__P__X") ? "y" : "n")
+		+ (has_partition_name ("athlete") ? "y" : "n"), "yyn");
 }
 
 int

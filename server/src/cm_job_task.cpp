@@ -355,6 +355,7 @@ struct db_user_state
 static int read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error);
 static int read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error);
 static int read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_of, char *_dbmt_error);
+static bool request_has_partition_name (nvplist *req, int sect, int sect_len);
 static bool contains_db_name (const std::vector<std::string> &names, const std::string &name);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
@@ -851,7 +852,9 @@ ts_userinfo (nvplist *req, nvplist *res, char *_dbmt_error)
  *   groups         : the groups the user becomes a member of
  *   addmembers     : the users that become members of the user
  *   authorization  : <class>:<value>, the privileges on each class
- *                    (build_grant_sql ())
+ *                    (build_grant_sql ()). A partition (db_partition) is
+ *                    not granted: SQL refuses GRANT on it, and it gets the
+ *                    privileges of its partitioned class.
  *
  * A group, member or class that does not exist, or a GRANT that the login
  * user may not give, fails the request and nothing is created.
@@ -863,6 +866,7 @@ ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error)
   const char *user = nv_get_val (req, "username");
   const char *password = nv_get_val (req, "userpass");
   std::vector<std::string> groups, members, statements;
+  std::map<std::string, std::string> partition_of;
   std::string sql;
   DB_USER_SQL_STATUS status;
   int sect, sect_len;
@@ -889,12 +893,23 @@ ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error)
   statements.push_back (sql);
 
   nv_locate (req, "authorization", &sect, &sect_len);
+  if (sect >= 0 && request_has_partition_name (req, sect, sect_len))
+    {
+      int ret = read_db_partitions (req, partition_of, _dbmt_error);
+
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
+    }
   for (int i = 0; sect >= 0 && i < sect_len; i++)
     {
       char *class_name, *value;
+      std::string partitioned_class;
 
       nv_lookup (req, sect + i, &class_name, &value);
-      if (class_name == NULL || value == NULL)
+      /* a partition gets the privileges of its partitioned class: SQL refuses GRANT on it */
+      if (class_name == NULL || value == NULL || find_partitioned_class (class_name, partition_of, partitioned_class))
 	{
 	  continue;
 	}
@@ -956,10 +971,13 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
  *   addmembers     : users that become members of the user
  *   authorization  : when given, the privileges of the user on classes other
  *                    than system classes are replaced by <class>:<value>
- *                    (build_grant_sql ()); a system class is skipped. A
- *                    partition (db_partition) is not revoked on its own
- *                    when its partitioned class is: that REVOKE revokes on
- *                    it too.
+ *                    (build_grant_sql ()); a system class is skipped.
+ *                    SQL refuses GRANT and REVOKE on a partition
+ *                    (db_partition): a partition of the request is not
+ *                    granted, as it gets the privileges of its partitioned
+ *                    class, and a partition the user has privileges on is
+ *                    revoked through its partitioned class
+ *                    (plan_class_revokes ()).
  *
  * REVOKE revokes what the class owner gave when the login user is a DBA or
  * the owner (au_compare_grantor_and_return ()). A privilege the user got from
@@ -986,6 +1004,7 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
   std::vector<std::string> groups, remove_members, add_members, statements;
   std::set<std::string> system_classes;
   std::map<std::string, std::string> partition_of;
+  std::vector<std::string> revoke_classes, grant_first_classes;
   db_user_state state;
   std::string sql;
   DB_USER_SQL_STATUS status = DB_USER_SQL_OK;
@@ -1083,28 +1102,34 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 	{
 	  return ret;
 	}
-      for (const std::string &class_name : state.granted_classes)
-	{
-	  /* the name of every partition has it (PARTITIONED_SUB_CLASS_TAG): read the partitions only then */
-	  if (class_name.find ("__p__") != std::string::npos)
-	    {
-	      ret = read_db_partitions (req, partition_of, _dbmt_error);
-	      if (ret != ERR_NO_ERROR)
-		{
-		  return ret;
-		}
-	      break;
-	    }
-	}
+      bool may_have_partition = false;
 
       for (const std::string &class_name : state.granted_classes)
 	{
-	  /* a partition loses its privileges by the REVOKE on its partitioned class */
-	  if (system_classes.count (class_name) > 0
-	      || is_revoked_with_partitioned_class (class_name, partition_of, state.granted_classes))
+	  may_have_partition = may_have_partition || has_partition_name (class_name);
+	}
+      may_have_partition = may_have_partition || request_has_partition_name (req, sect, sect_len);
+      if (may_have_partition)
+	{
+	  ret = read_db_partitions (req, partition_of, _dbmt_error);
+	  if (ret != ERR_NO_ERROR)
 	    {
-	      continue;
+	      return ret;
 	    }
+	}
+
+      /* a partition is revoked through its partitioned class (plan_class_revokes ()) */
+      plan_class_revokes (state.granted_classes, system_classes, partition_of, revoke_classes, grant_first_classes);
+      for (const std::string &class_name : grant_first_classes)
+	{
+	  status = build_grant_sql (new_db_user_name, class_name, SQL_PRIV_SELECT, statements);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	}
+      for (const std::string &class_name : revoke_classes)
+	{
 	  status = build_revoke_all_sql (new_db_user_name, class_name, sql);
 	  if (status != DB_USER_SQL_OK)
 	    {
@@ -1116,9 +1141,12 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
       for (int i = 0; i < sect_len; i++)
 	{
 	  char *class_name, *value;
+	  std::string partitioned_class;
 
 	  nv_lookup (req, sect + i, &class_name, &value);
-	  if (class_name == NULL || value == NULL || system_classes.count (class_name) > 0)
+	  /* a partition gets the privileges of its partitioned class: SQL refuses GRANT on it */
+	  if (class_name == NULL || value == NULL || system_classes.count (class_name) > 0
+	      || find_partitioned_class (class_name, partition_of, partitioned_class))
 	    {
 	      continue;
 	    }
@@ -12401,6 +12429,27 @@ read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, cha
     }
   nv_destroy (info);
   return ERR_NO_ERROR;
+}
+
+/*
+ * request_has_partition_name () - whether a class of the authorization
+ * section of req (sect, sect_len of nv_locate ()) could be a partition
+ * (has_partition_name ()), so that the partitions are to be read.
+ */
+static bool
+request_has_partition_name (nvplist *req, int sect, int sect_len)
+{
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *class_name, *value;
+
+      nv_lookup (req, sect + i, &class_name, &value);
+      if (class_name != NULL && has_partition_name (class_name))
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 /*
