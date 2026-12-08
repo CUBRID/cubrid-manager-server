@@ -454,3 +454,33 @@ build_revoke_all_sql (const std::string &user, const std::string &class_name, st
   sql = "REVOKE ALL PRIVILEGES ON " + quoted_class + " FROM " + quoted_user;
   return DB_USER_SQL_OK;
 }
+
+/*
+ * is_partition_of_listed_class () - whether class_name is a partition of a
+ * partitioned class that classes holds.
+ *
+ * The engine names a partition <class>__p__<partition> (PARTITIONED_SUB_CLASS_TAG
+ * of parse_tree.h), so "public.t__p__p0" is a partition of "public.t". Each
+ * "__p__" in the name is tried, since the class or the partition may have one
+ * in its own name.
+ *
+ * REVOKE on a partitioned class revokes on its partitions too
+ * (au_revoke_class ()), and a REVOKE on one of them after it finds no grant
+ * and fails; updateuser does not revoke on such a partition on its own.
+ */
+bool
+is_partition_of_listed_class (const std::string &class_name, const std::set<std::string> &classes)
+{
+  static const std::string partition_tag = "__p__";
+  std::string::size_type pos = class_name.find (partition_tag);
+
+  while (pos != std::string::npos)
+    {
+      if (pos > 0 && pos + partition_tag.size () < class_name.size () && classes.count (class_name.substr (0, pos)) > 0)
+	{
+	  return true;
+	}
+      pos = class_name.find (partition_tag, pos + 1);
+    }
+  return false;
+}

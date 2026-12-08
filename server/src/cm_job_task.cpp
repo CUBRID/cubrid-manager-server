@@ -955,7 +955,15 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
  *   addmembers     : users that become members of the user
  *   authorization  : when given, the privileges of the user on classes other
  *                    than system classes are replaced by <class>:<value>
- *                    (build_grant_sql ()); a system class is skipped
+ *                    (build_grant_sql ()); a system class is skipped. A
+ *                    partition is not revoked on its own when its
+ *                    partitioned class is: that REVOKE revokes on it too.
+ *
+ * REVOKE revokes what the class owner gave when the login user is a DBA or
+ * the owner (au_compare_grantor_and_return ()). A privilege the user got from
+ * another user (who had it with the grant option) is not found then, and the
+ * request fails with "GRANT not found."; cm_ts_update_user () ignored that
+ * and left the privilege. That user has to revoke it first.
  *
  * The groups and the privileges the user has are read first, through the
  * C API (cm_ts_userinfo (), cm_ts_class_info ()): reading needs no
@@ -1075,7 +1083,8 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 
       for (const std::string &class_name : state.granted_classes)
 	{
-	  if (system_classes.count (class_name) > 0)
+	  /* a partition loses its privileges by the REVOKE on its partitioned class */
+	  if (system_classes.count (class_name) > 0 || is_partition_of_listed_class (class_name, state.granted_classes))
 	    {
 	      continue;
 	    }

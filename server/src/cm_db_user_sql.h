@@ -32,6 +32,7 @@
 #ifndef _CM_DB_USER_SQL_H_
 #define _CM_DB_USER_SQL_H_
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,8 @@ DB_USER_SQL_STATUS build_drop_member_sql (const std::string &group, const std::s
 DB_USER_SQL_STATUS build_drop_user_sql (const std::string &user, std::string &sql);
 DB_USER_SQL_STATUS build_grant_sql (const std::string &user, const std::string &class_name, int authorization,
 				    std::vector<std::string> &statements);
+bool is_partition_of_listed_class (const std::string &class_name, const std::set<std::string> &classes);
+
 DB_USER_SQL_STATUS build_revoke_all_sql (const std::string &user, const std::string &class_name, std::string &sql);
 
 #endif /* _CM_DB_USER_SQL_H_ */

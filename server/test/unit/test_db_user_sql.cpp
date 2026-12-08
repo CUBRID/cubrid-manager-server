@@ -30,6 +30,7 @@
 
 #include <stdio.h>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -413,6 +414,42 @@ test_revoke (void)
   check_result ("revoke, empty user", status, DB_USER_SQL_INVALID_NAME, sql, untouched);
 }
 
+static void
+partition_of (const std::string &class_name, const std::set<std::string> &classes, bool expect)
+{
+  bool got = is_partition_of_listed_class (class_name, classes);
+
+  check_result (("partition of a listed class: \"" + class_name + "\"").c_str (), DB_USER_SQL_OK, DB_USER_SQL_OK,
+		got ? "yes" : "no", expect ? "yes" : "no");
+}
+
+static void
+test_partition (void)
+{
+  std::set<std::string> classes;
+
+  classes.insert ("public.t");
+  classes.insert ("public.t__p__p0");
+  classes.insert ("public.a__p__b");
+  classes.insert ("athlete");
+
+  partition_of ("public.t__p__p0", classes, true);
+  partition_of ("public.t__p__p1", classes, true);
+  partition_of ("public.t", classes, false);
+  partition_of ("athlete", classes, false);
+  /* the partitioned class is not in the list */
+  partition_of ("public.u__p__p0", classes, false);
+  partition_of ("athlete__p__x", classes, true);
+  /* a class or a partition with "__p__" in its own name */
+  partition_of ("public.a__p__b__p__p0", classes, true);
+  partition_of ("public.a__p__b", classes, false);
+  partition_of ("public.t__p__p__p__x", classes, true);
+  /* "__p__" without a class or a partition name */
+  partition_of ("__p__p0", classes, false);
+  partition_of ("public.t__p__", classes, false);
+  partition_of ("", classes, false);
+}
+
 int
 main (void)
 {
@@ -425,6 +462,7 @@ main (void)
   test_drop_user ();
   test_grant ();
   test_revoke ();
+  test_partition ();
 
   printf ("%d of %d checks failed\n", failures, checks);
   return (failures == 0) ? 0 : 1;
