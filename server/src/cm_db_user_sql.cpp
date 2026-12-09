@@ -469,13 +469,17 @@ build_revoke_all_sql (const std::string &user, const std::string &class_name, st
  *
  * db_partition lists the partitions only, not the partitioned classes, and
  * PUBLIC can read it.
+ *
+ * CONCAT (), not ||: || joins strings only under pipes_as_concat=yes, the
+ * default, and is OR under pipes_as_concat=no, where the query would be a
+ * syntax error.
  */
 const char *const SQL_SELECT_PARTITIONS =
-	"SELECT ']' || LOWER ([owner_name]) || '.' || [partition_class_name] || ']' || LOWER ([owner_name]) || '.'"
-	" || [class_name] || ']' AS [p] FROM [db_partition]";
+	"SELECT CONCAT (']', LOWER ([owner_name]), '.', [partition_class_name], ']', LOWER ([owner_name]), '.',"
+	" [class_name], ']') AS [p] FROM [db_partition]";
 
 const char *const SQL_SELECT_PARTITIONS_WITHOUT_OWNER =
-	"SELECT ']' || [partition_class_name] || ']' || [class_name] || ']' AS [p] FROM [db_partition]";
+	"SELECT CONCAT (']', [partition_class_name], ']', [class_name], ']') AS [p] FROM [db_partition]";
 
 /*
  * parse_partition_row () - the partition and its partitioned class from a

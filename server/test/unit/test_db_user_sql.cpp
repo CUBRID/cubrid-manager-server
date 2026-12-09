@@ -472,6 +472,12 @@ test_partition (void)
   /* rows of SQL_SELECT_PARTITIONS as csql prints them */
   partition_row ("']public.t__p__p0]public.t]'", true, "public.t__p__p0", "public.t");
   partition_row ("  ']dba.pt__p__p1]dba.pt]'  \n", true, "dba.pt__p__p1", "dba.pt");
+  /* the queries hold no ||, which is OR under pipes_as_concat=no */
+  check_result ("SQL_SELECT_PARTITIONS without ||", DB_USER_SQL_OK, DB_USER_SQL_OK,
+		std::string (SQL_SELECT_PARTITIONS).find ("||") == std::string::npos ? "none" : "||", "none");
+  check_result ("SQL_SELECT_PARTITIONS_WITHOUT_OWNER without ||", DB_USER_SQL_OK, DB_USER_SQL_OK,
+		std::string (SQL_SELECT_PARTITIONS_WITHOUT_OWNER).find ("||") == std::string::npos ? "none" : "||", "none");
+
   /* before 11.2: no owner (SQL_SELECT_PARTITIONS_WITHOUT_OWNER) */
   partition_row ("']pt__p__p0]pt]'", true, "pt__p__p0", "pt");
   partition_row ("p", false, "", "");
