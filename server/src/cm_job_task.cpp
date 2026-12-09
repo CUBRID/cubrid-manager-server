@@ -976,7 +976,9 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
  *                    (db_partition): a partition of the request is not
  *                    granted, as it gets the privileges of its partitioned
  *                    class, and a partition the user has privileges on is
- *                    revoked through its partitioned class
+ *                    revoked through its partitioned class. A partitioned
+ *                    class is granted SELECT before its REVOKE, for its
+ *                    partitions made after the user got the privileges
  *                    (plan_class_revokes ()).
  *
  * REVOKE revokes what the class owner gave when the login user is a DBA or
@@ -1102,11 +1104,13 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 	{
 	  return ret;
 	}
+      /* a class the user has privileges on may be partitioned, with partitions not named among them
+       * (plan_class_revokes ()): read the partitions then, or when the request may name one */
       bool may_have_partition = false;
 
       for (const std::string &class_name : state.granted_classes)
 	{
-	  may_have_partition = may_have_partition || has_partition_name (class_name);
+	  may_have_partition = may_have_partition || system_classes.count (class_name) == 0;
 	}
       may_have_partition = may_have_partition || request_has_partition_name (req, sect, sect_len);
       if (may_have_partition)

@@ -510,18 +510,25 @@ test_partition (void)
   granted.insert ("public.t__p__archive");
   granted.insert ("db_root");
   revokes ("revoke a partitioned table, not its partitions", granted, system_classes, partition_of,
-	   "public.t public.t__p__archive", "");
+	   "public.t public.t__p__archive", "public.t");
 
   granted.clear ();
   granted.insert ("public.u__p__p0");
   granted.insert ("athlete");
-  revokes ("a partition without its partitioned table: grant it first", granted, system_classes, partition_of,
+  revokes ("a partition listed alone", granted, system_classes, partition_of,
 	   "athlete public.u", "public.u");
 
   granted.clear ();
   granted.insert ("PUBLIC.T");
   granted.insert ("public.t__p__p0");
-  revokes ("the partitioned table in another case", granted, system_classes, partition_of, "PUBLIC.T", "");
+  revokes ("the partitioned table in another case", granted, system_classes, partition_of, "PUBLIC.T", "PUBLIC.T");
+
+  /* partitions made after the GRANT have no entry: the partitioned table alone is listed */
+  granted.clear ();
+  granted.insert ("public.t");
+  granted.insert ("athlete");
+  revokes ("a partitioned table whose partitions are not listed", granted, system_classes, partition_of,
+	   "athlete public.t", "public.t");
 
   revokes ("no privileges", none, system_classes, partition_of, "", "");
 

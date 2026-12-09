@@ -570,17 +570,18 @@ find_partitioned_class (const std::string &class_name, const std::map<std::strin
  * of the user on, for the classes it has privileges on.
  *
  * SQL refuses GRANT and REVOKE on a partition ("Invalid partition
- * requests.", name resolution of the engine), while GRANT and REVOKE on a
- * partitioned class give and take the privileges on its partitions too
- * (au_grant_class (), au_revoke_class ()). So a partition is revoked through
- * its partitioned class:
+ * requests.", name resolution of the engine), and so do db_grant () and
+ * db_revoke (). GRANT and REVOKE on a partitioned class give and take the
+ * privileges on its partitions too (au_grant_class (), au_revoke_class ()):
  *   - a system class is left alone, as cm_ts_update_user () did.
  *   - for a partition, its partitioned class goes to revoke_classes.
- *   - when the user has privileges on a partition but none on its
- *     partitioned class (given through the C API, as db_grant () allowed),
- *     the partitioned class goes to grant_first_classes too: a GRANT on it
- *     first gives the user an entry on it and on each partition, so that the
- *     REVOKE finds them all.
+ *   - a partitioned class to revoke goes to grant_first_classes too. A
+ *     partition made after the GRANT on its partitioned class (ALTER TABLE
+ *     ... PARTITION BY, ADD PARTITION) gets no entry of the user, and the
+ *     REVOKE on the partitioned class then fails on it with "GRANT not
+ *     found.". A GRANT on the partitioned class first gives an entry on each
+ *     partition, and the REVOKE ALL after it takes them all, with what the
+ *     GRANT gave.
  *   - any other class goes to revoke_classes.
  * Each class is listed once, in the order of its name.
  */
@@ -589,12 +590,12 @@ plan_class_revokes (const std::set<std::string> &granted_classes, const std::set
 		    const std::map<std::string, std::string> &partition_of, std::vector<std::string> &revoke_classes,
 		    std::vector<std::string> &grant_first_classes)
 {
-  std::set<std::string> granted_lower, revoke_set, grant_first_set;
+  std::set<std::string> partitioned_lower, revoke_set;
   std::string partitioned_class;
 
-  for (const std::string &class_name : granted_classes)
+  for (const std::pair<const std::string, std::string> &partition : partition_of)
     {
-      granted_lower.insert (lower_ascii (class_name));
+      partitioned_lower.insert (lower_ascii (partition.second));
     }
 
   for (const std::string &class_name : granted_classes)
@@ -603,16 +604,14 @@ plan_class_revokes (const std::set<std::string> &granted_classes, const std::set
 	{
 	  continue;
 	}
-      if (!find_partitioned_class (class_name, partition_of, partitioned_class))
+      if (find_partitioned_class (class_name, partition_of, partitioned_class))
+	{
+	  revoke_set.insert (partitioned_class);
+	}
+      else
 	{
 	  revoke_set.insert (class_name);
-	  continue;
 	}
-      if (granted_lower.count (lower_ascii (partitioned_class)) == 0)
-	{
-	  grant_first_set.insert (partitioned_class);
-	}
-      revoke_set.insert (partitioned_class);
     }
 
   /* a partitioned class the user has privileges on comes from userinfo, maybe in another case */
@@ -624,10 +623,14 @@ plan_class_revokes (const std::set<std::string> &granted_classes, const std::set
 	{
 	  listed = listed || lower_ascii (other) == lower_ascii (class_name);
 	}
-      if (!listed)
+      if (listed)
 	{
-	  revoke_classes.push_back (class_name);
+	  continue;
+	}
+      revoke_classes.push_back (class_name);
+      if (partitioned_lower.count (lower_ascii (class_name)) > 0)
+	{
+	  grant_first_classes.push_back (class_name);
 	}
     }
-  grant_first_classes.assign (grant_first_set.begin (), grant_first_set.end ());
 }
