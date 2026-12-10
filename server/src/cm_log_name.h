@@ -44,6 +44,8 @@ bool ut_is_regular_file_mode (unsigned int st_mode);
  * too, whatever its name. cubrid.conf is read here as the engine reads it
  * (ini_parser.c, system_parameter.c), without depending on the engine.
  */
+bool ut_get_db_conf_param (std::istream &conf, const std::string &dbname, const std::string &key,
+			   std::string &value);
 bool ut_get_db_err_log_param (std::istream &conf, const std::string &dbname, std::string &value);
 bool ut_resolve_err_log_param (const std::string &param, const std::string &log_dir, std::string &path);
 bool ut_is_same_path (const std::string &path1, const std::string &path2);

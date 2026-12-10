@@ -193,13 +193,49 @@ classinfo
 // optimizedb  # removed: duplicate of the earlier optimizedb; alatestdb is already deleted here
 updateattribute
 userinfo
+// a user name that cannot be quoted as [name] is refused before csql runs
+createuser_badname,failure
 createuser
+// CREATE USER of an existing user fails in csql
+createuser_exists,failure
+// a group that does not exist fails the request (cm_ts_create_user () skipped it)
+createuser_nogroup,failure
+// authorization 259 = SELECT, INSERT and the grant option of SELECT on a demodb
+// table of owner public (11.2 or later): GRANT INSERT and GRANT SELECT ... WITH
+// GRANT OPTION, run in the transaction of CREATE USER
+createuser_grant
+// a GRANT on a class that does not exist fails the request, and CREATE USER of
+// the same request is not committed
+createuser_grant_noclass,failure
+// yifan_grant has 259 (SELECT and INSERT, SELECT with the grant option) on
+// public.athlete, and yifan_noclass of the failed request does not exist
+userinfo_after_grant
+deleteuser_grant
 updateuser
 updateuser_nullpasswd,failure
 // omitting "userpass" means "keep the current password", only "__NULL__" and
 // an empty string are rejected (ts_update_user, cm_job_task.cpp:830).
 updateuser_nopasswd
+// authorization 259 on public.athlete: GRANT INSERT and GRANT SELECT ... WITH
+// GRANT OPTION, run with the group changes in one transaction
+updateuser_grant
+// the privileges on public.athlete are revoked and SELECT on public.game is given
+updateuser_regrant
+// a GRANT on a class that does not exist fails the request, nothing is changed
+updateuser_noclass,failure
+// yifan has SELECT on public.game only: updateuser_regrant revoked the
+// privileges on public.athlete, and the REVOKE of the failed
+// updateuser_noclass was rolled back
+userinfo_after_regrant
+// a user that does not exist is found missing before csql runs
+updateuser_notexist,failure
+// a password that cannot be quoted (a newline) is refused before csql runs
+updateuser_badpasswd,failure
+// a user name that cannot be quoted as [name] is refused before csql runs
+deleteuser_badname,failure
 deleteuser
+// the user is gone: DROP USER fails in csql, and the error comes back
+deleteuser_notexist,failure
 /* other tasks */
 unloadinfo
 loadaccesslog,success
