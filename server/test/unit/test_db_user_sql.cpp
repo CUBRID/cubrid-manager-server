@@ -532,6 +532,20 @@ test_partition (void)
 
   revokes ("no privileges", none, system_classes, partition_of, "", "");
 
+  /* the catalog classes are not in the classinfo of a login user not of DBA */
+  granted.clear ();
+  granted.insert ("_db_class");
+  granted.insert ("_DB_AUTH");
+  granted.insert ("db_root");
+  granted.insert ("athlete");
+  revokes ("catalog classes not in system_classes", granted, system_classes, partition_of, "athlete", "");
+  check_result ("is_system_class_name", DB_USER_SQL_OK, DB_USER_SQL_OK,
+		std::string (is_system_class_name ("_db_class", none) ? "y" : "n")
+		+ (is_system_class_name ("db_root", system_classes) ? "y" : "n")
+		+ (is_system_class_name ("db_class", none) ? "y" : "n")
+		+ (is_system_class_name ("_db", none) ? "y" : "n")
+		+ (is_system_class_name ("public._db_x", none) ? "y" : "n"), "yynnn");
+
   /* has_partition_name () */
   partitioned_class_of ("", partition_of, "");
   check_result ("has_partition_name", DB_USER_SQL_OK, DB_USER_SQL_OK,

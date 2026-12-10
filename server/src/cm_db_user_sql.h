@@ -91,6 +91,7 @@ extern const char *const SQL_SELECT_PARTITIONS;
 extern const char *const SQL_SELECT_PARTITIONS_WITHOUT_OWNER;
 bool parse_partition_row (const std::string &line, std::string &partition, std::string &partitioned_class);
 bool has_partition_name (const std::string &class_name);
+bool is_system_class_name (const std::string &class_name, const std::set<std::string> &system_classes);
 bool find_partitioned_class (const std::string &class_name, const std::map<std::string, std::string> &partition_of,
 			     std::string &partitioned_class);
 void plan_class_revokes (const std::set<std::string> &granted_classes, const std::set<std::string> &system_classes,

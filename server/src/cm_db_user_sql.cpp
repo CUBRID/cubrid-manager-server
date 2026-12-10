@@ -566,6 +566,24 @@ find_partitioned_class (const std::string &class_name, const std::map<std::strin
 }
 
 /*
+ * is_system_class_name () - whether updateuser leaves the privileges on
+ * class_name alone, as cm_ts_update_user () did for a system class
+ * (db_is_system_class ()).
+ *
+ * system_classes is the "systemclass" list of classinfo (cm_ts_class_info ()),
+ * which has only the classes the login user may select: a login user that is
+ * not of DBA does not see the catalog classes (_db_class, _db_auth, ...) in
+ * it, while userinfo shows the privileges of INFORMATION_SCHEMA on them. So a
+ * name with the prefix "_db_", which the engine keeps for its catalog
+ * classes, is a system class too.
+ */
+bool
+is_system_class_name (const std::string &class_name, const std::set<std::string> &system_classes)
+{
+  return system_classes.count (class_name) > 0 || lower_ascii (class_name).compare (0, 4, "_db_") == 0;
+}
+
+/*
  * plan_class_revokes () - the classes updateuser revokes all the privileges
  * of the user on, for the classes it has privileges on.
  *
@@ -573,7 +591,8 @@ find_partitioned_class (const std::string &class_name, const std::map<std::strin
  * requests.", name resolution of the engine), and so do db_grant () and
  * db_revoke (). GRANT and REVOKE on a partitioned class give and take the
  * privileges on its partitions too (au_grant_class (), au_revoke_class ()):
- *   - a system class is left alone, as cm_ts_update_user () did.
+ *   - a system class (is_system_class_name ()) is left alone, as
+ *     cm_ts_update_user () did.
  *   - for a partition, its partitioned class goes to revoke_classes.
  *   - a partitioned class to revoke goes to grant_first_classes too. A
  *     partition made after the GRANT on its partitioned class (ALTER TABLE
@@ -600,7 +619,7 @@ plan_class_revokes (const std::set<std::string> &granted_classes, const std::set
 
   for (const std::string &class_name : granted_classes)
     {
-      if (system_classes.count (class_name) > 0)
+      if (is_system_class_name (class_name, system_classes))
 	{
 	  continue;
 	}

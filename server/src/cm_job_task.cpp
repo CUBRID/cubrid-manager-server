@@ -971,7 +971,8 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
  *   addmembers     : users that become members of the user
  *   authorization  : when given, the privileges of the user on classes other
  *                    than system classes are replaced by <class>:<value>
- *                    (build_grant_sql ()); a system class is skipped.
+ *                    (build_grant_sql ()); a system class
+ *                    (is_system_class_name ()) is skipped.
  *                    SQL refuses GRANT and REVOKE on a partition
  *                    (db_partition): a partition of the request is not
  *                    granted, as it gets the privileges of its partitioned
@@ -1110,7 +1111,7 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 
       for (const std::string &class_name : state.granted_classes)
 	{
-	  may_have_partition = may_have_partition || system_classes.count (class_name) == 0;
+	  may_have_partition = may_have_partition || !is_system_class_name (class_name, system_classes);
 	}
       may_have_partition = may_have_partition || request_has_partition_name (req, sect, sect_len);
       if (may_have_partition)
@@ -1149,7 +1150,7 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 
 	  nv_lookup (req, sect + i, &class_name, &value);
 	  /* a partition gets the privileges of its partitioned class: SQL refuses GRANT on it */
-	  if (class_name == NULL || value == NULL || system_classes.count (class_name) > 0
+	  if (class_name == NULL || value == NULL || is_system_class_name (class_name, system_classes)
 	      || find_partitioned_class (class_name, partition_of, partitioned_class))
 	    {
 	      continue;
