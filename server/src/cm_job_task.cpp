@@ -12547,10 +12547,9 @@ report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error)
  *     password in them is not seen in the process list. The file is removed
  *     when csql ends. If cub_manager stops before that (kill, crash, reboot),
  *     the file (dbmt_task_*, 0600, readable only by the account of CMS) is
- *     left in dbmt_tmp_dir with the statements, a new password among them:
- *     nothing removes it when cub_manager starts. Cleaning dbmt_tmp_dir at
- *     start is left to a separate issue, for the temporary files of the other
- *     tasks too.
+ *     left in dbmt_tmp_dir with the statements, a new password among them,
+ *     until cub_manager starts again and removes it
+ *     (remove_left_task_files () of cm_httpd.cpp).
  *   - the password of the login user is given by --password, as every other
  *     csql run of CMS: csql takes a password only on its command line or
  *     from a terminal. csql overwrites it with '*' as soon as it reads its
