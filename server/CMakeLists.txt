@@ -196,6 +196,7 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_user.cpp
   ${CMS_SRC_DIR}/cm_http_server.cpp
   ${CMS_SRC_DIR}/cm_server_extend_interface.cpp
+  ${CMS_SRC_DIR}/cm_ha_applyinfo.cpp
   ${CMS_SRC_DIR}/cm_server_interface.cpp
   ${CMS_SRC_DIR}/cm_server_autoupdate.cpp
   ${CMS_SRC_DIR}/cm_ssl_cert.cpp

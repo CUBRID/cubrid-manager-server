@@ -41,6 +41,7 @@
 #if defined (WINDOWS)
 #include <winsock2.h>		/* gethostname (); it came with cm_mailer.h before */
 #endif
+#include "cm_ha_applyinfo.h"
 #include "cm_mon_stat.h"
 #include "cm_user.h"
 #include "cm_session_ip.h"
@@ -88,6 +89,8 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"writeprivatedata", 0, ext_write_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"setautoexecquery", 0, ext_set_autoexec_query, AU_DBC | AU_DBO | AU_JOB},
   {"gethaapplyinfo", 0, ext_get_ha_apply_info, AU_ANY},
+  {"ha_applyinfo_all", 0, ext_ha_applyinfo_all, AU_ANY},
+  {"ha_applyinfo", 0, ext_ha_applyinfo, AU_ANY},
   {"adddbmtuser_new", 0, ext_add_dbmt_user_new, AU_ADMIN},
   {"updatedbmtuser_new", 0, ext_update_dbmt_user_new, AU_ADMIN},
   {"getdbmtuserinfo_new", 0, ext_get_dbmt_user_info_new, AU_DBC | AU_DBO},
@@ -2148,159 +2151,10 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
 }
 
-static int _read_apply_info_cmd_output (const string &stdout_file, const string &stderr_file, string (& str_result)[8])
-{
-  ifstream in_file;
-  string line_buf;
-  unsigned found;
-
-  in_file.open (stderr_file.c_str(), ios::in);
-
-  if (getline (in_file, line_buf))
-    {
-      in_file.close();
-      return ERR_GENERAL_ERROR;
-    }
-
-  in_file.close();
-
-  in_file.open (stdout_file.c_str(), ios::in);
-
-  int i = 0;
-  int j = 4;
-  while (getline (in_file, line_buf))
-    {
-      if (line_buf.find ("Delay in Applying Copied Log") != string::npos)
-	{
-	  i = 2;
-	  continue;
-	}
-
-      if (line_buf.find ("Delayed log page count") != string::npos)
-	{
-	  found = (unsigned int) line_buf.find (":");
-
-	  str_result[i++] = line_buf.substr (found+2);
-	  continue;
-	}
-
-      if (line_buf.find ("Estimated Delay") != string::npos)
-	{
-
-	  unsigned int tmp_pos = (unsigned int) line_buf.find ("second(s)");
-	  found = (unsigned int) line_buf.find (":");
-
-	  str_result[i++] = line_buf.substr (found+2, tmp_pos-found-3);
-	  if (str_result[i-1] == "-")
-	    {
-	      str_result[i-1] = "";
-	    }
-	  continue;
-	}
-
-      if (line_buf.find ("*** Active") != string::npos)
-	{
-	  j = 6;
-	  continue;
-	}
-
-      if (line_buf.find ("EOF LSA") != string::npos)
-	{
-	  found = (unsigned int) line_buf.find (":");
-	  str_result[j] = line_buf.substr (found+2);
-	  found = (unsigned int) str_result [j].find (" ");
-	  str_result [j++].erase (found);
-
-	  found = (unsigned int) line_buf.find ("|");
-	  str_result[j++] = line_buf.substr (found+2);
-	}
-    }
-
-  return ERR_NO_ERROR;
-}
-
+/* the old request and response; the runner and the parser are those of ha_applyinfo (cm_ha_applyinfo.cpp) */
 int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
 {
-
-  string opt_applyinfo = "applyinfo";
-  string opt_L = "-L";
-  string opt_r = "-r";
-  string opt_a = "-a";
-  string copy_log_path;
-  string remote_host_name;
-  string dbname;
-  string str_result[8];
-
-  char cmd_name[CUBRID_CMD_NAME_LEN];
-  const char *argv[9];
-  char stdout_log_file[PATH_MAX];
-  char stderr_log_file[PATH_MAX];
-  char _dbmt_error[DBMT_ERROR_MSG_SIZE];
-
-  int retval;
-
-  Json::Value copied_active_eof_lsa, active_eof_lsa;
-
-  JSON_FIND_V (request, "copylogpath",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(copylogpath) missing in the request"));
-  JSON_FIND_V (request, "remotehostname",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
-  JSON_FIND_V (request, "dbname",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
-
-  gen_tempfile_path (stdout_log_file, sco.dbmt_tmp_dir, "cmhastop_out", TS_HA_STOP, PATH_MAX);
-  gen_tempfile_path (stderr_log_file, sco.dbmt_tmp_dir, "cmhastop_err", TS_HA_STOP, PATH_MAX);
-
-  copy_log_path = request["copylogpath"].asString();
-  if (!is_authorized_filename (copy_log_path.c_str (), FOR_READ, _dbmt_error))
-    {
-      return build_server_header (response, ERR_FILE_OPEN_FAIL, _dbmt_error);
-    }
-
-  remote_host_name = request["remotehostname"].asString();
-  dbname = request["dbname"].asString();
-
-  cubrid_cmd_name (cmd_name);
-
-  argv[0] = cmd_name;
-  argv[1] = opt_applyinfo.c_str();
-  argv[2] = opt_L.c_str();
-  argv[3] = copy_log_path.c_str();
-  argv[4] = opt_r.c_str();
-  argv[5] = remote_host_name.c_str();
-  argv[6] = opt_a.c_str();
-  argv[7] = dbname.c_str();
-  argv[8] = NULL;
-
-  run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, NULL);
-
-  if ((retval=_read_apply_info_cmd_output (stdout_log_file, stderr_log_file, str_result)) != ERR_NO_ERROR)
-    {
-      unlink (stdout_log_file);
-      unlink (stderr_log_file);
-      return build_server_header (response, retval, "Invalid options or command format!");
-    }
-
-  response["copyinglog_count"] = str_result[0];
-  response["copyinglog_estimated_time"] = str_result[1];
-  response["applyinglog_count"] = str_result[2];
-  response["applyinglog_estimated_time"] = str_result[3];
-
-  copied_active_eof_lsa.clear ();
-  active_eof_lsa.clear ();
-
-  copied_active_eof_lsa ["pageid"] = str_result[4];
-  copied_active_eof_lsa ["offset"] = str_result[5];
-  active_eof_lsa ["pageid"] = str_result[6];
-  active_eof_lsa ["offset"] = str_result[7];
-
-  response["copied_active_eof_lsa"] = copied_active_eof_lsa;
-  response["active_eof_lsa"] = active_eof_lsa;
-
-  unlink (stdout_log_file);
-  unlink (stderr_log_file);
-
-  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
+  return ha_applyinfo_legacy (request, response);
 }
 
 int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
