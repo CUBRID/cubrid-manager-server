@@ -3488,6 +3488,8 @@ json_str() {
 }
 # the failures that the automatic rollback leaves alone (status auto_rollback_note, plan auto_rollback.not_undone)
 AR_STALLED_WHY="master_start_stalled: the old master did not become active after the full restart; undoing would start the other nodes first and one of them would become the master, so the job stops there"
+AR_STATE_WHY="state_write_failed: the job's folder on this server cannot be written (its disk is full or read-only), and the undo log is kept there too; nothing is undone until there is room again"
+AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed=yes)"
 AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
 # auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
 auto_rollback_json() {
@@ -3497,8 +3499,8 @@ auto_rollback_json() {
   elif [ "$MODE" = apply ]; then why="undoing starts HA again only on a node where it does not run; the settings files are not changed by this task"
   else why="undoing stops the new nodes and puts the existing nodes' settings back with a reload; the running nodes keep running"
   fi
-  printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s}]}' \
-    "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")"
+  printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s},{"code":"state_write_failed","why":%s},{"code":"changed_after_job","why":%s}]}' \
+    "$([ "$AUTO_ROLLBACK" = 1 ] && echo true || echo false)" "$grp" "$(json_str "$why")" "$(json_str "$AR_STALLED_WHY")" "$(json_str "$AR_BLOCKED_WHY")" "$(json_str "$AR_STATE_WHY")" "$(json_str "$AR_CHANGED_WHY")"
 }
 # old_records_json: [{node, role, db, host, folder, folder_exists, copied_log_path, row}] of the plan: what an earlier
 # node of a name being added left on each node (host: that name; row: an applied position to delete, its path)
@@ -4385,6 +4387,7 @@ if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ] || [ "$FA
   # stop where it failed: report the step, the cause and everything changed so far; undo only on request
   if [ "$AUTO_ROLLBACK" = 1 ]; then
     JOB[auto_rollback_result]=not_run; JOB[auto_rollback_note]=$AR_STALLED_WHY
+    [ "$FAIL_CODE" = state_write_failed ] && JOB[auto_rollback_note]=$AR_STATE_WHY
   fi
   report_stop "$failed_at"
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
@@ -4402,7 +4405,7 @@ write_changes "$((failed_at + 1))"
 rb_changed
 if [ ${#RB_CHANGED[@]} -gt 0 ]; then
   JOB[changed_files]="${RB_CHANGED[*]}" JOB[undone]=no JOB[auto_rollback_result]=not_run
-  JOB[auto_rollback_note]="changed after the job: ${RB_CHANGED[*]}"
+  JOB[auto_rollback_note]="$AR_CHANGED_WHY (${RB_CHANGED[*]})"
   JOB[error_action]="Nothing was undone automatically. $(action_for changed_after_job)"
   hold_lock "files this job changed were changed again after it: ${RB_CHANGED[*]}"
   finish fail
