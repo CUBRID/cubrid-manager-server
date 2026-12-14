@@ -38,6 +38,7 @@ tests=(
   "test_file_write:cm_task_file.cpp"
   "test_script_path:cm_task_file.cpp"
   "test_smtp_client:cm_smtp_client.cpp"
+  "test_db_user_sql:cm_db_user_sql.cpp"
 )
 
 status=0

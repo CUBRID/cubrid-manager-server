@@ -365,6 +365,49 @@ test_db_err_log_param (void)
 	 "another path");
 }
 
+/* ut_get_db_conf_param (): key of dbname in cubrid.conf text conf gives expect ("": not set) */
+static void
+conf_param (const char *conf, const char *dbname, const char *key, const std::string &expect)
+{
+  char what[512];
+  std::istringstream in (conf);
+  std::string value;
+  bool got = ut_get_db_conf_param (in, dbname, key, value);
+
+  snprintf (what, sizeof (what), "%s of \"%s\" -> \"%s\" (got \"%s\")\n%s", key, dbname, expect.c_str (),
+	    got ? value.c_str () : "", conf);
+  check (expect.empty () ? !got : (got && value == expect), what);
+}
+
+/*
+ * Any parameter is read by the rules of error_log: createuser and updateuser
+ * read no_backslash_escapes, which csql uses to read a string (CBRD-28630).
+ */
+static void
+test_db_conf_param (void)
+{
+  const char *key = "no_backslash_escapes";
+
+  conf_param ("", "demodb", key, "");
+  conf_param ("[common]\ndata_buffer_size=512M\n", "demodb", key, "");
+  conf_param ("[common]\nno_backslash_escapes=no\n", "demodb", key, "no");
+  conf_param ("[common]\nNO_BACKSLASH_ESCAPES = No\n", "demodb", key, "No");
+  conf_param ("[common]\nno_backslash_escapes=no\n", "demodb", "NO_Backslash_Escapes", "no");
+  conf_param ("[common]\nno_backslash_escapes=no # for csql\n", "demodb", key, "no");
+  conf_param ("[common]\nno_backslash_escapes=\"no\"\n", "demodb", key, "no");
+  /* [@<dbname>] wins over [common], and applies to that database only */
+  conf_param ("[common]\nno_backslash_escapes=yes\n[@demodb]\nno_backslash_escapes=no\n", "demodb", key, "no");
+  conf_param ("[@demodb]\nno_backslash_escapes=no\n[common]\nno_backslash_escapes=yes\n", "demodb", key, "no");
+  conf_param ("[common]\nno_backslash_escapes=yes\n[@demodb]\nno_backslash_escapes=no\n", "otherdb", key, "yes");
+  conf_param ("[service]\nno_backslash_escapes=no\n", "demodb", key, "");
+  /* the last line of an entry wins */
+  conf_param ("[common]\nno_backslash_escapes=no\nno_backslash_escapes=yes\n", "demodb", key, "yes");
+  /* another key that only starts or ends the same */
+  conf_param ("[common]\nno_backslash_escapes_x=no\nx_no_backslash_escapes=no\n", "demodb", key, "");
+  conf_param ("[common]\nno_backslash_escapes=no\n", "demodb", "", "");
+  conf_param ("[common]\nno_backslash_escapes=no\n", "", key, "");
+}
+
 /* ut_lexical_path (): path gives expect */
 static void
 lexical (const char *path, const char *expect)
@@ -526,6 +569,7 @@ main (void)
   test_broker_other_instances ();
   test_db_server_err_log ();
   test_db_err_log_param ();
+  test_db_conf_param ();
   test_path_spelling ();
   test_file_entry ();
   test_regular_file_mode ();

@@ -1,0 +1,7 @@
+{"task":"createuser",
+"token":"",
+"dbname":"demodb",
+"username":"yifan_grant",
+"userpass":"1111",
+"groups":[{"group":"public"}],
+"authorization":[{"public.athlete":"259"}]}

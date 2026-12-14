@@ -36,6 +36,8 @@
 #include <windows.h>
 #include <io.h>
 #include <tlhelp32.h>
+#include <sys/types.h>
+#include <sys/stat.h>         /* _S_IREAD, _S_IWRITE */
 #else
 #include <sys/types.h>        /* umask()         */
 #include <sys/stat.h>         /* umask(), stat() */
@@ -72,6 +74,7 @@
 #include "cm_connect_info.h"
 #include "cm_server_autoupdate.h"
 #include "cm_ssl_cert.h"
+#include "cm_db_user_sql.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
 #endif
@@ -84,6 +87,7 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include <set>
 #include <algorithm>
 
 #include<assert.h>
@@ -334,6 +338,25 @@ static int cmd_changemode (char *dbname, char *modify, char *force,
 			   char *server_mode_out, int mode_len, char *_dbmt_error);
 static int run_csql_statement (const char *sql_stat, char *dbname,
 			       char *dbuser, char *dbpasswd, char *outfilepath, char *_dbmt_error);
+static int write_db_user_sql_file (const char *path, const std::vector<std::string> &statements);
+static int run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int task_code,
+			    char *_dbmt_error);
+static SQL_BACKSLASH_MODE read_db_backslash_mode (const char *dbname);
+static void collect_nv_section_values (nvplist *req, const char *section, std::vector<std::string> &values);
+static int report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error);
+
+/* the groups and the privileges of a database user, as updateuser finds them before changing them */
+struct db_user_state
+{
+  std::vector<std::string> direct_groups;
+  std::set<std::string> granted_classes;
+};
+
+static int read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error);
+static int read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error);
+static int read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_of, char *_dbmt_error);
+static bool request_has_partition_name (nvplist *req, int sect, int sect_len);
+static bool contains_db_name (const std::vector<std::string> &names, const std::string &name);
 
 static void set_copylogdb_mode (T_HA_LOG_PROC_INFO *copylogdb);
 
@@ -817,19 +840,115 @@ ts_userinfo (nvplist *req, nvplist *res, char *_dbmt_error)
   return ERR_NO_ERROR;
 }
 
+/*
+ * ts_create_user () - createuser: CREATE USER and GRANT, run by csql as one
+ * transaction so that an HA database replicates them to the other nodes
+ * (CBRD-28630). The engine's cm_ts_create_user () made the user through the
+ * C API, which makes no replication log.
+ *
+ *   username       : the user to create; an existing user is an error
+ *   userpass       : its password; missing, "" or "__NULL__" gives a user
+ *                    without one
+ *   groups         : the groups the user becomes a member of
+ *   addmembers     : the users that become members of the user
+ *   authorization  : <class>:<value>, the privileges on each class
+ *                    (build_grant_sql ()). A partition (db_partition) is
+ *                    not granted: SQL refuses GRANT on it, and it gets the
+ *                    privileges of its partitioned class.
+ *
+ * A group, member or class that does not exist, or a GRANT that the login
+ * user may not give, fails the request and nothing is created.
+ * cm_ts_create_user () skipped them and created the user without them.
+ */
 int
 ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
-  return cm_ts_create_user (req, res, _dbmt_error);
+  const char *user = nv_get_val (req, "username");
+  const char *password = nv_get_val (req, "userpass");
+  std::vector<std::string> groups, members, statements;
+  std::map<std::string, std::string> partition_of;
+  std::string sql;
+  DB_USER_SQL_STATUS status;
+  int sect, sect_len;
+
+  if (user == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
+  if (password == NULL || uStringEqual (password, "__NULL__"))
+    {
+      password = "";
+    }
+
+  collect_nv_section_values (req, "groups", groups);
+  collect_nv_section_values (req, "addmembers", members);
+
+  status = build_create_user_sql (user, password, groups, members,
+				  read_db_backslash_mode (nv_get_val (req, "_DBNAME")), sql);
+  if (status != DB_USER_SQL_OK)
+    {
+      return report_invalid_db_user_sql (status, _dbmt_error);
+    }
+  statements.push_back (sql);
+
+  nv_locate (req, "authorization", &sect, &sect_len);
+  if (sect >= 0 && request_has_partition_name (req, sect, sect_len))
+    {
+      int ret = read_db_partitions (req, partition_of, _dbmt_error);
+
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
+    }
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *class_name, *value;
+      std::string partitioned_class;
+
+      nv_lookup (req, sect + i, &class_name, &value);
+      /* a partition gets the privileges of its partitioned class: SQL refuses GRANT on it */
+      if (class_name == NULL || value == NULL || find_partitioned_class (class_name, partition_of, partitioned_class))
+	{
+	  continue;
+	}
+      status = build_grant_sql (user, class_name, atoi (value), statements);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+    }
+
+  return run_db_user_sql (req, statements, TS_CREATEUSER, _dbmt_error);
 }
 
+/*
+ * ts_delete_user () - deleteuser: DROP USER, run by csql so that an HA
+ * database replicates it to the other nodes (CBRD-28630). The engine's
+ * cm_ts_delete_user () dropped the user through the C API, which makes no
+ * replication log.
+ */
 int
 ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   int retval;
   char *db_uid = nv_get_val (req, "username");
+  std::string sql;
 
-  if ((retval = cm_ts_delete_user (req, res, _dbmt_error)) == ERR_NO_ERROR)
+  if (db_uid == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
+  if (build_drop_user_sql (db_uid, sql) != DB_USER_SQL_OK)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Invalid user name: %s", db_uid);
+      return ERR_WITH_MSG;
+    }
+
+  retval = run_db_user_sql (req, std::vector<std::string> (1, sql), TS_DELETEUSER, _dbmt_error);
+  if (retval == ERR_NO_ERROR)
     {
       auto_conf_execquery_delete_by_dbuser (db_uid);
     }
@@ -837,6 +956,47 @@ ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error)
   return retval;
 }
 
+/*
+ * ts_update_user () - updateuser: ALTER USER, REVOKE and GRANT, run by csql
+ * as one transaction so that an HA database replicates them to the other
+ * nodes (CBRD-28630). The engine's cm_ts_update_user () changed the user
+ * through the C API, which makes no replication log.
+ *
+ *   username       : the user to change
+ *   userpass       : the new password, if given; "" and "__NULL__" are refused
+ *   groups         : the groups the user is a member of after the request.
+ *                    The user leaves its other direct groups, also when
+ *                    groups is not given, as cm_ts_update_user () did.
+ *   removemembers  : users that stop being members of the user
+ *   addmembers     : users that become members of the user
+ *   authorization  : when given, the privileges of the user on classes other
+ *                    than system classes are replaced by <class>:<value>
+ *                    (build_grant_sql ()); a system class
+ *                    (is_system_class_name ()) is skipped.
+ *                    SQL refuses GRANT and REVOKE on a partition
+ *                    (db_partition): a partition of the request is not
+ *                    granted, as it gets the privileges of its partitioned
+ *                    class, and a partition the user has privileges on is
+ *                    revoked through its partitioned class. A partitioned
+ *                    class is granted SELECT before its REVOKE, for its
+ *                    partitions made after the user got the privileges
+ *                    (plan_class_revokes ()).
+ *
+ * REVOKE revokes what the class owner gave when the login user is a DBA or
+ * the owner (au_compare_grantor_and_return ()). A privilege the user got from
+ * another user (who had it with the grant option) is not found then, and the
+ * request fails with "GRANT not found."; cm_ts_update_user () ignored that
+ * and left the privilege. That user has to revoke it first.
+ *
+ * The groups and the privileges the user has are read first, through the
+ * C API (cm_ts_userinfo (), cm_ts_class_info ()): reading needs no
+ * replication. Only the differences are run as statements.
+ *
+ * A group, member or class that does not exist, or a GRANT or REVOKE the
+ * login user may not run, fails the request and nothing is changed.
+ * cm_ts_update_user () skipped a group, member or class that did not exist,
+ * and a GRANT that failed.
+ */
 int
 ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -844,11 +1004,24 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
   const char *new_db_user_pass;
   char *db_name;
   int ret;
+  std::vector<std::string> groups, remove_members, add_members, statements;
+  std::set<std::string> system_classes;
+  std::map<std::string, std::string> partition_of;
+  std::vector<std::string> revoke_classes, grant_first_classes;
+  db_user_state state;
+  std::string sql;
+  DB_USER_SQL_STATUS status = DB_USER_SQL_OK;
+  int sect, sect_len;
 
   new_db_user_name = nv_get_val (req, "username");
   new_db_user_pass = nv_get_val (req, "userpass");
   db_name = nv_get_val (req, "_DBNAME");
 
+  if (new_db_user_name == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "username");
+      return ERR_PARAM_MISSING;
+    }
   if (new_db_user_pass)
     {
       if (uStringEqual (new_db_user_pass, "__NULL__")
@@ -859,10 +1032,144 @@ ts_update_user (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-  ret = cm_ts_update_user (req, res, _dbmt_error);
+  ret = read_db_user_state (req, new_db_user_name, state, _dbmt_error);
   if (ret != ERR_NO_ERROR)
     {
       return ret;
+    }
+
+  if (new_db_user_pass != NULL)
+    {
+      status = build_alter_user_password_sql (new_db_user_name, new_db_user_pass,
+					      read_db_backslash_mode (db_name), sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+
+  /* the user leaves the direct groups it is not asked to be in, and joins the others */
+  collect_nv_section_values (req, "groups", groups);
+  for (const std::string &group : state.direct_groups)
+    {
+      if (!contains_db_name (groups, group))
+	{
+	  status = build_drop_member_sql (group, new_db_user_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+    }
+  for (const std::string &group : groups)
+    {
+      if (!contains_db_name (state.direct_groups, group))
+	{
+	  status = build_add_member_sql (group, new_db_user_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+    }
+
+  collect_nv_section_values (req, "removemembers", remove_members);
+  for (const std::string &member : remove_members)
+    {
+      status = build_drop_member_sql (new_db_user_name, member, sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+  collect_nv_section_values (req, "addmembers", add_members);
+  for (const std::string &member : add_members)
+    {
+      status = build_add_member_sql (new_db_user_name, member, sql);
+      if (status != DB_USER_SQL_OK)
+	{
+	  return report_invalid_db_user_sql (status, _dbmt_error);
+	}
+      statements.push_back (sql);
+    }
+
+  nv_locate (req, "authorization", &sect, &sect_len);
+  if (sect >= 0)
+    {
+      ret = read_db_system_classes (req, system_classes, _dbmt_error);
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
+      /* a class the user has privileges on may be partitioned, with partitions not named among them
+       * (plan_class_revokes ()): read the partitions then, or when the request may name one */
+      bool may_have_partition = false;
+
+      for (const std::string &class_name : state.granted_classes)
+	{
+	  may_have_partition = may_have_partition || !is_system_class_name (class_name, system_classes);
+	}
+      may_have_partition = may_have_partition || request_has_partition_name (req, sect, sect_len);
+      if (may_have_partition)
+	{
+	  ret = read_db_partitions (req, partition_of, _dbmt_error);
+	  if (ret != ERR_NO_ERROR)
+	    {
+	      return ret;
+	    }
+	}
+
+      /* a partition is revoked through its partitioned class (plan_class_revokes ()) */
+      plan_class_revokes (state.granted_classes, system_classes, partition_of, revoke_classes, grant_first_classes);
+      for (const std::string &class_name : grant_first_classes)
+	{
+	  status = build_grant_sql (new_db_user_name, class_name, SQL_PRIV_SELECT, statements);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	}
+      for (const std::string &class_name : revoke_classes)
+	{
+	  status = build_revoke_all_sql (new_db_user_name, class_name, sql);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	  statements.push_back (sql);
+	}
+
+      for (int i = 0; i < sect_len; i++)
+	{
+	  char *class_name, *value;
+	  std::string partitioned_class;
+
+	  nv_lookup (req, sect + i, &class_name, &value);
+	  /* a partition gets the privileges of its partitioned class: SQL refuses GRANT on it */
+	  if (class_name == NULL || value == NULL || is_system_class_name (class_name, system_classes)
+	      || find_partitioned_class (class_name, partition_of, partitioned_class))
+	    {
+	      continue;
+	    }
+	  status = build_grant_sql (new_db_user_name, class_name, atoi (value), statements);
+	  if (status != DB_USER_SQL_OK)
+	    {
+	      return report_invalid_db_user_sql (status, _dbmt_error);
+	    }
+	}
+    }
+
+  if (!statements.empty ())
+    {
+      ret = run_db_user_sql (req, statements, TS_UPDATEUSER, _dbmt_error);
+      if (ret != ERR_NO_ERROR)
+	{
+	  return ret;
+	}
     }
 
 #ifndef PK_AUTHENTICAITON
@@ -11831,6 +12138,524 @@ run_csql_statement (const char *sql_stat, char *dbname, char *dbuser,
     retval = run_child_with_msg (argv, 1, task_name, outfilepath, _dbmt_error, extra_envp);
   }
 
+  return retval;
+}
+
+/*
+ * write_db_user_sql_file () - write statements, each ended by ';', and a
+ * COMMIT into the new file path, all on one line.
+ *
+ * csql runs a file line by line (single-line execution) and runs all the
+ * statements a line completes as one buffer: it stops at the first error in
+ * the buffer, so the COMMIT on the same line runs only when all the
+ * statements before it succeed. Statements on lines of their own would each
+ * run on their own, and csql would go on after one fails and run the COMMIT.
+ * A control character, a line break included, is refused in a name or a
+ * password (cm_db_user_sql.cpp), so a statement cannot break the line.
+ *
+ * The line starts with SET SYSTEM PARAMETERS 'commit_on_shutdown=no', so
+ * that csql, stopping before the COMMIT, rolls the statements back when it
+ * ends, whatever cubrid.conf sets.
+ *
+ * The file can hold the password of a database user, so it is created
+ * readable and writable by this process' user only, and must not exist.
+ *
+ * return: ERR_NO_ERROR, or ERR_TMPFILE_OPEN_FAIL when the file cannot be
+ *         created or written (it is removed then)
+ */
+static int
+write_db_user_sql_file (const char *path, const std::vector<std::string> &statements)
+{
+  std::string script = "SET SYSTEM PARAMETERS 'commit_on_shutdown=no';";
+  size_t done = 0;
+  bool written = true;
+  int fd;
+
+  for (const std::string &statement : statements)
+    {
+      script += " " + statement + ";";
+    }
+  script += " COMMIT;\n";
+
+#if defined (WINDOWS)
+  fd = _open (path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+  fd = open (path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+  if (fd < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+
+  while (done < script.size ())
+    {
+#if defined (WINDOWS)
+      int n = _write (fd, script.data () + done, (unsigned int) (script.size () - done));
+#else
+      ssize_t n = write (fd, script.data () + done, script.size () - done);
+#endif
+
+      if (n < 0 && errno == EINTR)
+	{
+	  continue;
+	}
+      if (n <= 0)
+	{
+	  written = false;
+	  break;
+	}
+      done += (size_t) n;
+    }
+
+#if defined (WINDOWS)
+  if (_close (fd) != 0)
+#else
+  if (close (fd) != 0)
+#endif
+    {
+      written = false;
+    }
+
+  if (!written)
+    {
+      unlink (path);
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+  return ERR_NO_ERROR;
+}
+
+/*
+ * read_db_backslash_mode () - how csql reads a backslash in a string literal
+ * on the database dbname: no_backslash_escapes of dbname in cubrid.conf,
+ * read as ts_get_db_err_log_path () reads error_log. csql runs with the
+ * environment and the cubrid.conf of this process.
+ *
+ * A file that cannot be read gives the default, a backslash that is a
+ * backslash.
+ */
+static SQL_BACKSLASH_MODE
+read_db_backslash_mode (const char *dbname)
+{
+  std::string value;
+
+  if (dbname == NULL || dbname[0] == '\0')
+    {
+      return SQL_BACKSLASH_IS_LITERAL;
+    }
+
+#if !defined (DO_NOT_USE_CUBRIDENV)
+  const std::string conf_file = std::string (sco.szCubrid) + "/conf/" + CUBRID_CUBRID_CONF;
+#else
+  const std::string conf_file = std::string (CUBRID_CONFDIR) + "/" + CUBRID_CUBRID_CONF;
+#endif
+
+  std::ifstream conf (conf_file.c_str ());
+  if (conf)
+    {
+      ut_get_db_conf_param (conf, dbname, "no_backslash_escapes", value);
+    }
+  return sql_backslash_mode_of_conf_value (value);
+}
+
+/*
+ * collect_nv_section_values () - append the values of the entries in the
+ * section of req to values, such as the group names of
+ * "groups":[{"group":"g1"},{"group":"g2"}]. Entries without a value are
+ * skipped.
+ */
+static void
+collect_nv_section_values (nvplist *req, const char *section, std::vector<std::string> &values)
+{
+  int sect, sect_len;
+
+  nv_locate (req, section, &sect, &sect_len);
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *value;
+
+      nv_lookup (req, sect + i, NULL, &value);
+      if (value != NULL)
+	{
+	  values.push_back (value);
+	}
+    }
+}
+
+/*
+ * contains_db_name () - whether names holds name, compared as the engine
+ * compares user names: without case, for ASCII letters.
+ */
+static bool
+contains_db_name (const std::vector<std::string> &names, const std::string &name)
+{
+  for (const std::string &n : names)
+    {
+      if (uStringEqualIgnoreCase (n.c_str (), name.c_str ()))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * read_db_user_state () - the direct groups of user and the classes it has
+ * privileges on, from the answer of userinfo (cm_ts_userinfo ()):
+ *
+ *   open:user, name:<NAME>, id:..., open:groups, group:<g>..., close:groups,
+ *   open:authorization, <class>:<value>..., close:authorization, close:user
+ *
+ * A class is listed once for each grantor; granted_classes holds it once.
+ *
+ * return: ERR_NO_ERROR, the error of cm_ts_userinfo (), or ERR_WITH_MSG when
+ *         the user does not exist
+ */
+static int
+read_db_user_state (nvplist *req, const char *user, db_user_state &state, char *_dbmt_error)
+{
+  nvplist *info = nv_create (5, NULL, "\n", ":", "\n");
+  enum
+  {
+    OUTSIDE, IN_USER, IN_GROUPS, IN_AUTHORIZATION
+  } where = OUTSIDE;
+  bool is_target = false, found = false;
+  int retval;
+
+  if (info == NULL)
+    {
+      return ERR_MEM_ALLOC;
+    }
+
+  retval = cm_ts_userinfo (req, info, _dbmt_error);
+  if (retval != ERR_NO_ERROR)
+    {
+      nv_destroy (info);
+      return retval;
+    }
+
+  for (int i = 0; i < info->nvplist_leng; i++)
+    {
+      char *name, *value;
+
+      nv_lookup (info, i, &name, &value);
+      if (name == NULL || value == NULL)
+	{
+	  continue;
+	}
+
+      if (strcmp (name, "open") == 0)
+	{
+	  if (strcmp (value, "user") == 0)
+	    {
+	      where = IN_USER;
+	      is_target = false;
+	    }
+	  else if (where == IN_USER && strcmp (value, "groups") == 0)
+	    {
+	      where = IN_GROUPS;
+	    }
+	  else if (where == IN_USER && strcmp (value, "authorization") == 0)
+	    {
+	      where = IN_AUTHORIZATION;
+	    }
+	}
+      else if (strcmp (name, "close") == 0)
+	{
+	  where = (strcmp (value, "user") == 0) ? OUTSIDE : IN_USER;
+	}
+      else if (where == IN_USER && strcmp (name, "name") == 0)
+	{
+	  is_target = uStringEqualIgnoreCase (value, user);
+	  found = found || is_target;
+	}
+      else if (is_target && where == IN_GROUPS && strcmp (name, "group") == 0)
+	{
+	  state.direct_groups.push_back (value);
+	}
+      else if (is_target && where == IN_AUTHORIZATION)
+	{
+	  state.granted_classes.insert (name);
+	}
+    }
+  nv_destroy (info);
+
+  if (!found)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "User \"%s\" does not exist.", user);
+      return ERR_WITH_MSG;
+    }
+  return ERR_NO_ERROR;
+}
+
+/*
+ * read_db_system_classes () - the names of the system classes of the
+ * database, from the "systemclass" section of the answer of classinfo
+ * (cm_ts_class_info ()). updateuser leaves the privileges on them alone, as
+ * cm_ts_update_user () did.
+ *
+ * return: ERR_NO_ERROR, or the error of cm_ts_class_info ()
+ */
+static int
+read_db_system_classes (nvplist *req, std::set<std::string> &system_classes, char *_dbmt_error)
+{
+  nvplist *info = nv_create (5, NULL, "\n", ":", "\n");
+  bool in_system = false;
+  int retval;
+
+  if (info == NULL)
+    {
+      return ERR_MEM_ALLOC;
+    }
+
+  retval = cm_ts_class_info (req, info, _dbmt_error);
+  if (retval != ERR_NO_ERROR)
+    {
+      nv_destroy (info);
+      return retval;
+    }
+
+  for (int i = 0; i < info->nvplist_leng; i++)
+    {
+      char *name, *value;
+
+      nv_lookup (info, i, &name, &value);
+      if (name == NULL || value == NULL)
+	{
+	  continue;
+	}
+      if (strcmp (value, "systemclass") == 0 && (strcmp (name, "open") == 0 || strcmp (name, "close") == 0))
+	{
+	  in_system = (strcmp (name, "open") == 0);
+	}
+      else if (in_system && strcmp (name, "classname") == 0)
+	{
+	  system_classes.insert (value);
+	}
+    }
+  nv_destroy (info);
+  return ERR_NO_ERROR;
+}
+
+/*
+ * request_has_partition_name () - whether a class of the authorization
+ * section of req (sect, sect_len of nv_locate ()) could be a partition
+ * (has_partition_name ()), so that the partitions are to be read.
+ */
+static bool
+request_has_partition_name (nvplist *req, int sect, int sect_len)
+{
+  for (int i = 0; sect >= 0 && i < sect_len; i++)
+    {
+      char *class_name, *value;
+
+      nv_lookup (req, sect + i, &class_name, &value);
+      if (class_name != NULL && has_partition_name (class_name))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * read_db_partitions () - the partitions of the database the login user can
+ * see, each with its partitioned class, by csql (SQL_SELECT_PARTITIONS).
+ * The relation comes from the catalog, not from the names, as a class may
+ * have a name like that of a partition. Before CUBRID 11.2 a class name has
+ * no owner, and db_partition no owner_name, so the query has none either
+ * (SQL_SELECT_PARTITIONS_WITHOUT_OWNER).
+ *
+ * return: ERR_NO_ERROR, or the error of csql
+ */
+static int
+read_db_partitions (nvplist *req, std::map<std::string, std::string> &partition_of, char *_dbmt_error)
+{
+  char output_file[PATH_MAX];
+  char line[LINE_MAX];
+  std::string partition, partitioned_class;
+  FILE *fp;
+  int retval;
+
+  if (gen_tempfile_path (output_file, sco.dbmt_tmp_dir, "dbmt_task", TS_UPDATEUSER, sizeof (output_file)) < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+
+  const char *sql = (CUBRID_VERS (cubrid_version_major, cubrid_version_minor) < 1102)
+		    ? SQL_SELECT_PARTITIONS_WITHOUT_OWNER : SQL_SELECT_PARTITIONS;
+
+  retval = run_csql_statement (sql, nv_get_val (req, "_DBNAME"), nv_get_val (req, "_DBID"),
+			       nv_get_val (req, "_DBPASSWD"), output_file, _dbmt_error);
+  if (retval == ERR_NO_ERROR)
+    {
+      fp = fopen (output_file, "r");
+      if (fp == NULL)
+	{
+	  retval = ERR_TMPFILE_OPEN_FAIL;
+	}
+      else
+	{
+	  while (fgets (line, sizeof (line), fp) != NULL)
+	    {
+	      if (parse_partition_row (line, partition, partitioned_class))
+		{
+		  partition_of[partition] = partitioned_class;
+		}
+	    }
+	  fclose (fp);
+	}
+    }
+
+  unlink (output_file);
+  return retval;
+}
+
+/*
+ * report_invalid_db_user_sql () - the error of a name or password that a
+ * statement of createuser or updateuser cannot hold (cm_db_user_sql.cpp).
+ * The value is not written: a password must not be.
+ *
+ * return: ERR_WITH_MSG, with _dbmt_error set
+ */
+static int
+report_invalid_db_user_sql (DB_USER_SQL_STATUS status, char *_dbmt_error)
+{
+  if (status == DB_USER_SQL_INVALID_PASSWORD)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "Invalid password: a control character is not allowed");
+    }
+  else
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
+		"Invalid name: a user, group or class name must not be empty or have ']', a control character or,"
+		" except between the owner and the class name, '.'");
+    }
+  return ERR_WITH_MSG;
+}
+
+/*
+ * run_db_user_sql () - run statements that change database users (createuser,
+ * updateuser, deleteuser) by csql, as one transaction, on the database of
+ * the request, logged in as _DBID / _DBPASSWD.
+ *
+ * Run as SQL statements, the changes are replicated to the other nodes of an
+ * HA database, which changes made through the C API of the engine are not.
+ *   - the database must be running, as for cm_ts_*_user (): a server of
+ *     another mode or no server is an error, csql is not run standalone.
+ *   - an HA database is reached as <dbname>@127.0.0.1, the server of this
+ *     node, as _op_db_login () did.
+ *   - the statements are given in a file, not on the command line, so that a
+ *     password in them is not seen in the process list. The file is removed
+ *     when csql ends. If cub_manager stops before that (kill, crash, reboot),
+ *     the file (dbmt_task_*, 0600, readable only by the account of CMS) is
+ *     left in dbmt_tmp_dir with the statements, a new password among them,
+ *     until cub_manager starts again and removes it
+ *     (remove_left_task_files () of cm_httpd.cpp).
+ *   - the password of the login user is given by --password, as every other
+ *     csql run of CMS: csql takes a password only on its command line or
+ *     from a terminal. csql overwrites it with '*' as soon as it reads its
+ *     options (util_hide_password (), Linux only), so it can be seen in the
+ *     process list only until then on Linux, and while csql runs on Windows.
+ *     cm_ts_*_user () logged in through the C API in this process and did
+ *     not show it. Giving it another way (logging in as PUBLIC and then
+ *     CALL login () from the file) would fail on a database whose PUBLIC has
+ *     a password; it is left to a separate issue for all csql runs of CMS.
+ *   - csql runs them with --no-auto-commit, all on one line of the file, so
+ *     they are committed only when all of them succeed
+ *     (write_db_user_sql_file ()). csql keeps its default single-line
+ *     execution: it parses each line as a buffer that keeps the text of the
+ *     statements, which HA replicates. With --no-single-line it parses the
+ *     file as a stream, keeps no text (sql_user_text), and
+ *     do_replicate_statement () replicates nothing.
+ *   - lock timeout and isolation are those of the other csql runs of CMS
+ *     (TRANSACTION_NO_WAIT_MODE_ENVP), the ones _op_db_login () set.
+ *
+ * task_code (in) : TS_* of the task, for the name of the file
+ *
+ * return: ERR_NO_ERROR, or an ERR_* with _dbmt_error set; ERR_WITH_MSG with
+ *         the message of csql when a statement fails
+ */
+static int
+run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int task_code, char *_dbmt_error)
+{
+  char dbname_at_hostname[MAXHOSTNAMELEN + DB_NAME_LEN];
+  char cmd_name[CUBRID_CMD_NAME_LEN];
+  char input_file[PATH_MAX];
+  char task_name[TASKNAME_LEN];
+  const char *argv[15];
+  char *dbname, *dbuser, *dbpasswd;
+  int argc = 0;
+  int ha_mode = 0;
+  int retval;
+  T_DB_SERVICE_MODE db_mode;
+
+  dbname = nv_get_val (req, "_DBNAME");
+  dbuser = nv_get_val (req, "_DBID");
+  dbpasswd = nv_get_val (req, "_DBPASSWD");
+
+  if (dbname == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbname");
+      return ERR_PARAM_MISSING;
+    }
+  if (!_isRegisteredDB (dbname))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
+      return ERR_DB_NONEXISTANT;
+    }
+
+  /* the state of the database first, as cm_ts_*_user (): it tells more than a missing login */
+  db_mode = cms_database_mode (dbname, &ha_mode);
+  if (db_mode != DB_SERVICE_MODE_CS)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", dbname);
+      return (db_mode == DB_SERVICE_MODE_SA) ? ERR_STANDALONE_MODE : ERR_DB_INACTIVE;
+    }
+  if (dbuser == NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
+      return ERR_PARAM_MISSING;
+    }
+
+  if (gen_tempfile_path (input_file, sco.dbmt_tmp_dir, "dbmt_task", task_code, sizeof (input_file)) < 0)
+    {
+      return ERR_TMPFILE_OPEN_FAIL;
+    }
+  retval = write_db_user_sql_file (input_file, statements);
+  if (retval != ERR_NO_ERROR)
+    {
+      return retval;
+    }
+
+  snprintf (cmd_name, sizeof (cmd_name), "%s/%s%s", sco.szCubrid, CUBRID_DIR_BIN, UTIL_CSQL_NAME);
+  argv[argc++] = cmd_name;
+  argv[argc++] = "--" CSQL_CS_MODE_L;
+  argv[argc++] = "--" CSQL_USER_L;
+  argv[argc++] = dbuser;
+  argv[argc++] = "--" CSQL_PASSWORD_L;
+  argv[argc++] = (dbpasswd != NULL) ? dbpasswd : "";
+  argv[argc++] = "--" CSQL_NO_AUTO_COMMIT_L;
+  argv[argc++] = "--" CSQL_INPUT_FILE_L;
+  argv[argc++] = input_file;
+  if (ha_mode != 0)
+    {
+      append_host_to_dbname (dbname_at_hostname, dbname, sizeof (dbname_at_hostname));
+      argv[argc++] = dbname_at_hostname;
+    }
+  else
+    {
+      argv[argc++] = dbname;
+    }
+  argv[argc++] = NULL;
+
+  snprintf (task_name, sizeof (task_name), "%s", "csql");
+  {
+    const char *extra_envp[] = TRANSACTION_NO_WAIT_MODE_ENVP;
+
+    retval = run_child_with_msg (argv, 1, task_name, NULL, _dbmt_error, extra_envp);
+  }
+
+  unlink (input_file);
   return retval;
 }
 

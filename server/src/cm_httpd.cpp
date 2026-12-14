@@ -77,10 +77,13 @@ using namespace std;
 #define DEFAULT_HTTP_TIMEOUT                  6 * 60    //second
 #define NUM_OF_FILES_IN_URL                   3
 #define STAT_MONITOR_INTERVAL                 1        // seconds
+#define TASK_FILE_PREFIX                      "dbmt_task_"
 
 static THREAD_FUNC automation_start (void *ud);
 static THREAD_FUNC aj_thread_r (void *aj);
 static void start_auto_thread (void);
+static bool is_task_file_name (const char *name);
+static void remove_left_task_files (void);
 
 #ifdef WINDOWS
 T_THREAD auto_task_tid = NULL;
@@ -893,6 +896,92 @@ init_files ()
   unlink (conf_get_dbmt_file (FID_CONN_LIST, strbuf));
   unlink (conf_get_dbmt_file (FID_PSVR_DBINFO_TEMP, strbuf));
   unlink (conf_get_dbmt_file (FID_CMSERVER_PID, strbuf));
+  remove_left_task_files ();
+}
+
+/*
+ * is_task_file_name () - whether name is that of a temporary file of a task,
+ * dbmt_task_<task code>_... (gen_tempfile_path () with the prefix
+ * "dbmt_task"). The case is compared too: the files of the prefix
+ * "DBMT_task" are not these, and FindFirstFile () of Windows matches without
+ * case.
+ */
+static bool
+is_task_file_name (const char *name)
+{
+  return strncmp (name, TASK_FILE_PREFIX, strlen (TASK_FILE_PREFIX)) == 0;
+}
+
+/*
+ * remove_left_task_files () - remove the temporary files of tasks left in
+ * dbmt_tmp_dir by a previous run of cub_manager.
+ *
+ * A task removes its file when it ends, but not when cub_manager stops while
+ * it runs (kill, crash, reboot). Some of the files hold passwords: the input
+ * file of csql of createuser and updateuser (run_db_user_sql ()) has the new
+ * password of the user. They are 0600, but stay until removed.
+ *
+ * It is called once at start, after the lock of the process
+ * (cm_ssl_cert_lock_process ()) and before any task or automation thread, so
+ * no file it removes is in use. Only the files of is_task_file_name () are
+ * removed: dbmt_tmp_dir is CUBRID_TMPDIR in some builds (cm_config.h), where
+ * other files may be.
+ */
+static void
+remove_left_task_files (void)
+{
+  char path[PATH_MAX];
+  const char *name;
+#if defined(WINDOWS)
+  char find_file[PATH_MAX];
+  WIN32_FIND_DATA data;
+  HANDLE handle;
+  int found;
+
+  snprintf (find_file, sizeof (find_file), "%s/%s*", sco.dbmt_tmp_dir, TASK_FILE_PREFIX);
+  handle = FindFirstFile (find_file, &data);
+  if (handle == INVALID_HANDLE_VALUE)
+    {
+      return;
+    }
+  for (found = 1; found; found = FindNextFile (handle, &data))
+    {
+      name = data.cFileName;
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || !is_task_file_name (name))
+	{
+	  continue;
+	}
+      snprintf (path, sizeof (path), "%s/%s", sco.dbmt_tmp_dir, name);
+      unlink (path);
+    }
+  FindClose (handle);
+#else
+  DIR *dp;
+  struct dirent *dirp;
+  struct stat statbuf;
+
+  dp = opendir (sco.dbmt_tmp_dir);
+  if (dp == NULL)
+    {
+      return;
+    }
+  while ((dirp = readdir (dp)) != NULL)
+    {
+      name = dirp->d_name;
+      if (!is_task_file_name (name))
+	{
+	  continue;
+	}
+      snprintf (path, sizeof (path), "%s/%s", sco.dbmt_tmp_dir, name);
+      /* lstat (): a link is removed, not followed */
+      if (lstat (path, &statbuf) != 0 || S_ISDIR (statbuf.st_mode))
+	{
+	  continue;
+	}
+      unlink (path);
+    }
+  closedir (dp);
+#endif
 }
 
 static THREAD_FUNC

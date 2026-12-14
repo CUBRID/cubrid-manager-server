@@ -172,6 +172,9 @@ UNORDERED_LISTS = {
     # catalog heap. That order moves when a catalog record grows or shrinks
     # (an engine change adding a column to a system class), not with CMS.
     "class": ("classname", None),
+    # userinfo lists the users in the order of the db_user heap, where a user
+    # created by a test may take the slot of one dropped before.
+    "user": ("@name", None),
 }
 
 

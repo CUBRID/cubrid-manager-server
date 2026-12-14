@@ -122,6 +122,7 @@
     <ClCompile Include="..\..\src\cm_log_name.cpp" />
     <ClCompile Include="..\..\src\cm_task_file.cpp" />
     <ClCompile Include="..\..\src\cm_smtp_client.cpp" />
+    <ClCompile Include="..\..\src\cm_db_user_sql.cpp" />
     <ClCompile Include="..\..\src\cm_text_encryption.cpp" />
     <ClCompile Include="..\..\src\cm_user.cpp" />
     <ClCompile Include="..\..\src\cm_win_wsa.c" />

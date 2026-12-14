@@ -6,6 +6,12 @@
    "user": [
       {
          "@id": "",
+         "@name": "DBA",
+         "authorization": null,
+         "groups": null
+      },
+      {
+         "@id": "",
          "@name": "PUBLIC",
          "authorization": [
             {
@@ -38,12 +44,6 @@
                "dual": "1"
             }
          ],
-         "groups": null
-      },
-      {
-         "@id": "",
-         "@name": "DBA",
-         "authorization": null,
          "groups": null
       }
    ]

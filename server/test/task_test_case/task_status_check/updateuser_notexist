@@ -1,0 +1,7 @@
+{"task":"updateuser",
+"token":"",
+"dbname":"demodb",
+"username":"no_such_user",
+"userpass":"1111",
+"groups":[{"group":["public"]}],
+"authorization":[]}
