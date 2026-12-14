@@ -382,7 +382,28 @@ ch_process_request (nvplist *req, nvplist *res)
       /* record the start time of running cub_manager */
       gettimeofday (&task_begin, NULL);
 
-      retval = (*task_func) (req, res, _dbmt_error);
+      switch (task_code)
+	{
+	/* the tasks an HA job must not meet halfway (cubrid.conf and the other HA files: in their own tasks) */
+	case TS_HA_START:
+	case TS_HA_STOP:
+	case TS_HA_RELOAD:
+	case TS_HA_COPYLOGDB:
+	case TS_HA_APPLYLOGDB:
+	case TS_CHANGEMODE:
+	case TS_ROLE_CHANGE:
+	case TS_STARTDB:
+	case TS_STOPDB:
+	  retval = ut_ha_job_lock_check (req, res, _dbmt_error);
+	  break;
+	default:
+	  retval = ERR_NO_ERROR;
+	}
+
+      if (retval == ERR_NO_ERROR)
+	{
+	  retval = (*task_func) (req, res, _dbmt_error);
+	}
 
       /* record the end time of running cub_manager */
       gettimeofday (&task_end, NULL);
