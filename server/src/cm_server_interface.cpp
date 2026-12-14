@@ -394,6 +394,11 @@ ch_process_request (nvplist *req, nvplist *res)
 	case TS_ROLE_CHANGE:
 	case TS_STARTDB:
 	case TS_STOPDB:
+	/* they rewrite databases.txt (copydb also when its target database is new) */
+	case TS_CREATEDB:
+	case TS_DELETEDB:
+	case TS_RENAMEDB:
+	case TS_COPYDB:
 	  retval = ut_ha_job_lock_check (req, res, _dbmt_error);
 	  break;
 	default:

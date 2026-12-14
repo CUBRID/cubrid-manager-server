@@ -20,7 +20,7 @@
 
 {
 # build identifier: bump the last part whenever this file changes
-SCRIPT_VERSION=5.0.0-20261214.1
+SCRIPT_VERSION=5.0.0-20261215.3
 # the commands whose output is read here run with English messages: the engine takes its message language from
 # CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
@@ -67,6 +67,15 @@ node_env_bootstrap() {
   export CUBRID CUBRID_DATABASES
 }
 
+own_server_running() {   # own_server_running <db>: this account's cub_server of that database runs
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *"cub_server $1 "*|*"cub_server $1") return 0 ;; esac
+  done
+  return 1
+}
 own_proc_running() {   # own_proc_running <program>: a process of this account runs it
   local f c
   for f in /proc/[0-9]*; do
@@ -259,13 +268,34 @@ node_port_listen_end() {
 node_port_probe() {
   local h=$1 tp=$2 up=$3 txt=$4 out i
   if [ "$tp" != - ]; then
-    if out=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
+    # the shell's error text ("Connection refused") in English (LC_ALL=C)
+    if out=$(LC_ALL=C LANG=C timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
     else echo "TCP fail ${out:-no connection in 5 s}" | tr '\n' ' '; echo; fi
   fi
   if [ "$up" != - ]; then
     for i in 1 2 3; do timeout 3 bash -c 'printf "%s\n" "$2" > "/dev/udp/$0/$1"' "$h" "$up" "$txt" 2>/dev/null; sleep 0.2; done
     echo "UDP sent"
   fi
+}
+
+# node sa_utils <db>... (M11): this account's utilities in stand-alone mode (-S, --SA-mode, restoredb) on one of those
+# databases: "SA <db> <pid> <command line>"
+node_sa_utils() {
+  local f c db tok sa want=" $* "
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    case ${f#/proc/} in "$$"|"$PPID"|"$BASHPID") continue ;; esac
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *" cub_admin "*|*"/cub_admin "*|" cubrid "*|*"/cubrid "*|" csql "*|*"/csql "*|*"/cub_admin"|*" cub_admin") ;; *) continue ;; esac
+    sa=0
+    case " $c " in *" -S "*|*" --SA-mode "*|*" restoredb "*) sa=1 ;; esac
+    [ $sa = 1 ] || continue
+    for tok in $c; do
+      db=${tok%%@*}
+      [[ $want == *" $db "* ]] && { echo "SA $db ${f#/proc/} $(printf '%s' "$c" | cut -c1-200)"; break; }
+    done
+  done
+  return 0
 }
 
 # node sha_files <path>... : "SHA <sha256> <path>", or "SHA - <path>" when it is not there
@@ -291,6 +321,7 @@ node_drop_backups() {   # node drop_backups <tag> <path>... : after success, rem
   local tag=$1 p
   shift
   for p in "$@"; do rm -f "$p.bak.$tag" "$p.new.$tag"; done
+  rm -f "$(journal_file)"
 }
 
 node_info() {
@@ -318,7 +349,11 @@ node_info() {
   if own_proc_running cub_manager; then echo "MANAGER=yes"; else echo "MANAGER=no"; fi
   if own_proc_running cub_gateway; then echo "GATEWAY=yes"; else echo "GATEWAY=no"; fi
   echo "SERVICE=$(conf_get "$CUBRID/conf/cubrid.conf" "[service]" service)"
-  echo "SERVERS=$("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  # M12: a status that fails is not "no server runs" (cub_master down is: it says so)
+  local ss ssrc
+  ss=$("${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  echo "SERVERS=$(printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then echo "SERVERS_ERROR=exit $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; fi
   echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
   # name:volume:log of every registered database (S2 refuses paths that overlap another database's)
   echo "DBPATHS=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 ":" $2 ":" $4 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
@@ -425,18 +460,22 @@ node_hosts_write() {
   # a broker keeps its CAS's lookups until `cubrid broker restart` (reset is not enough; a new CAS reads the new file)
   if own_proc_running cub_broker; then echo "BROKER yes"; else echo "BROKER no"; fi
   # a new process reads both now: it has to start, find localhost and (with a peer) the peer
-  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null)
-  local why=""
+  local hrc prc why=""
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null); hrc=$?
   if [[ $out == *"Could not load"* || $out == *"Invalid IP or Hostname"* ]]; then why="settings: $(one_line "$out" | cut -c1-200)"
   elif cub_master_running && [[ $out == *"master is not running"* ]]; then why="localhost does not reach this server's cub_master"
+  # the exit status too: a failure worded otherwise (another version, a timeout) is a failure (cub_master down here is
+  # no failure of the files: nothing answers then)
+  elif [ $hrc -ne 0 ] && cub_master_running && [[ $out != *"not configured for HA"* ]]; then why="heartbeat status ended with $hrc: $(one_line "$out" | cut -c1-200)"
   elif [[ $out == *"not configured for HA"* ]]; then
     # the settings loaded, but heartbeat answers nothing more without ha_mode: the peer is not tried
     rm -f "$f.pre.$tag" "$c.pre.$tag"
     echo "PRETEST settings_only (ha_mode is not on here)"
     return 0
   elif [ "$peer" != - ]; then
-    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null)
+    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null); prc=$?
     [[ $out == *"Could not connect"* || $out == *"Could not load"* ]] && why="$peer: $(one_line "$out" | cut -c1-200)"
+    [ -z "$why" ] && [ $prc -ne 0 ] && why="$peer: heartbeat status -h ended with $prc: $(one_line "$out" | cut -c1-200)"
   fi
   if [ -n "$why" ]; then
     if [ $had = 1 ]; then mv -f "$f.pre.$tag" "$f"; else rm -f "$f"; fi
@@ -534,10 +573,24 @@ node_mode() {   # node mode <db>... : "<db> <active|standby|...>"
 }
 
 # long-lived processes are started detached from everything this script holds open
+# close_fds: closes every descriptor above 2 of the calling shell. sshd on some hosts gives the session a copy of its
+# stderr as descriptor 6 (Rocky Linux 8 hosts here; not the test containers): a daemon that keeps it holds the ssh
+# session open, and the call never returns although its command ended (N24: heartbeat start on an existing node,
+# no answer after 600 s)
+close_fds() {
+  local f n
+  for f in /proc/$BASHPID/fd/*; do
+    n=${f##*/}
+    [[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt 2 ] && eval "exec $n>&-" 2>/dev/null
+  done
+  return 0
+}
+
 node_detached() {   # node detached <command...>
   local out rc
   out=$(mktemp) || return 1
-  setsid "$@" </dev/null >"$out" 2>&1
+  # its own session, no descriptor of this call left to the daemons it starts (see close_fds)
+  ( close_fds; exec setsid "$@" ) </dev/null >"$out" 2>&1
   rc=$?
   cat "$out"
   rm -f "$out"
@@ -546,9 +599,19 @@ node_detached() {   # node detached <command...>
 
 
 node_server_start() { local db rc=0; for db in "$@"; do node_detached cubrid server start "$db" || rc=1; done; return $rc; }
+# running_servers: the databases whose server runs here (cubrid server status, in English); a status that fails is not
+# "nothing runs" (cub_master down is, and says so): then the reason and 1
+running_servers() {
+  local ss ssrc
+  ss=$(timeout 30 "${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then
+    echo "cubrid server status ended with $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; return 1
+  fi
+  printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' '
+}
 node_server_ensure() {   # node server_ensure <db>... : start only the ones that do not run (an undo may find them running)
   local db rc=0 up
-  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then echo "already running: $db"; else node_detached cubrid server start "$db" || rc=1; fi
   done
@@ -573,11 +636,15 @@ node_ha_start() {   # heartbeat start for the whole node (every database of ha_d
   [ $rc -eq 0 ] && [[ $out != *": fail"* ]]
 }
 
-node_ha_stop() {
-  local out
+node_ha_stop() {   # M16: the HA servers and log copies of this node must be gone after it, not only cub_master
+  local out db left=""
   out=$(node_detached cubrid heartbeat stop)
   echo "$out"
-  node_master_down
+  node_master_down || return 1
+  for db in $(ha_dbs); do own_server_running "$db" && left+=" cub_server $db"; done
+  own_proc_running copylogdb && left+=" copylogdb"
+  own_proc_running applylogdb && left+=" applylogdb"
+  [ -z "$left" ] || { echo "still running after the HA stop:$left"; return 1; }
 }
 
 node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
@@ -621,7 +688,9 @@ node_ha_start_bg() {
   f=$(hb_start_file "$1")
   mkdir -p "$CUBRID/tmp" || return 1
   rm -f "$f.out" "$f.rc"
-  setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" </dev/null >/dev/null 2>&1 &
+  # M08: its end is read from these files: they must be writable before anything starts
+  { : > "$f.out" && : > "$f.rc" && rm -f "$f.rc"; } 2>/dev/null || { echo "cannot write $f.out and $f.rc"; rm -f "$f.out" "$f.rc"; return 1; }
+  ( close_fds; exec setsid bash -c 'cubrid heartbeat start > "$1.out" 2>&1 < /dev/null; echo $? > "$1.rc"' _ "$f" ) </dev/null >/dev/null 2>&1 &
   echo "STARTED $!"
 }
 node_ha_start_result() {
@@ -776,7 +845,7 @@ node_apply_probe() {
   done
   # the servers that run (paramdump of one that does not run fails, and there is nothing to compare then)
   local up pd prc
-  up=" $(timeout 30 "${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || echo "PROBE_FAILED${up% }"
   for db in "$@"; do
     pd=$(timeout 30 "${EN[@]}" cubrid paramdump "$db@localhost" </dev/null 2>/dev/null); prc=$?
     [ $prc != 0 ] && [[ $up == *" $db "* ]] && echo "PROBE_FAILED cubrid paramdump $db ended with $prc while the server runs"
@@ -792,12 +861,16 @@ node_apply_mark() {
   local f d
   d=$(apply_saved_dir)
   mkdir -p "$CUBRID/var" "$d" || return 1
-  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
-    && mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
+  # M14: every new copy is written first, then all are renamed: a failure leaves the old copies and mark as they were
   for f in $APPLY_SAVED_FILES; do
-    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || return 1; else : > "$d/$f.tmp" || return 1; fi
-    mv -f "$d/$f.tmp" "$d/$f" || return 1
+    if [ -f "$CUBRID/conf/$f" ]; then cp -p "$CUBRID/conf/$f" "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
+    else : > "$d/$f.tmp" || { rm -f "$d"/*.tmp; return 1; }
+    fi
   done
+  for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do echo "$f $(stat -c %Y "$CUBRID/conf/$f" 2>/dev/null || echo 0)"; done > "$(apply_mark_file).tmp" \
+    || { rm -f "$d"/*.tmp "$(apply_mark_file).tmp"; return 1; }
+  for f in $APPLY_SAVED_FILES; do mv -f "$d/$f.tmp" "$d/$f" || return 1; done
+  mv -f "$(apply_mark_file).tmp" "$(apply_mark_file)" || return 1
   echo "MARKED $d"
 }
 # hb_restart : heartbeat stop, then heartbeat start (cub_master keeps running): the databases and replication processes
@@ -827,7 +900,7 @@ node_repl_scan() {
 # undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
 node_server_stop_ensure() {   # stop only the ones that run
   local db rc=0 up
-  up=" $("${EN[@]}" cubrid server status 2>/dev/null </dev/null | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ') "
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
   for db in "$@"; do
     if [[ $up == *" $db "* ]]; then node_server_stop "$db" || rc=1; else echo "not running: $db"; fi
   done
@@ -843,9 +916,10 @@ node_reload_ensure() {   # reload when heartbeat runs; without heartbeat the fil
   case $out in *"not configured for HA"*) echo "not in HA mode: nothing to reload"; return 0 ;; esac
   node_reload
 }
-repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes for that node
+repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes of this account for that node (M18)
   local f a
   for f in /proc/[0-9]*/cmdline; do
+    [ -O "${f%/cmdline}" ] || continue
     a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     case $a in *copylogdb*"@$1 "*|*copylogdb*"@$1"|*applylogdb*"_$1 "*|*applylogdb*"_$1") echo "$a" ;; esac
   done
@@ -882,6 +956,8 @@ node_busy() {
   for f in /proc/[0-9]*/cmdline; do
     # not this call itself (its shell, the ssh session's shell, the pipeline of this loop)
     case ${f%/cmdline} in "/proc/$$"|"/proc/$PPID"|"/proc/$BASHPID") continue ;; esac
+    # M18: this account's processes only (another account's CUBRID is not this job's command)
+    [ -O "${f%/cmdline}" ] || continue
     a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
     [[ $a == *"${pat[0]}"* ]] || continue
     # the utilities that change something, not someone's status call
@@ -905,7 +981,8 @@ node_reload() {
 
 node_repl() {   # node repl <start|stop> <node> : success only when the output has no failure line
   local out rc
-  out=$(node_detached cubrid heartbeat repl "$1" "$2")
+  # the text checked below ("not listed") is the English message: the utility runs in English (EN)
+  out=$(node_detached "${EN[@]}" cubrid heartbeat repl "$1" "$2")
   rc=$?
   echo "$out"
   [ $rc -eq 0 ] && [[ $out != *": fail"* ]] && [[ $out != *"not listed"* ]]
@@ -932,7 +1009,13 @@ node_hb_status() {
   return $rc
 }
 
-node_exists() { local p; for p in "$@"; do [ -e "$p" ] && echo "EXISTS $p" || echo "MISSING $p"; done; }
+node_exists() {   # a missing log copy folder of a node in the HA lists now is one HA will make: journaled (M04)
+  local p
+  for p in "$@"; do
+    if [ -e "$p" ]; then echo "EXISTS $p"; else echo "MISSING $p"; is_copy_dir "$p" && journal_add "$p"; fi
+  done
+  return 0
+}
 # old_copies check|remove <path>... : the log copy folders an earlier node of a name being added left on this node
 # (<copy base>/<db>_<node>, see is_old_copy_path). check: "OLD <path> <folder 0|1> <copy log <db>_lgat 0|1> <processes>"
 # and "PROC <path> <pid> <command line>" for each copylogdb or applylogdb that runs on it (-L names the folder or its
@@ -991,21 +1074,22 @@ node_keep_old() {
   [ "$log" = "$vol" ] || paths+=("$log")
   for p in "${paths[@]}"; do
     if [ -d "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then
-      mv "$p" "$p$suffix" && echo "MOVED $p" || return 1
+      mv "$p" "$p$suffix" && echo "MOVED $p" && journal_add "$p" || return 1
     fi
   done
   for x in "$@"; do
     d="$home/${db}_$x"
     [ -d "$d" ] || continue
-    mv "$d" "$d$suffix" && echo "MOVED $d" || return 1
+    mv "$d" "$d$suffix" && echo "MOVED $d" && journal_add "$d" || return 1
   done
   for p in "${paths[@]}"; do
-    if [ -d "$p" ]; then echo "EMPTY $p"; continue; fi
+    if [ -d "$p" ]; then echo "EMPTY $p"; journal_add "$p"; continue; fi
     parents=() a=$(dirname "$p")
     while [ ! -e "$a" ] && [ "$a" != / ]; do parents=("$a" "${parents[@]}"); a=$(dirname "$a"); done
     mkdir -p "$p" || return 1
     for a in "${parents[@]}"; do echo "PARENT $a"; done
     echo "CREATED $p"
+    journal_add "$p" "${parents[@]}"
   done
 }
 
@@ -1034,25 +1118,31 @@ node_glock() {
   local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
   f=$(glock_file)
   mkdir -p "${f%/*}" || return 1
-  exec {fd}>>"$f" || return 1
-  flock -x "$fd"
+  exec {fd}>>"$f" || { echo "GLOCK_ERROR cannot open $f"; return 1; }
+  # M10: every write is checked; a lock that cannot be taken, written or emptied is an error, never GLOCK_OK
+  flock -x -w 30 "$fd" || { exec {fd}>&-; echo "GLOCK_ERROR cannot lock $f within 30 s"; return 1; }
   cur=$(head -1 "$f" 2>/dev/null)
+  local rc=0
   case $op in
     take|check)
       if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        [ "$op" = take ] && printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"
-        echo GLOCK_OK
+        if [ "$op" = take ] && ! printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo "GLOCK_ERROR cannot write $f"; rc=1
+        else echo GLOCK_OK
+        fi
       else echo "GLOCK_HELD $cur"
       fi ;;
     free)
-      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then : > "$f"; echo GLOCK_FREE; elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
+      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        if : > "$f" 2>/dev/null; then echo GLOCK_FREE; else echo "GLOCK_ERROR cannot empty $f"; rc=1; fi
+      elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
     force)   # a stale lock of <old uuid> (its job ended; the user confirmed): taken over only if it is still that one
       if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$old" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f"; echo GLOCK_OK
+        if printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo GLOCK_OK; else echo "GLOCK_ERROR cannot write $f"; rc=1; fi
       else echo "GLOCK_HELD $cur"
       fi ;;
   esac
   exec {fd}>&-
+  return $rc
   return 0
 }
 # job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:
@@ -1071,10 +1161,18 @@ node_job_state() {
 }
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
 # node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
-# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>"
+# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>".
+# "NOHA <path>": ha_mode is not on for <db> here (a single server becoming the master): no applylogdb keeps a position
+# then, and applyinfo -a refuses such a server ("not configured for HA"), so it is not asked. Judged by this node's
+# cubrid.conf, which applyinfo itself reads for that refusal, not by the message (written in the server's language)
 node_apply_rows() {
-  local db=$1 p q out c st cs
+  local db=$1 p q out c st cs hm
   shift
+  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)
+  [ -n "$hm" ] || hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${hm,,} in
+    ""|off|no) for p in "$@"; do echo "NOHA $p"; done; return 0 ;;
+  esac
   for p in "$@"; do
     # the row keeps the real path of the copy folder (applylogdb). applyinfo resolves the given path only when the
     # folder still exists (log_applier.c), so a removed folder under a symbolic link is asked for by both forms
@@ -1105,7 +1203,7 @@ node_first_copylog() {   # first_copylog <db> <master> : into <copy base>/<db>_<
   dir="$(copy_base)/${1}_$2"
   mkdir -p "$dir" || return 1
   echo "DIR $dir"
-  cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
+  "${EN[@]}" cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
 }
 
 node_backup() {   # backup <db> <dir> : online full backup (on the backup source)
@@ -1170,6 +1268,12 @@ ha_dbs() { awk -F= '/^[ \t]*ha_db_list[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, ""
 is_ha_db() { [[ " $(ha_dbs) " == *" $1 "* ]] && [ -n "$(db_field "$1" 2)" ]; }
 d_paths() { local db; for db in $(ha_dbs); do db_field "$db" 2; db_field "$db" 4; done; }
 is_d_path() { local p; for p in $(d_paths); do [ "$1" = "$p" ] && return 0; done; return 1; }
+# M04: the folders this node made, moved or saw missing for this job (restore, keep_old, the log copy folders HA is about
+# to make). Their undo stays allowed after the setting files were put back (a second rollback): the checks above read
+# the files as they are now
+journal_file() { printf '%s/tmp/ha_add_nodes_paths.%s' "$CUBRID" "$JOB"; }
+journal_add() { local p; for p in "$@"; do valid_path "$p" && ! in_journal "$p" && printf '%s\n' "$p" >> "$(journal_file)"; done; return 0; }
+in_journal() { [ -f "$(journal_file)" ] && grep -qxF "$1" "$(journal_file)"; }
 holds_d_path() { local p; for p in $(d_paths); do [[ $p == "$1"/* ]] && return 0; done; return 1; }
 under_backup() { [[ $1 == */ha_add_nodes_backup/$JOB || $1 == */ha_add_nodes_backup/$JOB/* || $1 == */ha_add_nodes_backup/$JOB.preflight || $1 == */ha_add_nodes_backup/$JOB.preflight/* ]]; }
 is_marked() { [[ $1 == *".ha_add_nodes_$JOB" ]]; }
@@ -1230,21 +1334,22 @@ allowed() {
     port_listen) [ $# -eq 4 ] && tag_ok "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 =~ ^[0-9]{1,5}$ && $4 =~ ^[0-9]{1,3}$ ]] ;;
     port_listen_end) [ $# -eq 1 ] && tag_ok "$1" ;;
     port_probe) [ $# -eq 4 ] && valid_name "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 == - || $3 =~ ^[0-9]{1,5}$ ]] && [[ $4 =~ ^[A-Za-z0-9._-]{1,128}$ ]] ;;
+    sa_utils) names_ok "$@" ;;
     sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
     drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
-    remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p"; } || return 1; done ;;
+    remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p" || in_journal "$p"; } || return 1; done ;;
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
     glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
       valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^ha_(add_nodes|apply_config)$ ]] || return 1
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
     job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
-    clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && is_d_path "$2" ;;
-    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1"; } ;;
-    rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1"; } ;;
+    clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
+    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
+    rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1" || in_journal "$1"; } ;;
     keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
     restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
     first_copylog) is_ha_db "$1" && names_ok "$2" ;;
@@ -1275,6 +1380,7 @@ node_dispatch() {
     dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
     undo_file) node_undo_file "$@" ;;
     sha_files) node_sha_files "$@" ;;
+    sa_utils) node_sa_utils "$@" ;;
     port_listen) node_port_listen "$@" ;;
     port_listen_end) node_port_listen_end "$@" ;;
     port_probe) node_port_probe "$@" ;;

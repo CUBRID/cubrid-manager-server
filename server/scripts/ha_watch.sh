@@ -77,8 +77,10 @@ mark_interrupted() {
       print "status=interrupted"; print "phase=done"; print "error=interrupted"; print "ended_at=" now; print "detail="
       print "message=the job stopped without finishing (killed) " at "; " tail
       print "error_action=" act
-    }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
-  echo "ha_watch.sh: the script ended without its last state: job marked interrupted" >> "$jd/log"
+    }' "$f" > "$f.tmp.watch" 2>/dev/null && mv -f "$f.tmp.watch" "$f" && {
+    echo "ha_watch.sh: the script ended without its last state: job marked interrupted" >> "$jd/log"; return 0; }
+  rm -f "$f.tmp.watch" 2>/dev/null
+  echo "ha_watch.sh: the script ended without its last state, and the job file could not be marked (its folder cannot be written)" >> "$jd/log"
   return 0
 }
 
