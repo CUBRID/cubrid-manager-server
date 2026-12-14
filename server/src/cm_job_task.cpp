@@ -18911,7 +18911,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!found)
     {
       nv_update_val (res, "note", "no statdump running");
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return -1;
     }
 
@@ -19008,7 +19008,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (ret_val < 0)
     {
       nv_add_nvp_int (res, "pid", pid);
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return ret_val;
     }
 
