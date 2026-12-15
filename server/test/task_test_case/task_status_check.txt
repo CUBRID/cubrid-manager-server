@@ -315,6 +315,21 @@ start_statdump_existing
 sleep 10
 stop_statdump
 sleep 10
+// restore_statdump_entries (): a statdump keeps running across a manager
+// restart, and the restarted manager takes it over. start_statdump answers
+// it as "existing" with its pid instead of running a second one, and
+// stop_statdump stops it right after a restart. statdump_procs checks the
+// processes on this host: the count, and that the pid does not change. It
+// waits for the count itself, so no "sleep" is needed around it.
+start_statdump
+statdump_procs demodb 1
+cm_restart
+start_statdump_existing
+statdump_procs demodb 1
+cm_restart
+stop_statdump
+statdump_procs demodb 0
+stop_statdump_none,failure
 plandump
 plandump_nullname,failure
 
