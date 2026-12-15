@@ -261,6 +261,12 @@ static map <string, T_STATDUMP_STAT> statdump_daemon;
 #define	STATD_RUNNING	1
 #define	STATD_STOPPING	2
 
+/*
+ * values of the "launch" key in the start_statdump response
+ */
+#define STATDUMP_LAUNCH_NEW       "new"
+#define STATDUMP_LAUNCH_EXISTING  "existing"
+
 
 #if defined(WINDOWS)
 static void replace_colon (char *path);
@@ -18674,6 +18680,43 @@ _reap_dead_statdump_entries (void)
     }
 }
 
+/*
+ * _set_start_statdump_success () - fill the success response of
+ *   start_statdump; the same keys are set whether the statdump was just
+ *   launched or was already running.
+ *
+ *   note(in): kept as before for compatibility: the dbname for a new
+ *             statdump, "already running" for an existing one
+ *   dbname(in): the dbname without "@host" (the statdump_daemon key)
+ *   pid(in): the worker pid, or the dispatcher pid if the worker was not
+ *            found
+ *   interval(in): the interval the statdump is running with, which may
+ *                 differ from the requested one for an existing statdump
+ *   launch(in): STATDUMP_LAUNCH_NEW or STATDUMP_LAUNCH_EXISTING
+ */
+static void
+_set_start_statdump_success (nvplist *res, const char *note, const char *dbname, int pid, int interval,
+			     const char *launch)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "success");
+  nv_add_nvp_int (res, "pid", pid);
+  nv_add_nvp (res, "dbname", dbname);
+  nv_add_nvp_int (res, "interval", interval);
+  nv_add_nvp (res, "launch", launch);
+}
+
+/*
+ * _set_start_statdump_failure () - fill the failure response of
+ *   start_statdump with note as the reason
+ */
+static void
+_set_start_statdump_failure (nvplist *res, const char *note)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "failure");
+}
+
 int
 ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -18724,13 +18767,25 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
    * since getserverstatus waits for it while holding cm_mutex.
    */
   bool too_many = false;
-  bool inserted = false;
+  bool found = false;
+  T_STATDUMP_STAT existing = T_STATDUMP_STAT ();
   {
     mutex_scope lock (*_statdumpd_mutex ());
 
     _reap_dead_statdump_entries ();
 
-    if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+    /*
+     * look for this db's entry before checking MAX_STATDUMP_PROC, so that
+     * a db that already has a statdump is answered as such even when the
+     * map is full
+     */
+    map <string, T_STATDUMP_STAT>::iterator itor = statdump_daemon.find (raw_dbname);
+    if (itor != statdump_daemon.end ())
+      {
+	found = true;
+	existing = itor->second;
+      }
+    else if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
       {
 	too_many = true;
       }
@@ -18744,19 +18799,34 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	reserved.worker_pid = -1;
 	reserved.dispatcher_start_time = -1;
 	reserved.worker_start_time = -1;
-	inserted = statdump_daemon.insert (make_pair (string (raw_dbname), reserved)).second;
+	statdump_daemon.insert (make_pair (string (raw_dbname), reserved));
       }
   }
 
-  if (too_many)
+  if (found)
     {
-      nv_update_val (res, "note", "too many concurrent statdump processes");
-      return -1;
+      if (existing.status == STATD_STARTING)
+	{
+	  /* another start_statdump of this db has not finished yet */
+	  _set_start_statdump_failure (res, "statdump is starting");
+	  return -1;
+	}
+      if (existing.status == STATD_STOPPING)
+	{
+	  /* a stop_statdump of this db is killing it right now */
+	  _set_start_statdump_failure (res, "statdump is stopping");
+	  return -1;
+	}
+
+      _set_start_statdump_success (res, "already running", raw_dbname,
+				   (existing.worker_pid > 0) ? existing.worker_pid : existing.pid,
+				   existing.interval, STATDUMP_LAUNCH_EXISTING);
+      return 0;
     }
 
-  if (!inserted)
+  if (too_many)
     {
-      nv_update_val (res, "note", "already running");
+      _set_start_statdump_failure (res, "too many concurrent statdump processes");
       return -1;
     }
 
@@ -18830,7 +18900,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (ret_val < 0)
     {
-      nv_update_val (res, "note", "could not execute statdump");
+      _set_start_statdump_failure (res, "could not execute statdump");
       return -1;
     }
 
@@ -18849,9 +18919,8 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-    nv_update_val (res, "note", raw_dbname);
-    nv_update_val (res, "status", "success");
-    nv_add_nvp_int (res, "pid", (worker_pid > 0) ? worker_pid : ret_val);
+    _set_start_statdump_success (res, raw_dbname, raw_dbname, (worker_pid > 0) ? worker_pid : ret_val,
+				 interval, STATDUMP_LAUNCH_NEW);
   }
 
   return 0;

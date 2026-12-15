@@ -258,7 +258,10 @@ statdump,success
 statdump_nullname,failure
 // start_statdump must stay right before stop_statdump: stop fails with
 // "no statdump running" unless the background process was just started.
+// start_statdump_existing repeats the same request while it runs and must
+// get "launch":"existing" instead of a second statdump.
 start_statdump
+start_statdump_existing
 stop_statdump
 plandump
 plandump_nullname,failure
