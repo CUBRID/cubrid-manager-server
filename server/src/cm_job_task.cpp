@@ -19181,10 +19181,474 @@ get_statdump_daemon_list (void)
 }
 
 #if defined (WINDOWS)
+#if defined (_WIN64)
+/*
+ * The command line and the environment of another process are read from
+ * its PEB (Process Environment Block). Windows has no documented API for
+ * the environment of another process, so the offsets below are the x64
+ * layout of PEB and RTL_USER_PROCESS_PARAMETERS, unchanged since Windows
+ * Vista: PEB.ProcessParameters, and CommandLine, Environment and
+ * EnvironmentSize of RTL_USER_PROCESS_PARAMETERS (the first two up to
+ * CommandLine are also in winternl.h). CUBRID is built for 64-bit only,
+ * and this is meant to go away with the native Windows build.
+ */
+#define PEB_PROCESS_PARAMETERS_OFFSET              0x20
+#define PROCESS_PARAMETERS_COMMAND_LINE_OFFSET     0x70
+#define PROCESS_PARAMETERS_ENVIRONMENT_OFFSET      0x80
+#define PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET 0x3F0
+
+/* an environment larger than this is not read */
+#define MAX_REMOTE_ENVIRONMENT_SIZE                (1024 * 1024)
+
+/* FILETIME of 1970-01-01 00:00:00 UTC, and its ticks (100 ns) per second */
+#define FILETIME_UNIX_EPOCH                        116444736000000000LL
+#define FILETIME_TICKS_PER_SECOND                  10000000LL
+
+typedef LONG (WINAPI *T_NT_QUERY_INFORMATION_PROCESS) (HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+/* PROCESS_BASIC_INFORMATION of NtQueryInformationProcess (ProcessBasicInformation) */
+typedef struct
+{
+  PVOID reserved1;
+  PVOID peb_base_address;
+  PVOID reserved2[2];
+  ULONG_PTR unique_process_id;
+  PVOID reserved3;
+} T_PROCESS_BASIC_INFORMATION;
+
+/* UNICODE_STRING of a 64-bit process */
+typedef struct
+{
+  USHORT length;              /* in bytes, without the terminating NUL */
+  USHORT maximum_length;
+  ULONG padding;
+  ULONGLONG buffer;
+} T_REMOTE_UNICODE_STRING;
+
+typedef struct
+{
+  int pid;
+  int ppid;
+  string exe_name;
+} T_WIN_PROC_ENTRY;
+
+/*
+ * _read_remote_memory () - read size bytes at address of the process h
+ *
+ *   return: true if all of them were read
+ */
+static bool
+_read_remote_memory (HANDLE h, ULONGLONG address, void *buf, SIZE_T size)
+{
+  SIZE_T read_size = 0;
+
+  return ReadProcessMemory (h, (LPCVOID) (ULONG_PTR) address, buf, size, &read_size) && read_size == size;
+}
+
+/*
+ * _read_remote_cmdline_and_env () - read the command line and the
+ *   environment block of the process h from its PEB
+ *
+ *   cmdline(out): the command line
+ *   env(out): the environment block, "KEY=VALUE" strings each ended by NUL
+ *
+ *   return: true if both were read
+ */
+static bool
+_read_remote_cmdline_and_env (HANDLE h, wstring &cmdline, wstring &env)
+{
+  static T_NT_QUERY_INFORMATION_PROCESS nt_query_information_process = NULL;
+  T_PROCESS_BASIC_INFORMATION pbi;
+  ULONG returned = 0;
+  ULONGLONG params = 0;
+  ULONGLONG env_address = 0;
+  ULONGLONG env_size = 0;
+  T_REMOTE_UNICODE_STRING remote_cmdline;
+
+  if (nt_query_information_process == NULL)
+    {
+      HMODULE ntdll = GetModuleHandleA ("ntdll.dll");
+
+      if (ntdll == NULL)
+	{
+	  return false;
+	}
+      nt_query_information_process =
+	      (T_NT_QUERY_INFORMATION_PROCESS) GetProcAddress (ntdll, "NtQueryInformationProcess");
+      if (nt_query_information_process == NULL)
+	{
+	  return false;
+	}
+    }
+
+  /* 0: ProcessBasicInformation */
+  if (nt_query_information_process (h, 0, &pbi, sizeof (pbi), &returned) != 0 || pbi.peb_base_address == NULL)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, (ULONGLONG) (ULONG_PTR) pbi.peb_base_address + PEB_PROCESS_PARAMETERS_OFFSET,
+			    &params, sizeof (params))
+      || params == 0)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, params + PROCESS_PARAMETERS_COMMAND_LINE_OFFSET, &remote_cmdline,
+			    sizeof (remote_cmdline))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_OFFSET, &env_address,
+			       sizeof (env_address))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET, &env_size,
+			       sizeof (env_size)))
+    {
+      return false;
+    }
+
+  if (remote_cmdline.buffer == 0 || remote_cmdline.length == 0 || env_address == 0 || env_size == 0
+      || env_size > MAX_REMOTE_ENVIRONMENT_SIZE)
+    {
+      return false;
+    }
+
+  cmdline.assign (remote_cmdline.length / sizeof (wchar_t), L'\0');
+  env.assign ((size_t) (env_size / sizeof (wchar_t)), L'\0');
+  if (!_read_remote_memory (h, remote_cmdline.buffer, &cmdline[0], remote_cmdline.length)
+      || !_read_remote_memory (h, env_address, &env[0], (SIZE_T) (env.size () * sizeof (wchar_t))))
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * _env_block_has_entry () - true if the environment block env has entry
+ *   ("KEY=VALUE", ASCII) exactly
+ */
+static bool
+_env_block_has_entry (const wstring &env, const char *entry)
+{
+  wstring wide_entry (entry, entry + strlen (entry));
+  size_t begin = 0;
+
+  while (begin < env.size () && env[begin] != L'\0')
+    {
+      size_t end = env.find (L'\0', begin);
+
+      if (end == wstring::npos)
+	{
+	  end = env.size ();
+	}
+      if (env.compare (begin, end - begin, wide_entry) == 0)
+	{
+	  return true;
+	}
+      begin = end + 1;
+    }
+
+  return false;
+}
+
+/*
+ * _split_cmdline () - split a command line run_child_env () made into its
+ *   arguments: each argument is in double quotes, or ends at a space
+ */
+static void
+_split_cmdline (const wstring &cmdline, vector <string> &args)
+{
+  size_t pos = 0;
+
+  args.clear ();
+  while (pos < cmdline.size ())
+    {
+      wstring arg;
+      char buf[PATH_MAX];
+      int len;
+
+      while (pos < cmdline.size () && cmdline[pos] == L' ')
+	{
+	  pos++;
+	}
+      if (pos >= cmdline.size ())
+	{
+	  break;
+	}
+
+      if (cmdline[pos] == L'"')
+	{
+	  size_t end = cmdline.find (L'"', pos + 1);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos + 1, end - pos - 1);
+	  pos = end + 1;
+	}
+      else
+	{
+	  size_t end = cmdline.find (L' ', pos);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos, end - pos);
+	  pos = end;
+	}
+
+      /* the paths cub_manager compares with are in the ANSI code page */
+      len = WideCharToMultiByte (CP_ACP, 0, arg.c_str (), (int) arg.size (), buf, sizeof (buf) - 1, NULL, NULL);
+      if (len < 0)
+	{
+	  len = 0;
+	}
+      buf[len] = '\0';
+      args.push_back (buf);
+    }
+}
+
+/*
+ * _is_proc_of_current_user () - true if the process h runs as the user
+ *   cub_manager runs as
+ */
+static bool
+_is_proc_of_current_user (HANDLE h)
+{
+  HANDLE own_token = NULL;
+  HANDLE proc_token = NULL;
+  char own_buf[256];
+  char proc_buf[256];
+  DWORD size;
+  bool same = false;
+
+  if (OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY, &own_token)
+      && OpenProcessToken (h, TOKEN_QUERY, &proc_token)
+      && GetTokenInformation (own_token, TokenUser, own_buf, sizeof (own_buf), &size)
+      && GetTokenInformation (proc_token, TokenUser, proc_buf, sizeof (proc_buf), &size))
+    {
+      same = EqualSid (((TOKEN_USER *) own_buf)->User.Sid, ((TOKEN_USER *) proc_buf)->User.Sid) != FALSE;
+    }
+
+  if (own_token != NULL)
+    {
+      CloseHandle (own_token);
+    }
+  if (proc_token != NULL)
+    {
+      CloseHandle (proc_token);
+    }
+
+  return same;
+}
+
+/*
+ * _is_proc_of_image () - true if the process h runs the executable
+ *   full_path (a path made by GetFullPathName ())
+ */
+static bool
+_is_proc_of_image (HANDLE h, const char *full_path)
+{
+  char image[PATH_MAX];
+  DWORD size = sizeof (image);
+
+  if (!QueryFullProcessImageNameA (h, 0, image, &size))
+    {
+      return false;
+    }
+
+  return _stricmp (image, full_path) == 0;
+}
+
+/*
+ * _match_statdump_dispatcher () - check whether pid is the dispatcher of a
+ *   statdump a cub_manager of this CUBRID started, and fill candidate if
+ *   it is
+ *
+ *   On Windows the dispatcher (cubrid.exe) keeps its arguments
+ *   (hide_cmd_line_args () of the engine wipes them on Linux only), so the
+ *   dispatcher is matched, and its cub_admin.exe child is the worker.
+ *
+ *   procs(in): the processes of one snapshot, to find the worker in
+ *   cubrid_path(in): the path start_statdump runs (cubrid_cmd_name ())
+ *   cubrid_full(in): cubrid_path made full by GetFullPathName ()
+ *
+ *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
+ *           STATDUMP_PROC_UNREADABLE
+ */
+static T_STATDUMP_PROC_MATCH
+_match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs, const char *cubrid_path,
+			    const char *cubrid_full, T_STATDUMP_CANDIDATE &candidate)
+{
+  HANDLE h;
+  wstring cmdline;
+  wstring env;
+  vector <string> args;
+  char raw_dbname[DB_NAME_LEN];
+  long long dispatcher_start_time;
+  int worker_pid = -1;
+  long long worker_start_time = -1;
+  size_t i;
+
+  h = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, (DWORD) pid);
+  if (h == NULL)
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  if (!_is_proc_of_current_user (h) || !_is_proc_of_image (h, cubrid_full))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_read_remote_cmdline_and_env (h, cmdline, env))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_UNREADABLE;
+    }
+  CloseHandle (h);
+
+  _split_cmdline (cmdline, args);
+
+  /* exactly what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || _stricmp (args[0].c_str (), cubrid_path) != 0 || args[1] != "statdump"
+      || args[2] != "-i" || args[3].empty () || args[3].find_first_not_of ("0123456789") != string::npos)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (strip_host_from_dbname (raw_dbname, args[4].c_str (), sizeof (raw_dbname)) < 0)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_env_block_has_entry (env, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  dispatcher_start_time = _get_proc_start_time (pid);
+  if (dispatcher_start_time < 0 || !_statdump_pid_is_alive (pid, dispatcher_start_time))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  /*
+   * the worker: a cub_admin.exe child of the dispatcher. A Windows parent
+   * pid is not cleared when the parent exits, so a child created before
+   * the dispatcher is another process's.
+   */
+  for (i = 0; i < procs.size (); i++)
+    {
+      long long start_time;
+
+      if (procs[i].ppid != pid || _stricmp (procs[i].exe_name.c_str (), UTIL_ADMIN_NAME) != 0)
+	{
+	  continue;
+	}
+      start_time = _get_proc_start_time (procs[i].pid);
+      if (start_time >= dispatcher_start_time)
+	{
+	  worker_pid = procs[i].pid;
+	  worker_start_time = start_time;
+	  break;
+	}
+    }
+
+  candidate.dbname = raw_dbname;
+  candidate.interval = atoi (args[3].c_str ());
+  candidate.dispatcher_pid = pid;
+  candidate.dispatcher_start_time = dispatcher_start_time;
+  candidate.worker_pid = worker_pid;
+  candidate.worker_start_time = worker_start_time;
+  candidate.started = (time_t) ((dispatcher_start_time - FILETIME_UNIX_EPOCH) / FILETIME_TICKS_PER_SECOND);
+
+  return STATDUMP_PROC_MATCHED;
+}
+
 /*
  * _collect_cms_statdump_procs () - find the running statdump processes
  *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
  *   process found; more than one entry may have the same dbname.
+ *
+ *   Windows: take one snapshot of the processes and match every
+ *   cubrid.exe in it (see _match_statdump_dispatcher ()).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  char cubrid_path[PATH_MAX];
+  char cubrid_full[PATH_MAX];
+  vector <T_WIN_PROC_ENTRY> procs;
+  HANDLE snap;
+  PROCESSENTRY32 pe32;
+  DWORD len;
+  size_t i;
+
+  candidates.clear ();
+
+  cubrid_cmd_name (cubrid_path);
+  len = GetFullPathNameA (cubrid_path, sizeof (cubrid_full), cubrid_full, NULL);
+  if (len == 0 || len >= sizeof (cubrid_full))
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  try
+    {
+      pe32.dwSize = sizeof (pe32);
+      if (Process32First (snap, &pe32))
+	{
+	  do
+	    {
+	      T_WIN_PROC_ENTRY proc;
+
+	      proc.pid = (int) pe32.th32ProcessID;
+	      proc.ppid = (int) pe32.th32ParentProcessID;
+	      proc.exe_name = pe32.szExeFile;
+	      procs.push_back (proc);
+	    }
+	  while (Process32Next (snap, &pe32));
+	}
+    }
+  catch (...)
+    {
+      CloseHandle (snap);
+      throw;
+    }
+  CloseHandle (snap);
+
+  for (i = 0; i < procs.size (); i++)
+    {
+      T_STATDUMP_CANDIDATE candidate;
+
+      if (_stricmp (procs[i].exe_name.c_str (), UTIL_CUBRID) != 0)
+	{
+	  continue;
+	}
+      if (_match_statdump_dispatcher (procs[i].pid, procs, cubrid_path, cubrid_full, candidate)
+	  == STATDUMP_PROC_MATCHED)
+	{
+	  candidates.push_back (candidate);
+	}
+    }
+
+  return COLLECT_STATDUMP_OK;
+}
+#else
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   32-bit Windows: not supported (the PEB offsets are for x64 only).
  *
  *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
  *           COLLECT_STATDUMP_FAILED
@@ -19196,6 +19660,7 @@ _collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
 
   return COLLECT_STATDUMP_UNSUPPORTED;
 }
+#endif /* _WIN64 */
 #else
 /*
  * _read_proc_file () - read the whole /proc/<pid>/<name> into content
