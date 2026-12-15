@@ -19443,21 +19443,49 @@ _is_proc_of_current_user (HANDLE h)
 }
 
 /*
- * _is_proc_of_image () - true if the process h runs the executable
- *   full_path (a path made by GetFullPathName ())
+ * _get_file_identity () - the volume serial number and the file index of
+ *   path, which name the same file whatever path text points to it (case,
+ *   '/' or '\\', a trailing separator, 8.3 names, links)
+ *
+ *   return: true if the file was found
  */
 static bool
-_is_proc_of_image (HANDLE h, const char *full_path)
+_get_file_identity (const char *path, BY_HANDLE_FILE_INFORMATION &info)
 {
-  char image[PATH_MAX];
-  DWORD size = sizeof (image);
+  HANDLE h;
+  bool found;
 
-  if (!QueryFullProcessImageNameA (h, 0, image, &size))
+  h = CreateFileA (path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+		   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE)
     {
       return false;
     }
 
-  return _stricmp (image, full_path) == 0;
+  found = GetFileInformationByHandle (h, &info) != FALSE;
+  CloseHandle (h);
+
+  return found;
+}
+
+/*
+ * _is_proc_of_image () - true if the process h runs the executable whose
+ *   identity (_get_file_identity ()) is expected
+ */
+static bool
+_is_proc_of_image (HANDLE h, const BY_HANDLE_FILE_INFORMATION &expected)
+{
+  char image[PATH_MAX];
+  DWORD size = sizeof (image);
+  BY_HANDLE_FILE_INFORMATION info;
+
+  if (!QueryFullProcessImageNameA (h, 0, image, &size) || !_get_file_identity (image, info))
+    {
+      return false;
+    }
+
+  return info.dwVolumeSerialNumber == expected.dwVolumeSerialNumber
+	 && info.nFileIndexHigh == expected.nFileIndexHigh && info.nFileIndexLow == expected.nFileIndexLow;
 }
 
 /*
@@ -19468,17 +19496,19 @@ _is_proc_of_image (HANDLE h, const char *full_path)
  *   On Windows the dispatcher (cubrid.exe) keeps its arguments
  *   (hide_cmd_line_args () of the engine wipes them on Linux only), so the
  *   dispatcher is matched, and its cub_admin.exe child is the worker.
+ *   argv[0] is not compared: it is the text of %CUBRID% when the statdump
+ *   was started, which may differ now for the same installation, while
+ *   the executable is checked instead.
  *
  *   procs(in): the processes of one snapshot, to find the worker in
- *   cubrid_path(in): the path start_statdump runs (cubrid_cmd_name ())
- *   cubrid_full(in): cubrid_path made full by GetFullPathName ()
+ *   cubrid_identity(in): the identity of cubrid.exe of this CUBRID
  *
  *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
  *           STATDUMP_PROC_UNREADABLE
  */
 static T_STATDUMP_PROC_MATCH
-_match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs, const char *cubrid_path,
-			    const char *cubrid_full, T_STATDUMP_CANDIDATE &candidate)
+_match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs,
+			    const BY_HANDLE_FILE_INFORMATION &cubrid_identity, T_STATDUMP_CANDIDATE &candidate)
 {
   HANDLE h;
   wstring cmdline;
@@ -19496,7 +19526,7 @@ _match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs, con
       return STATDUMP_PROC_UNREADABLE;
     }
 
-  if (!_is_proc_of_current_user (h) || !_is_proc_of_image (h, cubrid_full))
+  if (!_is_proc_of_current_user (h) || !_is_proc_of_image (h, cubrid_identity))
     {
       CloseHandle (h);
       return STATDUMP_PROC_NOT_OURS;
@@ -19510,9 +19540,9 @@ _match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs, con
 
   _split_cmdline (cmdline, args);
 
-  /* exactly what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
-  if (args.size () != 5 || _stricmp (args[0].c_str (), cubrid_path) != 0 || args[1] != "statdump"
-      || args[2] != "-i" || args[3].empty () || args[3].find_first_not_of ("0123456789") != string::npos)
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i" || args[3].empty ()
+      || args[3].find_first_not_of ("0123456789") != string::npos)
     {
       return STATDUMP_PROC_NOT_OURS;
     }
@@ -19579,18 +19609,16 @@ static T_COLLECT_STATDUMP_RESULT
 _collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
 {
   char cubrid_path[PATH_MAX];
-  char cubrid_full[PATH_MAX];
+  BY_HANDLE_FILE_INFORMATION cubrid_identity;
   vector <T_WIN_PROC_ENTRY> procs;
   HANDLE snap;
   PROCESSENTRY32 pe32;
-  DWORD len;
   size_t i;
 
   candidates.clear ();
 
   cubrid_cmd_name (cubrid_path);
-  len = GetFullPathNameA (cubrid_path, sizeof (cubrid_full), cubrid_full, NULL);
-  if (len == 0 || len >= sizeof (cubrid_full))
+  if (!_get_file_identity (cubrid_path, cubrid_identity))
     {
       return COLLECT_STATDUMP_FAILED;
     }
@@ -19633,8 +19661,7 @@ _collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
 	{
 	  continue;
 	}
-      if (_match_statdump_dispatcher (procs[i].pid, procs, cubrid_path, cubrid_full, candidate)
-	  == STATDUMP_PROC_MATCHED)
+      if (_match_statdump_dispatcher (procs[i].pid, procs, cubrid_identity, candidate) == STATDUMP_PROC_MATCHED)
 	{
 	  candidates.push_back (candidate);
 	}
@@ -19798,20 +19825,21 @@ _is_proc_of_exe (int pid, uid_t uid, const char *exe_real)
  *
  *   The dispatcher (cubrid) wipes its own arguments after it forks the
  *   worker (hide_cmd_line_args () of the engine), so only the worker
- *   (cub_admin) still shows "statdump -i <interval> <db>". The worker
- *   keeps the argv[0] of the dispatcher, the path start_statdump ran.
+ *   (cub_admin) still shows "statdump -i <interval> <db>". argv[0] is not
+ *   compared: it is the text of $CUBRID when the statdump was started,
+ *   which may differ now for the same installation (e.g. a trailing '/'),
+ *   while the executables of both processes are checked instead.
  *
  *   uid(in): the effective uid of this cub_manager
- *   cubrid_path(in): the path start_statdump runs (cubrid_cmd_name ())
- *   cubrid_real(in): cubrid_path resolved by realpath ()
+ *   cubrid_real(in): the path of cubrid resolved by realpath ()
  *   cub_admin_real(in): the path of cub_admin resolved by realpath ()
  *
  *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
  *           STATDUMP_PROC_UNREADABLE
  */
 static T_STATDUMP_PROC_MATCH
-_match_statdump_worker (int pid, uid_t uid, const char *cubrid_path, const char *cubrid_real,
-			const char *cub_admin_real, T_STATDUMP_CANDIDATE &candidate)
+_match_statdump_worker (int pid, uid_t uid, const char *cubrid_real, const char *cub_admin_real,
+			T_STATDUMP_CANDIDATE &candidate)
 {
   string content;
   vector <string> args;
@@ -19831,9 +19859,9 @@ _match_statdump_worker (int pid, uid_t uid, const char *cubrid_path, const char 
     }
   _split_nul_separated (content, args);
 
-  /* exactly what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
-  if (args.size () != 5 || args[0] != cubrid_path || args[1] != "statdump" || args[2] != "-i"
-      || args[3].empty () || args[3].find_first_not_of ("0123456789") != string::npos)
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i" || args[3].empty ()
+      || args[3].find_first_not_of ("0123456789") != string::npos)
     {
       return STATDUMP_PROC_NOT_OURS;
     }
@@ -19975,8 +20003,7 @@ _collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
 	      continue;
 	    }
 
-	  if (_match_statdump_worker (pid, uid, cubrid_path, cubrid_real, cub_admin_real, candidate)
-	      != STATDUMP_PROC_MATCHED)
+	  if (_match_statdump_worker (pid, uid, cubrid_real, cub_admin_real, candidate) != STATDUMP_PROC_MATCHED)
 	    {
 	      continue;
 	    }
