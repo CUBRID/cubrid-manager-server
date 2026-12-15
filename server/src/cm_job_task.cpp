@@ -267,6 +267,15 @@ static map <string, T_STATDUMP_STAT> statdump_daemon;
 #define STATDUMP_LAUNCH_NEW       "new"
 #define STATDUMP_LAUNCH_EXISTING  "existing"
 
+/*
+ * environment entry given to every statdump that start_statdump runs. The
+ * dispatcher and the worker both inherit it, so that it tells the
+ * statdump processes cub_manager started apart from the ones run by
+ * anyone else, also after cub_manager is restarted.
+ */
+#define STATDUMP_OWNER_ENV_NAME   "CMS_STATDUMP_OWNER"
+#define STATDUMP_OWNER_ENV        STATDUMP_OWNER_ENV_NAME "=1"
+
 
 #if defined(WINDOWS)
 static void replace_colon (char *path);
@@ -18849,9 +18858,10 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   argv[argc++] = NULL;
 
   long long dispatcher_start_time = -1;
+  const char *statdump_envp[] = { STATDUMP_OWNER_ENV, NULL };
 
 #if defined (WINDOWS)
-  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL);
+  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL, statdump_envp);
   if (ret_val >= 0)
     {
       dispatcher_start_time = _get_proc_start_time (ret_val);
@@ -18871,7 +18881,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
      * reaped by run_child_env ()'s own background reaper thread, rather
      * than reading it here after the call returns
      */
-    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, NULL,
+    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, statdump_envp,
 			     &dispatcher_start_time);
   }
 #endif
