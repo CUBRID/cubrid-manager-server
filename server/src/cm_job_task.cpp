@@ -245,6 +245,30 @@ typedef struct
   long long worker_start_time;
 } T_STATDUMP_STAT;
 
+/*
+ * T_STATDUMP_CANDIDATE - a statdump found running at cub_manager startup
+ * that carries STATDUMP_OWNER_ENV, i.e. one a previous cub_manager
+ * started. dbname is without "@host" (the statdump_daemon key), and the
+ * start times are in the units of _get_proc_start_time ().
+ */
+typedef struct
+{
+  string dbname;
+  int interval;
+  int dispatcher_pid;
+  long long dispatcher_start_time;
+  int worker_pid;
+  long long worker_start_time;
+  time_t started;
+} T_STATDUMP_CANDIDATE;
+
+typedef enum
+{
+  COLLECT_STATDUMP_OK,           /* candidates holds every statdump found */
+  COLLECT_STATDUMP_UNSUPPORTED,  /* not implemented on this platform */
+  COLLECT_STATDUMP_FAILED        /* the process list could not be read */
+} T_COLLECT_STATDUMP_RESULT;
+
 typedef struct
 {
   char sql_id [128];
@@ -19147,6 +19171,127 @@ get_statdump_daemon_list (void)
     }
 
   return result;
+}
+
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  candidates.clear ();
+
+  return COLLECT_STATDUMP_UNSUPPORTED;
+}
+
+/*
+ * _log_unrestored_statdump () - record a statdump that is left running
+ *   but is not put in statdump_daemon, with the reason. It is not killed:
+ *   it may still be collecting statistics for someone.
+ */
+static void
+_log_unrestored_statdump (const T_STATDUMP_CANDIDATE &candidate, const char *reason)
+{
+  LOG_WARN ("statdump of %s (pid %d, dispatcher pid %d) is left running but not restored: %s",
+	    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, reason);
+}
+
+/*
+ * restore_statdump_entries () - put the statdump processes a previous
+ *   cub_manager started back in statdump_daemon, so that start_statdump
+ *   answers them as "existing", stop_statdump can stop them and
+ *   getserverstatus lists them.
+ *
+ *   Called once from main () at startup, before any request is served.
+ *   Only a statdump that carries STATDUMP_OWNER_ENV is restored; one run
+ *   from a terminal, with nohup or by another CUBRID installation is not.
+ *   If a db has more than one, the most recently started is restored. No
+ *   more than MAX_STATDUMP_PROC are restored. A statdump that is not
+ *   restored is left running and logged.
+ */
+void
+restore_statdump_entries (void)
+{
+  try
+    {
+      vector <T_STATDUMP_CANDIDATE> candidates;
+      map <string, T_STATDUMP_CANDIDATE> newest;
+      T_COLLECT_STATDUMP_RESULT result;
+      size_t i;
+
+      result = _collect_cms_statdump_procs (candidates);
+      if (result == COLLECT_STATDUMP_UNSUPPORTED)
+	{
+	  LOG_INFO ("restoring the statdump processes of a previous cub_manager is not supported on this platform");
+	  return;
+	}
+      if (result == COLLECT_STATDUMP_FAILED)
+	{
+	  LOG_WARN ("could not look for the statdump processes of a previous cub_manager");
+	  return;
+	}
+
+      /* one statdump per db: the most recently started one */
+      for (i = 0; i < candidates.size (); i++)
+	{
+	  map <string, T_STATDUMP_CANDIDATE>::iterator itor = newest.find (candidates[i].dbname);
+
+	  if (itor == newest.end ())
+	    {
+	      newest.insert (make_pair (candidates[i].dbname, candidates[i]));
+	    }
+	  else if (candidates[i].dispatcher_start_time > itor->second.dispatcher_start_time)
+	    {
+	      _log_unrestored_statdump (itor->second, "a more recently started statdump of the same db is restored");
+	      itor->second = candidates[i];
+	    }
+	  else
+	    {
+	      _log_unrestored_statdump (candidates[i], "a more recently started statdump of the same db is restored");
+	    }
+	}
+
+      mutex_scope lock (*_statdumpd_mutex ());
+
+      for (map <string, T_STATDUMP_CANDIDATE>::const_iterator itor = newest.begin (); itor != newest.end (); ++itor)
+	{
+	  const T_STATDUMP_CANDIDATE &candidate = itor->second;
+
+	  if (statdump_daemon.find (candidate.dbname) != statdump_daemon.end ())
+	    {
+	      _log_unrestored_statdump (candidate, "the db already has a statdump entry");
+	      continue;
+	    }
+	  if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+	    {
+	      _log_unrestored_statdump (candidate, "too many concurrent statdump processes");
+	      continue;
+	    }
+
+	  T_STATDUMP_STAT entry;
+	  entry.status = STATD_RUNNING;
+	  entry.pid = candidate.dispatcher_pid;
+	  entry.interval = candidate.interval;
+	  entry.started = candidate.started;
+	  entry.worker_pid = candidate.worker_pid;
+	  entry.dispatcher_start_time = candidate.dispatcher_start_time;
+	  entry.worker_start_time = candidate.worker_start_time;
+	  statdump_daemon.insert (make_pair (candidate.dbname, entry));
+
+	  LOG_INFO ("restored the statdump of %s (pid %d, dispatcher pid %d, interval %d)",
+		    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, candidate.interval);
+	}
+    }
+  catch (std::bad_alloc &)
+    {
+      /* cub_manager still starts; only the restore is given up */
+      LOG_ERROR ("out of memory while restoring the statdump processes of a previous cub_manager");
+    }
 }
 
 static int
