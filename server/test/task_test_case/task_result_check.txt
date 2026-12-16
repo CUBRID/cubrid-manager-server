@@ -256,6 +256,10 @@ paramdump,success
 paramdump_nullname,failure
 statdump,success
 statdump_nullname,failure
+// start_statdump takes only a digits interval: " 5" is refused, though
+// the engine takes it, since such a statdump could not be restored after
+// a manager restart.
+start_statdump_bad_interval,failure
 // start_statdump must stay right before stop_statdump: stop fails with
 // "no statdump running" unless the background process was just started.
 // start_statdump_existing repeats the same request while it runs and must

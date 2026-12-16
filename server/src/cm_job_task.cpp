@@ -307,6 +307,9 @@ static map <string, T_STATDUMP_STAT> statdump_daemon;
 #define STATDUMP_OWNER_ENV_NAME   "CMS_STATDUMP_OWNER"
 #define STATDUMP_OWNER_ENV        STATDUMP_OWNER_ENV_NAME "=1"
 
+/* digits of the longest interval taken, so that it always fits in int */
+#define MAX_STATDUMP_INTERVAL_DIGITS  9
+
 
 #if defined(WINDOWS)
 static void replace_colon (char *path);
@@ -18721,6 +18724,23 @@ _reap_dead_statdump_entries (void)
 }
 
 /*
+ * _is_valid_statdump_interval () - true if interval_str is an interval
+ *   start_statdump takes: 1 to MAX_STATDUMP_INTERVAL_DIGITS digits only.
+ *
+ *   The same check decides whether a running statdump is restored after
+ *   a cub_manager restart (its "-i" argument), so every statdump
+ *   start_statdump runs can be restored. A value the engine would also
+ *   take, such as " 5", is refused here for that reason.
+ */
+static bool
+_is_valid_statdump_interval (const char *interval_str)
+{
+  size_t len = strlen (interval_str);
+
+  return len > 0 && len <= MAX_STATDUMP_INTERVAL_DIGITS && strspn (interval_str, "0123456789") == len;
+}
+
+/*
  * _set_start_statdump_success () - fill the success response of
  *   start_statdump; the same keys are set whether the statdump was just
  *   launched or was already running.
@@ -18778,6 +18798,12 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!interval_str || !db_name)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "dbname or interval was not specified.");
+      return ERR_WITH_MSG;
+    }
+
+  if (!_is_valid_statdump_interval (interval_str))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "invalid interval: \"%s\" (digits only)", interval_str);
       return ERR_WITH_MSG;
     }
 
@@ -19541,8 +19567,8 @@ _match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs,
   _split_cmdline (cmdline, args);
 
   /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
-  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i" || args[3].empty ()
-      || args[3].find_first_not_of ("0123456789") != string::npos)
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
     {
       return STATDUMP_PROC_NOT_OURS;
     }
@@ -19860,8 +19886,8 @@ _match_statdump_worker (int pid, uid_t uid, const char *cubrid_real, const char 
   _split_nul_separated (content, args);
 
   /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
-  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i" || args[3].empty ()
-      || args[3].find_first_not_of ("0123456789") != string::npos)
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
     {
       return STATDUMP_PROC_NOT_OURS;
     }

@@ -13,7 +13,7 @@ Permissions required to run this task: one of DBC, DBO, MON
 | dbname | database name to activate statdump|
 | dbuser | database username |
 | dbpasswd | password of dbuser |
-| interval | interval as seconds for dumping statistics periodically |
+| interval | interval as seconds for dumping statistics periodically. Digits only, up to 9 digits (e.g. "5"); any other value, such as " 5", fails with "invalid interval" |
 | async | default "no", if "yes" run the task in asynchronous mode |
 
 * The status of a task running in asynchronous mode can be checked using the 'gettaskstatus' api
