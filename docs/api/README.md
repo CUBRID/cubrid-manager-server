@@ -398,7 +398,7 @@ document of their own yet.
 | getbrokerlog | http | any logged-in user |
 | getdberrorlog | http | any logged-in user |
 | [getdbmtuserinfo_new](getdbmtuserinfo_new.md) | http | DBC, DBO |
-| getenvvarbyname | socket, http | any logged-in user |
+| getenvvarbyname | socket, http | ADMIN |
 | geterrorlogfiles | socket, http | any logged-in user |
 | getfiletotallinenum | socket, http | any logged-in user |
 | getfolderswithkeyword | socket, http | any logged-in user |
