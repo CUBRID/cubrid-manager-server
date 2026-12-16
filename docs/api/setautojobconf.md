@@ -31,6 +31,8 @@ The SMTP session is not encrypted, so the SMTP login and the report go over the 
 
 The report is sent as a UTF-8 HTML mail. Each wait for the SMTP server (connecting, each reply) is at most 30 seconds. A mail that cannot be sent is logged in the CMS log with the reason; the `automail` response tells only whether it was sent.
 
+Every value put into the report is HTML escaped (`&`, `<`, `>`, `"`, `'`): the log lines and log file names, the start and end times, and `url_prefix` of `mail_report`, so they are shown as text and never taken as HTML. `url_prefix` is the target of the "See More Detail Log" link only when it starts with `http://` or `https://` (in any case); otherwise the link is left out, and that is logged.
+
 ### password of mail_config
 
 * For `mail_config`, `jobconf` must be an object.

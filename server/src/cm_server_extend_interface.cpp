@@ -913,6 +913,20 @@ string format_time (string str_time)
   return str_time;
 }
 
+/*
+ * build_report_log () - the HTML body of the mail report of automail.
+ *
+ *   Every value put into the body is HTML escaped (smtp_html_escape ()):
+ *   the log lines and the log file name come from the logs, and
+ *   start_time (prev_exec) and url_prefix from mail_report, which
+ *   setautojobconf stores as it is sent. url_prefix is a link only when it
+ *   is an http or https URL (smtp_is_http_url ()); otherwise the link is
+ *   left out, and that is logged.
+ *
+ *   return: the body
+ *   report (in): start_time, end_time, url_prefix, dbname, log_type, and
+ *                the logs in "db" or "broker"
+ */
 string build_report_log (Json::Value &report)
 {
   unsigned int i, j;
@@ -929,8 +943,8 @@ string build_report_log (Json::Value &report)
 
   report_log = "<br>Hi, This is timed log report.";
   report_log += "<br>";
-  report_log += "<br>start time : " + start_time;
-  report_log += "<br> end time : " + end_time;
+  report_log += "<br>start time : " + smtp_html_escape (start_time);
+  report_log += "<br> end time : " + smtp_html_escape (end_time);
   report_log += "<br>";
   switch (log_type)
     {
@@ -947,10 +961,10 @@ string build_report_log (Json::Value &report)
 		  tmp_str = "<tr><td>";
 		  for (j = 0; j < logdata["result"][i]["logs"].size(); j++)
 		    {
-		      tmp_str += "<br>" + logdata["result"][i]["logs"][j].asString();
+		      tmp_str += "<br>" + smtp_html_escape (logdata["result"][i]["logs"][j].asString());
 		      if (tmp_str.size() > 256)
 			{
-			  tmp_str += "<br>more logs in " + logdata["result"][i]["file"].asString();
+			  tmp_str += "<br>more logs in " + smtp_html_escape (logdata["result"][i]["file"].asString());
 			  break;
 			}
 		    }
@@ -983,7 +997,7 @@ string build_report_log (Json::Value &report)
 	      report_log += "<table><tr bgcolor=rgb(227,227,227)><th>Broker Log Description</th></tr>";
 	      for (i = 0; i < logdata["log"].size(); i++)
 		{
-		  report_log += "<tr><td>" + logdata["log"][i].asString() + "</td></tr>";
+		  report_log += "<tr><td>" + smtp_html_escape (logdata["log"][i].asString()) + "</td></tr>";
 		}
 	      report_log += "</table>";
 	    }
@@ -1000,7 +1014,15 @@ string build_report_log (Json::Value &report)
     default:
       break;
     }
-  report_log += "<br>See More Detail Log: <a href=\"" + url_prefix + "\">CUBRID Web Manager</a>";
+  if (smtp_is_http_url (url_prefix))
+    {
+      report_log += "<br>See More Detail Log: <a href=\"" + smtp_html_escape (url_prefix) + "\">CUBRID Web Manager</a>";
+    }
+  else if (!url_prefix.empty ())
+    {
+      LOG_WARN ("automail: url_prefix of the mail report of %s is not an http or https URL (%s); the link is left out",
+		smtp_printable (db_name).c_str (), smtp_printable (url_prefix).c_str ());
+    }
   return report_log;
 }
 

@@ -520,6 +520,11 @@ helper_procs = []
 #                                  "X-Fake-Auth: <user>:<password>" when it
 #                                  logged in (removed before sending). Only
 #                                  in task_sendmail_check
+#   "test_smtp_mail_no_text": ["<text>", ...]
+#                                  as "test_smtp_mail", but none of the mails
+#                                  may hold any of the texts: checks that a
+#                                  value went into the mail escaped, or not
+#                                  at all. Only in task_sendmail_check
 #   "test_build": "debug"|"release"
 #                                  send the request only to a manager server
 #                                  of that build; with the other it is not
@@ -927,11 +932,12 @@ def follow_job(name, data, token):
 
 
 def smtp_connection_mismatch(expected, before, mail_texts=None,
-                             mails_before=0):
+                             mails_before=0, mail_no_texts=None):
     """What is wrong with what the fake SMTP servers got, or None.
 
-    `expected` is the "test_smtp_connections" of the request and
-    `mail_texts` its "test_smtp_mail" (None: not checked); `before` and
+    `expected` is the "test_smtp_connections" of the request,
+    `mail_texts` its "test_smtp_mail" and `mail_no_texts` its
+    "test_smtp_mail_no_text" (None: not checked); `before` and
     `mails_before` are the counts when the request was sent.
     """
     if expected is not None:
@@ -946,13 +952,21 @@ def smtp_connection_mismatch(expected, before, mail_texts=None,
             for text in mail_texts:
                 if text not in mail:
                     return "a mail without %r" % text
+    if mail_no_texts is not None:
+        mails = fake_smtp.mails()[mails_before:]
+        if not mails:
+            return "the fake SMTP server took no mail"
+        for mail in mails:
+            for text in mail_no_texts:
+                if text in mail:
+                    return "a mail with %r" % text
     return None
 
 
 def send_one(name, req, token, expected="success", casefile="",
              must_be_sync=False, note_text=None, no_text=None, no_key=None,
              values=None, source_ip=None, file_modes=None,
-             smtp_connections=None, smtp_mail=None):
+             smtp_connections=None, smtp_mail=None, smtp_mail_no_text=None):
     req["token"] = token
     task = req.get("task", name)
     started = time.time()
@@ -1006,7 +1020,8 @@ def send_one(name, req, token, expected="success", casefile="",
                                  smtp_connection_mismatch(smtp_connections,
                                                           smtp_before,
                                                           smtp_mail,
-                                                          smtp_mails_before)),
+                                                          smtp_mails_before,
+                                                          smtp_mail_no_text)),
                    data.get("note", ""), expected, body,
                    quiet=(file_check or strict_timeout))
             flag_timeout_fallback(name, uuid, started)
@@ -1019,7 +1034,8 @@ def send_one(name, req, token, expected="success", casefile="",
                          no_key, values, file_modes,
                          smtp_connection_mismatch(smtp_connections,
                                                   smtp_before, smtp_mail,
-                                                  smtp_mails_before)),
+                                                  smtp_mails_before,
+                                                  smtp_mail_no_text)),
            data.get("note", ""), expected, body, quiet=file_check)
     return data
 
@@ -1093,17 +1109,20 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_smtp = req.pop("test_smtp_connections", None)
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
+        req_smtp_mail_no_text = req.pop("test_smtp_mail_no_text", None)
         req_build = req.pop("test_build", None)
         if req_build not in (None, "debug", "release"):
             print("\033[31m%s: \"test_build\" must be \"debug\" or "
                   "\"release\".\033[0m" % taskfile)
             sys.exit(1)
-        if req_smtp_mail is not None and (
-                not isinstance(req_smtp_mail, list)
-                or not all(isinstance(t, str) for t in req_smtp_mail)):
-            print("\033[31m%s: \"test_smtp_mail\" must be a list of texts."
-                  "\033[0m" % taskfile)
-            sys.exit(1)
+        for key, texts in (("test_smtp_mail", req_smtp_mail),
+                           ("test_smtp_mail_no_text", req_smtp_mail_no_text)):
+            if texts is not None and (
+                    not isinstance(texts, list)
+                    or not all(isinstance(t, str) for t in texts)):
+                print("\033[31m%s: \"%s\" must be a list of texts."
+                      "\033[0m" % (taskfile, key))
+                sys.exit(1)
         if req_smtp is not None and (isinstance(req_smtp, bool)
                                      or not isinstance(req_smtp, int)
                                      or req_smtp < 0):
@@ -1115,7 +1134,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
             req_expected = "failure"
             req_note = "Undefined request - %s" % req.get("task")
             req_no_text = req_no_key = req_values = req_file_modes = None
-            req_smtp = req_smtp_mail = None
+            req_smtp = req_smtp_mail = req_smtp_mail_no_text = None
             undefined_in_release = True
         label = ("%s[%d]" % (name, index)) if isinstance(request, list) else name
         if req_build is not None and \
@@ -1134,7 +1153,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
-                        req_smtp_mail)
+                        req_smtp_mail, req_smtp_mail_no_text)
         if (req.get("task") == "login" and data.get("status") == "success"
                 and data.get("token")):
             case_tokens.append(data["token"])

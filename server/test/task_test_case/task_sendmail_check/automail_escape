@@ -1,0 +1,90 @@
+[
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "jobconf": {
+   "onoff": 1,
+   "sender": "CMS Report <cms@example.com>",
+   "username": "cmsreport",
+   "password": "report-secret-pw",
+   "authtype": 2
+  },
+  "test_expect": "success"
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [
+   {
+    "dbname": "demodb",
+    "receiver": "dba@example.com",
+    "url_prefix": "http://localhost:8001/\"><script>alert(1)</script>",
+    "period_type": 0,
+    "log_type": 0,
+    "prev_exec": "<b>2000/01/01</b>",
+    "next_exec": "2000/01/01 00:00:00"
+   }
+  ],
+  "test_expect": "success"
+ },
+ {
+  "task": "automail",
+  "token": "",
+  "test_expect": "success",
+  "test_value": {
+   "response.receiver": "dba@example.com",
+   "response.message": "Mail sent."
+  },
+  "test_smtp_connections": 1,
+  "test_smtp_mail": [
+   "<a href=\"http://localhost:8001/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\">",
+   "start time : &lt;b&gt;2000/01/01&lt;/b&gt;"
+  ],
+  "test_smtp_mail_no_text": [
+   "\"><script>",
+   "<b>2000"
+  ]
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [
+   {
+    "dbname": "demodb",
+    "receiver": "dba@example.com",
+    "url_prefix": "javascript:alert(1)",
+    "period_type": 0,
+    "log_type": 0,
+    "next_exec": "2000/01/01 00:00:00"
+   }
+  ],
+  "test_expect": "success"
+ },
+ {
+  "task": "automail",
+  "token": "",
+  "test_expect": "success",
+  "test_value": {
+   "response.receiver": "dba@example.com",
+   "response.message": "Mail sent."
+  },
+  "test_smtp_connections": 1,
+  "test_smtp_mail": [
+   "Hi, This is timed log report."
+  ],
+  "test_smtp_mail_no_text": [
+   "See More Detail Log",
+   "javascript:"
+  ]
+ },
+ {
+  "task": "setautojobconf",
+  "token": "",
+  "service": "mail_report",
+  "jobconf": [],
+  "test_expect": "success"
+ }
+]
