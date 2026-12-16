@@ -543,6 +543,72 @@ ext_get_autojob_conf (Json::Value &request, Json::Value &response)
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
+/*
+ * mail_conf_string () - a string member of a mail configuration; "" if it
+ *   is missing or not a string.
+ */
+static string
+mail_conf_string (const Json::Value &mail_conf, const char *key)
+{
+  if (!mail_conf.isObject () || !mail_conf.isMember (key) || !mail_conf[key].isString ())
+    {
+      return "";
+    }
+  return mail_conf[key].asString ();
+}
+
+/* what setautojobconf stores as the password of mail_config */
+typedef enum
+{
+  MAIL_PASSWORD_STORE_NEW,	/* the password of the request, encrypted */
+  MAIL_PASSWORD_KEEP_STORED,	/* the stored one, as it is */
+  MAIL_PASSWORD_STORE_EMPTY,	/* "": no password */
+  MAIL_PASSWORD_REQUIRED	/* none: the request is refused */
+} T_MAIL_PASSWORD_DECISION;
+
+/*
+ * decide_mail_password_to_store () - which password setautojobconf stores
+ *   with a new mail_config.
+ *
+ *   getautojobconf does not return the password, so a client saving the
+ *   rest of mail_config has none to send back: a missing or empty password
+ *   keeps the stored one. That holds only while username stays the same.
+ *   With another username the stored password would be tried for that
+ *   account on the SMTP server, and the automail answer would tell whether
+ *   it fits; so it is kept only when there is none to keep, and otherwise a
+ *   password is required. An empty username means no authentication, so
+ *   nothing is kept.
+ *
+ *   return: T_MAIL_PASSWORD_DECISION
+ *   jobconf (in): mail_config of the request; username, if any, is a string
+ *   stored (in): mail_config in autojobs.conf; null if there is none
+ */
+static T_MAIL_PASSWORD_DECISION
+decide_mail_password_to_store (const Json::Value &jobconf, const Json::Value &stored)
+{
+  string username, stored_username, stored_password;
+
+  if (jobconf.isMember ("password") && jobconf["password"].isString ()
+      && !jobconf["password"].asString ().empty ())
+    {
+      return MAIL_PASSWORD_STORE_NEW;
+    }
+
+  username = mail_conf_string (jobconf, "username");
+  stored_username = mail_conf_string (stored, "username");
+  stored_password = mail_conf_string (stored, "password");
+
+  if (username.empty () || stored_password.empty ())
+    {
+      return MAIL_PASSWORD_STORE_EMPTY;
+    }
+  if (username == stored_username)
+    {
+      return MAIL_PASSWORD_KEEP_STORED;
+    }
+  return MAIL_PASSWORD_REQUIRED;
+}
+
 int
 ext_set_autojob_conf (Json::Value &request, Json::Value &response)
 {
@@ -568,6 +634,13 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
   if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("smtp_server"))
     {
       request["jobconf"].removeMember ("smtp_server");
+    }
+
+  /* decide_mail_password_to_store () compares it with the stored one */
+  if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("username")
+      && !request["jobconf"]["username"].isString ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "username of mail_config must be a string");
     }
 
   /*
@@ -602,27 +675,23 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     {
       Json::Value &jobconf = request["jobconf"];
 
-      /*
-       * getautojobconf does not return the mail password, so a client saving
-       * the rest of mail_config has none to send back. A missing or empty
-       * password keeps the stored one (root_jobs, read above under the same
-       * lock); a new one is stored encrypted.
-       */
-      if (jobconf.isMember ("password") && jobconf["password"].isString ()
-	  && !jobconf["password"].asString ().empty ())
+      /* root_jobs: the stored mail_config, read above under the same lock */
+      switch (decide_mail_password_to_store (jobconf, root_jobs))
 	{
+	case MAIL_PASSWORD_STORE_NEW:
 	  password = jobconf["password"].asString ();
 	  uEncrypt (PASSWD_LENGTH, password.c_str (), encrypted);
 	  jobconf["password"] = encrypted;
-	}
-      else if (root_jobs.isObject () && root_jobs.isMember ("password")
-	       && root_jobs["password"].isString ())
-	{
-	  jobconf["password"] = root_jobs["password"].asString ();
-	}
-      else
-	{
+	  break;
+	case MAIL_PASSWORD_KEEP_STORED:
+	  jobconf["password"] = mail_conf_string (root_jobs, "password");
+	  break;
+	case MAIL_PASSWORD_REQUIRED:
+	  return build_server_header (response, ERR_WITH_MSG, "password must be provided when changing username");
+	case MAIL_PASSWORD_STORE_EMPTY:
+	default:
 	  jobconf["password"] = "";
+	  break;
 	}
     }
 
@@ -1023,20 +1092,6 @@ ext_get_smtp_server_conf (string &host, unsigned short &port)
   host = smtp_server_host;
   port = smtp_server_port;
   return true;
-}
-
-/*
- * mail_conf_string () - a string member of a mail configuration; "" if it
- *   is missing or not a string.
- */
-static string
-mail_conf_string (const Json::Value &mail_conf, const char *key)
-{
-  if (!mail_conf.isObject () || !mail_conf.isMember (key) || !mail_conf[key].isString ())
-    {
-      return "";
-    }
-  return mail_conf[key].asString ();
 }
 
 /*

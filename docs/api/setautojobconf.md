@@ -35,8 +35,10 @@ The report is sent as a UTF-8 HTML mail. Each wait for the SMTP server (connecti
 
 * For `mail_config`, `jobconf` must be an object.
 * `password`: the SMTP password. It is stored encrypted and never returned by `getautojobconf`.
-* When `password` is missing or empty, the saved password is kept, so a client can save the `mail_config` it got from `getautojobconf` (which has no `password`) without losing the password. A password cannot be cleared to empty this way.
-* To use an SMTP server without authentication, save `mail_config` with an empty `username`: authentication is used only when `username` is not empty, so the saved password is then not used.
+* When `password` is missing or empty and `username` is the saved one, the saved password is kept, so a client can save the `mail_config` it got from `getautojobconf` (which has no `password`) without losing the password. A password cannot be cleared to empty this way.
+* When `username` changes, `password` must be sent again: without it, `setautojobconf` fails with `password must be provided when changing username` and keeps the saved `mail_config`, unless there is no saved password (then the password is stored empty).
+* `username` must be a string (`username of mail_config must be a string`).
+* To use an SMTP server without authentication, save `mail_config` with an empty (or no) `username`: authentication is used only when `username` is not empty. The saved password is then not kept, so send `password` again when setting a `username` later.
 
 ## Request Sample
 

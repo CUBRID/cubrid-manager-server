@@ -863,6 +863,7 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `automail_sent` | `127.0.0.1:25251` | 두 빌드. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
 | `automail_server_ignored` | `127.0.0.1:25251` | 두 빌드. `mail_config.smtp_server`에 거부하는 서버 (`127.0.0.1:25252`)를 넣어도 cm.conf의 서버로 보내 `Mail sent.`, 연결 1 |
 | `automail_config_check` | `127.0.0.1:25251` | 두 빌드. `setautojobconf`는 `mail_config.smtp_server`가 어떤 값이든 (다른 포트, 잘못된 형식, 문자열 아님) 받고 저장하지 않음. `getautojobconf` 응답 (`service: mail_config`와 전체 조회)에 `smtp_server`가 없음 |
+| `automail_password` | `127.0.0.1:25251` | 두 빌드. 저장된 비밀번호는 같은 `username`일 때만 유지됨: `username`만 바꾸고 `password`가 없거나 빈 값이면 거부 (`password must be provided when changing username`)되고 automail 은 기존 계정으로 로그인. 같은 `username`이면 기존 비밀번호로 로그인. 새 `username`과 `password`를 함께 보내면 새 계정으로 로그인. 문자열이 아닌 `username`은 거부. 빈 `username`으로 저장하면 비밀번호가 지워져 다음 `username`은 `password` 없이 저장됨 |
 | `automail_auth_login` | `localhost:25251` | 두 빌드. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
 | `automail_rejected` | `127.0.0.1:25252` | 두 빌드. 수신자별 `Failed to send mail.`, 응답에 `554`가 없음, 연결 1 |
 | `automail_refused` | `127.0.0.1:25254` | 두 빌드. 수신자별 `Failed to send mail.`, 응답에 `refused`가 없음, 연결 0 |
