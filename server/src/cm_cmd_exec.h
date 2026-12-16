@@ -40,7 +40,6 @@
 #define ERR_MSG_SIZE    1024
 #define COLUMN_VALUE_MAX_SIZE 32
 #define DATABASE_DESCRIPTION_NUM_LINES 3
-#define FILES_DESCRIPTION_NUM_LINES 4
 #define BUFFER_MAX_LEN 128
 
 #if !defined (DO_NOT_USE_CUBRIDENV)
@@ -190,7 +189,7 @@ class GeneralSpacedbResult
 class SpaceDbResultNewFormat : public GeneralSpacedbResult
 {
   public:
-    SpaceDbResultNewFormat() : databaseSpaceDescriptions(), fileSpaceDescriptions() {}
+    SpaceDbResultNewFormat () : databaseSpaceDescriptions () {}
     void add_volume (char *);
     int get_cnt_tpage();
     void get_total_and_free_page (const char *type, double &free_page, double &total_page)
@@ -211,7 +210,7 @@ class SpaceDbResultNewFormat : public GeneralSpacedbResult
     void create_result (nvplist *res);
 
     DatabaseSpaceDescription databaseSpaceDescriptions[DATABASE_DESCRIPTION_NUM_LINES];
-    FileSpaceDescription fileSpaceDescriptions[FILES_DESCRIPTION_NUM_LINES];
+    std::vector<FileSpaceDescription> fileSpaceDescriptions;
   private:
     std::vector<SpaceDbVolumeInfoNewFormat> volumes;
 };
