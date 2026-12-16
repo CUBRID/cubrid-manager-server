@@ -364,6 +364,9 @@ killprocess
 //broker_setparam
 
 getenvvarbyname
+getenvvarbyname_databases
+getenvvarbyname_notallowed,failure
+getenvvarbyname_empty,failure
 copyfolder
 deletefolder
 
