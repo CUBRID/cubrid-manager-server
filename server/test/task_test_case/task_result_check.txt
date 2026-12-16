@@ -311,6 +311,9 @@ getenvvarbyname
 getenvvarbyname_databases
 getenvvarbyname_notallowed,failure
 getenvvarbyname_empty,failure
+// no "envvar" at all (left out, or an empty array) is a missing parameter
+getenvvarbyname_noname,failure
+getenvvarbyname_emptyarray,failure
 copyfolder
 deletefolder
 
