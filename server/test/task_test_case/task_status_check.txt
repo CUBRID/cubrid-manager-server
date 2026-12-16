@@ -306,12 +306,34 @@ paramdump
 paramdump_nullname,failure
 statdump
 statdump_nullname,failure
+// start_statdump takes only a digits interval: " 5" is refused, though
+// the engine takes it, since such a statdump could not be restored after
+// a manager restart.
+start_statdump_bad_interval,failure
 // start_statdump must stay right before stop_statdump: stop fails with
 // "no statdump running" unless the background process was just started.
+// start_statdump_existing repeats the same request while it runs and must
+// get "launch":"existing" instead of a second statdump.
 start_statdump
+start_statdump_existing
 sleep 10
 stop_statdump
 sleep 10
+// restore_statdump_entries (): a statdump keeps running across a manager
+// restart, and the restarted manager takes it over. start_statdump answers
+// it as "existing" with its pid instead of running a second one, and
+// stop_statdump stops it right after a restart. statdump_procs checks the
+// processes on this host: the count, and that the pid does not change. It
+// waits for the count itself, so no "sleep" is needed around it.
+start_statdump
+statdump_procs demodb 1
+cm_restart
+start_statdump_existing
+statdump_procs demodb 1
+cm_restart
+stop_statdump
+statdump_procs demodb 0
+stop_statdump_none,failure
 plandump
 plandump_nullname,failure
 

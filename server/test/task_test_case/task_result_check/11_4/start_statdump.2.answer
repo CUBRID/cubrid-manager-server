@@ -1,0 +1,9 @@
+{
+   "dbname": "demodb",
+   "interval": "5",
+   "launch": "new",
+   "note": "demodb",
+   "pid": "<volatile>",
+   "status": "success",
+   "task": "start_statdump"
+}

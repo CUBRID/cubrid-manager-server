@@ -272,6 +272,9 @@ is running in standalone mode`)가 간헐적으로 실패했다. `deletebackupin
 <name>,sync         # status 만 검사 (success 기대) + 동기 응답이어야 함
                     # (uuid / job-status 가 있으면 실패, 4.5 참고)
 sleep <초>          # 다음 케이스 전까지 대기 (예: sleep 10, sleep 20)
+cm_conf <key>=<value>  # cm.conf 변경 후 manager 재시작
+cm_restart          # cm.conf를 바꾸지 않고 manager만 재시작
+statdump_procs <db> <개수>  # 이 호스트의 <db> statdump 프로세스 수 검사
                     # 빈 줄은 무시 (가독성용 구분)
 // ...              # '/'로 시작하면 주석/구분 헤더 (실행 안 함)
 ```
@@ -340,6 +343,37 @@ cm_conf session_ip_check             # 항목을 지움 (서버 기본값으로)
   시작에서 `cmstest_backup`으로 복원된다(`prepare_confs ()`).
 - manager가 이 호스트에 있어야 한다. 로컬 환경을 준비하지 않는 세트(`task_ha_result_check`)에서는
   쓸 수 없다.
+
+### `cm_restart` — 설정 변경 없는 manager 재시작
+
+`cm_conf`와 같은 방법 (`cubrid manager stop` / `start`, 러너 토큰 재발급)으로 manager만 다시
+시작한다. cm.conf는 건드리지 않는다. manager가 띄우고 남겨 둔 프로세스 (statdump) 도 그대로
+두므로, 재시작한 manager가 그것을 어떻게 다루는지 확인하는 데 쓴다. `cm_conf`와 마찬가지로
+manager가 이 호스트에 있어야 한다.
+
+### `statdump_procs <db> <개수>` — statdump 프로세스 검사
+
+이 호스트에서 러너와 같은 사용자로 실행 중인 `<db>`의 statdump가 정확히 `<개수>`개인지 검사하고,
+케이스 하나처럼 성공/실패로 기록한다. dispatcher (`cubrid statdump`) 는 자기 인자를 지우므로
+(엔진의 `hide_cmd_line_args ()`) `statdump -i <n> <db>[@host]`가 남는 worker만 센다.
+
+- 개수가 맞을 때까지 최대 10초 기다린다. `stop_statdump` 직후처럼 프로세스가 끝나는 중이어도
+  `sleep`이 필요 없다.
+- 개수가 1이면 pid도 본다. 앞선 `statdump_procs <db> 1`에서 본 pid와 같아야 하고, 바로 앞
+  응답에 `pid`가 있으면 그 값과도 같아야 한다. 재시작 뒤의 `start_statdump`가 새로 띄우지 않고
+  기존 statdump의 pid를 응답하는지를 이렇게 확인한다.
+- 개수가 0이면 기억한 pid를 지운다.
+
+```
+start_statdump
+statdump_procs demodb 1        # 1개, pid 기억
+cm_restart
+start_statdump_existing        # "launch":"existing"
+statdump_procs demodb 1        # 여전히 1개, 같은 pid, 응답 pid와 같음
+cm_restart
+stop_statdump                  # 재시작 직후의 stop
+statdump_procs demodb 0
+```
 
 **`,<status>`가 붙으면 그 케이스는 status 검사 전용이다.** `-a`로도 기준값을 만들지 않고,
 `-fc`에서도 선언한 status로만 판정한다. 쓰는 경우는 두 가지다.

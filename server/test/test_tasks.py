@@ -454,6 +454,9 @@ timeout_fallbacks = []
 # Placeholders whose value is only known once the run has started, see
 # start_kill_targets().
 runtime_vars = {}
+# "pid" of the response to the last request, None if it had none; see
+# check_statdump_procs().
+last_response = {"pid": None}
 # Whether the manager server is a debug build; asked by debug_build () on the
 # first "test_debug_only" request, None until then.
 DEBUG_BUILD = None
@@ -953,6 +956,7 @@ def send_one(name, req, token, expected="success", casefile="",
     req["token"] = token
     task = req.get("task", name)
     started = time.time()
+    last_response["pid"] = None
     smtp_before = fake_smtp.connections()
     smtp_mails_before = len(fake_smtp.mails())
     response = exec_task(cmsip, port, url, json.dumps(req), source_ip)
@@ -991,6 +995,7 @@ def send_one(name, req, token, expected="success", casefile="",
                 flag_timeout_fallback(name, uuid, started)
             return {"task": task, "status": "failure"}
         data, body = final, final_body
+        last_response["pid"] = data.get("pid")
         if timed_out:
             # The final result is recorded as usual. Under --strict-timeout,
             # do_one_job() turns it into a failure once the case is judged and
@@ -1006,6 +1011,7 @@ def send_one(name, req, token, expected="success", casefile="",
                    quiet=(file_check or strict_timeout))
             flag_timeout_fallback(name, uuid, started)
             return data
+    last_response["pid"] = data.get("pid")
     # The raw body is kept verbatim: docs/api/*.md quote the server's own
     # formatting, so a re-serialized copy would not be comparable.
     record(name, casefile, task,
@@ -1271,6 +1277,11 @@ SLEEP_LINE = re.compile(r"^sleep[ \t]+(\d+(?:\.\d+)?)$")
 # either restarts the manager server, see change_cm_conf().
 CM_CONF_LINE = re.compile(r"^cm_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
                           r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
+# "cm_restart" restarts the manager server and leaves cm.conf alone.
+CM_RESTART_LINE = re.compile(r"^cm_restart[ \t]*$")
+# "statdump_procs <db> <count>" checks the statdump processes of <db> on this
+# host, see check_statdump_procs().
+STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1303,6 +1314,13 @@ def do_all_jobs(token):
             if conf:
                 # The restart ends every session, the runner's own as well.
                 token = change_cm_conf(conf.group(1), conf.group(2))
+                continue
+            if CM_RESTART_LINE.match(line):
+                token = restart_manager("cm_restart")
+                continue
+            procs = STATDUMP_PROCS_LINE.match(line)
+            if procs:
+                check_statdump_procs(line, procs.group(1), int(procs.group(2)))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -2183,24 +2201,116 @@ def change_cm_conf(key, value):
     the next run, so a run that stops halfway does not leave the change
     behind; the list should still undo it at its end.
     """
-    if not local_env:
-        print("\033[31m%s: \"cm_conf\" needs the manager server on this host "
-              "(%s does not set one up).\033[0m" % (LIST_FILE, REPORT_BASE))
-        sys.exit(1)
+    require_local_manager("cm_conf")
     cubrid_home = os.environ["CUBRID"]
     set_cm_conf_entry(cubrid_home, key, value)
     if value is None:
         print("cm.conf: removed %s" % key)
     else:
         print("cm.conf: %s=%s" % (key, value))
-    cubrid_bin = os.path.join(cubrid_home, "bin", "cubrid")
+    return restart_manager("cm_conf")
+
+
+def require_local_manager(directive):
+    """Stop the run if the list uses a directive that needs the manager
+    server on this host in a set that does not set one up."""
+    if not local_env:
+        print("\033[31m%s: \"%s\" needs the manager server on this host "
+              "(%s does not set one up).\033[0m" % (LIST_FILE, directive, REPORT_BASE))
+        sys.exit(1)
+
+
+def restart_manager(directive):
+    """Restart the manager server with "cubrid manager stop" / "start".
+
+    Handles a "cm_restart" line of the list, and the restart of a "cm_conf"
+    line. The restart ends every session, the runner's own too, so this
+    returns the new token of the runner. The processes the manager server
+    started and left running (a statdump) are not touched: a "cm_restart"
+    line is how a list checks what the restarted server makes of them.
+    """
+    require_local_manager(directive)
+    cubrid_bin = os.path.join(os.environ["CUBRID"], "bin", "cubrid")
     run_service_cmd([cubrid_bin, "manager", "stop"], "manager stop")
     run_service_cmd([cubrid_bin, "manager", "start"], "manager start")
     if not wait_for_port() or not wait_for_manager():
-        print("\033[31mthe manager server did not start after changing "
-              "cm.conf.\033[0m")
+        print("\033[31mthe manager server did not start after %s.\033[0m"
+              % directive)
         sys.exit(1)
     return login_again()
+
+
+# How long "statdump_procs" waits for the count to settle: a statdump that
+# stop_statdump signaled takes a moment to exit.
+STATDUMP_PROCS_TIMEOUT = 10
+
+
+def statdump_workers(dbname):
+    """Pids of the statdump workers of dbname run by this user, sorted.
+
+    The dispatcher ("cubrid statdump") wipes its own arguments after it forks
+    the worker (hide_cmd_line_args () of the engine), so only the worker still
+    shows "statdump -i <interval> <db>[@host]": one statdump is one match.
+    """
+    pids = []
+    uid = os.geteuid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid != uid:
+                continue
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                args = [a.decode(errors="replace")
+                        for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if (len(args) == 5 and args[1] == "statdump" and args[2] == "-i"
+                and args[4].split("@")[0] == dbname):
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def check_statdump_procs(line, dbname, count):
+    """Handle a "statdump_procs <db> <count>" line of the list.
+
+    Passes when exactly <count> statdump workers of <db> run on this host. With
+    a count of 1 the statdump must also be the one seen by the previous
+    "statdump_procs <db> 1", and if the last response had a "pid", that pid.
+    That is how a list checks that a request after a manager restart answered
+    the statdump started before it, rather than running a second one. A count
+    of 0 forgets the statdump seen.
+    """
+    require_local_manager("statdump_procs")
+    deadline = time.time() + STATDUMP_PROCS_TIMEOUT
+    while True:
+        pids = statdump_workers(dbname)
+        if len(pids) == count or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+
+    key = "$STATDUMP_PID_" + dbname
+    note = ""
+    if len(pids) != count:
+        note = ("%d statdump process(es) of %s running %s, expected %d"
+                % (len(pids), dbname, pids, count))
+    elif count == 1:
+        pid = str(pids[0])
+        answered = last_response["pid"]
+        seen = runtime_vars.get(key)
+        if answered is not None and str(answered) != pid:
+            note = ("the last response answered pid %s, but the statdump of "
+                    "%s running is %s" % (answered, dbname, pid))
+        elif seen is not None and seen != pid:
+            note = ("the statdump of %s running is %s, not %s seen before"
+                    % (dbname, pid, seen))
+        else:
+            runtime_vars[key] = pid
+    elif count == 0:
+        runtime_vars.pop(key, None)
+
+    record(line, LIST_FILE, "statdump_procs",
+           "failure" if note else "success", note, "success")
 
 
 def login_again():

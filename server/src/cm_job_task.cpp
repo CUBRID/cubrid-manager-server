@@ -245,6 +245,37 @@ typedef struct
   long long worker_start_time;
 } T_STATDUMP_STAT;
 
+/*
+ * T_STATDUMP_CANDIDATE - a statdump found running at cub_manager startup
+ * that carries STATDUMP_OWNER_ENV, i.e. one a previous cub_manager
+ * started. dbname is without "@host" (the statdump_daemon key), and the
+ * start times are in the units of _get_proc_start_time ().
+ */
+typedef struct
+{
+  string dbname;
+  int interval;
+  int dispatcher_pid;
+  long long dispatcher_start_time;
+  int worker_pid;
+  long long worker_start_time;
+  time_t started;
+} T_STATDUMP_CANDIDATE;
+
+typedef enum
+{
+  COLLECT_STATDUMP_OK,           /* candidates holds every statdump found */
+  COLLECT_STATDUMP_UNSUPPORTED,  /* not implemented on this platform */
+  COLLECT_STATDUMP_FAILED        /* the process list could not be read */
+} T_COLLECT_STATDUMP_RESULT;
+
+typedef enum
+{
+  STATDUMP_PROC_MATCHED,     /* a statdump a cub_manager of this CUBRID started */
+  STATDUMP_PROC_NOT_OURS,    /* any other process */
+  STATDUMP_PROC_UNREADABLE   /* gone, or its information could not be read */
+} T_STATDUMP_PROC_MATCH;
+
 typedef struct
 {
   char sql_id [128];
@@ -260,6 +291,24 @@ static map <string, T_STATDUMP_STAT> statdump_daemon;
 #define	STATD_STARTING	0
 #define	STATD_RUNNING	1
 #define	STATD_STOPPING	2
+
+/*
+ * values of the "launch" key in the start_statdump response
+ */
+#define STATDUMP_LAUNCH_NEW       "new"
+#define STATDUMP_LAUNCH_EXISTING  "existing"
+
+/*
+ * environment entry given to every statdump that start_statdump runs. The
+ * dispatcher and the worker both inherit it, so that it tells the
+ * statdump processes cub_manager started apart from the ones run by
+ * anyone else, also after cub_manager is restarted.
+ */
+#define STATDUMP_OWNER_ENV_NAME   "CMS_STATDUMP_OWNER"
+#define STATDUMP_OWNER_ENV        STATDUMP_OWNER_ENV_NAME "=1"
+
+/* digits of the longest interval taken, so that it always fits in int */
+#define MAX_STATDUMP_INTERVAL_DIGITS  9
 
 
 #if defined(WINDOWS)
@@ -18674,6 +18723,60 @@ _reap_dead_statdump_entries (void)
     }
 }
 
+/*
+ * _is_valid_statdump_interval () - true if interval_str is an interval
+ *   start_statdump takes: 1 to MAX_STATDUMP_INTERVAL_DIGITS digits only.
+ *
+ *   The same check decides whether a running statdump is restored after
+ *   a cub_manager restart (its "-i" argument), so every statdump
+ *   start_statdump runs can be restored. A value the engine would also
+ *   take, such as " 5", is refused here for that reason.
+ */
+static bool
+_is_valid_statdump_interval (const char *interval_str)
+{
+  size_t len = strlen (interval_str);
+
+  return len > 0 && len <= MAX_STATDUMP_INTERVAL_DIGITS && strspn (interval_str, "0123456789") == len;
+}
+
+/*
+ * _set_start_statdump_success () - fill the success response of
+ *   start_statdump; the same keys are set whether the statdump was just
+ *   launched or was already running.
+ *
+ *   note(in): kept as before for compatibility: the dbname for a new
+ *             statdump, "already running" for an existing one
+ *   dbname(in): the dbname without "@host" (the statdump_daemon key)
+ *   pid(in): the worker pid, or the dispatcher pid if the worker was not
+ *            found
+ *   interval(in): the interval the statdump is running with, which may
+ *                 differ from the requested one for an existing statdump
+ *   launch(in): STATDUMP_LAUNCH_NEW or STATDUMP_LAUNCH_EXISTING
+ */
+static void
+_set_start_statdump_success (nvplist *res, const char *note, const char *dbname, int pid, int interval,
+			     const char *launch)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "success");
+  nv_add_nvp_int (res, "pid", pid);
+  nv_add_nvp (res, "dbname", dbname);
+  nv_add_nvp_int (res, "interval", interval);
+  nv_add_nvp (res, "launch", launch);
+}
+
+/*
+ * _set_start_statdump_failure () - fill the failure response of
+ *   start_statdump with note as the reason
+ */
+static void
+_set_start_statdump_failure (nvplist *res, const char *note)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "failure");
+}
+
 int
 ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -18695,6 +18798,12 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!interval_str || !db_name)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "dbname or interval was not specified.");
+      return ERR_WITH_MSG;
+    }
+
+  if (!_is_valid_statdump_interval (interval_str))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "invalid interval: \"%s\" (digits only)", interval_str);
       return ERR_WITH_MSG;
     }
 
@@ -18724,13 +18833,25 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
    * since getserverstatus waits for it while holding cm_mutex.
    */
   bool too_many = false;
-  bool inserted = false;
+  bool found = false;
+  T_STATDUMP_STAT existing = T_STATDUMP_STAT ();
   {
     mutex_scope lock (*_statdumpd_mutex ());
 
     _reap_dead_statdump_entries ();
 
-    if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+    /*
+     * look for this db's entry before checking MAX_STATDUMP_PROC, so that
+     * a db that already has a statdump is answered as such even when the
+     * map is full
+     */
+    map <string, T_STATDUMP_STAT>::iterator itor = statdump_daemon.find (raw_dbname);
+    if (itor != statdump_daemon.end ())
+      {
+	found = true;
+	existing = itor->second;
+      }
+    else if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
       {
 	too_many = true;
       }
@@ -18744,19 +18865,34 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	reserved.worker_pid = -1;
 	reserved.dispatcher_start_time = -1;
 	reserved.worker_start_time = -1;
-	inserted = statdump_daemon.insert (make_pair (string (raw_dbname), reserved)).second;
+	statdump_daemon.insert (make_pair (string (raw_dbname), reserved));
       }
   }
 
-  if (too_many)
+  if (found)
     {
-      nv_update_val (res, "note", "too many concurrent statdump processes");
-      return -1;
+      if (existing.status == STATD_STARTING)
+	{
+	  /* another start_statdump of this db has not finished yet */
+	  _set_start_statdump_failure (res, "statdump is starting");
+	  return -1;
+	}
+      if (existing.status == STATD_STOPPING)
+	{
+	  /* a stop_statdump of this db is killing it right now */
+	  _set_start_statdump_failure (res, "statdump is stopping");
+	  return -1;
+	}
+
+      _set_start_statdump_success (res, "already running", raw_dbname,
+				   (existing.worker_pid > 0) ? existing.worker_pid : existing.pid,
+				   existing.interval, STATDUMP_LAUNCH_EXISTING);
+      return 0;
     }
 
-  if (!inserted)
+  if (too_many)
     {
-      nv_update_val (res, "note", "already running");
+      _set_start_statdump_failure (res, "too many concurrent statdump processes");
       return -1;
     }
 
@@ -18779,9 +18915,10 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   argv[argc++] = NULL;
 
   long long dispatcher_start_time = -1;
+  const char *statdump_envp[] = { STATDUMP_OWNER_ENV, NULL };
 
 #if defined (WINDOWS)
-  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL);
+  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL, statdump_envp);
   if (ret_val >= 0)
     {
       dispatcher_start_time = _get_proc_start_time (ret_val);
@@ -18801,7 +18938,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
      * reaped by run_child_env ()'s own background reaper thread, rather
      * than reading it here after the call returns
      */
-    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, NULL,
+    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, statdump_envp,
 			     &dispatcher_start_time);
   }
 #endif
@@ -18830,7 +18967,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (ret_val < 0)
     {
-      nv_update_val (res, "note", "could not execute statdump");
+      _set_start_statdump_failure (res, "could not execute statdump");
       return -1;
     }
 
@@ -18849,9 +18986,8 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-    nv_update_val (res, "note", raw_dbname);
-    nv_update_val (res, "status", "success");
-    nv_add_nvp_int (res, "pid", (worker_pid > 0) ? worker_pid : ret_val);
+    _set_start_statdump_success (res, raw_dbname, raw_dbname, (worker_pid > 0) ? worker_pid : ret_val,
+				 interval, STATDUMP_LAUNCH_NEW);
   }
 
   return 0;
@@ -18911,7 +19047,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!found)
     {
       nv_update_val (res, "note", "no statdump running");
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return -1;
     }
 
@@ -19008,7 +19144,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (ret_val < 0)
     {
       nv_add_nvp_int (res, "pid", pid);
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return ret_val;
     }
 
@@ -19068,6 +19204,962 @@ get_statdump_daemon_list (void)
     }
 
   return result;
+}
+
+#if defined (WINDOWS)
+#if defined (_WIN64)
+/*
+ * The command line and the environment of another process are read from
+ * its PEB (Process Environment Block). Windows has no documented API for
+ * the environment of another process, so the offsets below are the x64
+ * layout of PEB and RTL_USER_PROCESS_PARAMETERS, unchanged since Windows
+ * Vista: PEB.ProcessParameters, and CommandLine, Environment and
+ * EnvironmentSize of RTL_USER_PROCESS_PARAMETERS (the first two up to
+ * CommandLine are also in winternl.h). CUBRID is built for 64-bit only,
+ * and this is meant to go away with the native Windows build.
+ */
+#define PEB_PROCESS_PARAMETERS_OFFSET              0x20
+#define PROCESS_PARAMETERS_COMMAND_LINE_OFFSET     0x70
+#define PROCESS_PARAMETERS_ENVIRONMENT_OFFSET      0x80
+#define PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET 0x3F0
+
+/* an environment larger than this is not read */
+#define MAX_REMOTE_ENVIRONMENT_SIZE                (1024 * 1024)
+
+/* FILETIME of 1970-01-01 00:00:00 UTC, and its ticks (100 ns) per second */
+#define FILETIME_UNIX_EPOCH                        116444736000000000LL
+#define FILETIME_TICKS_PER_SECOND                  10000000LL
+
+typedef LONG (WINAPI *T_NT_QUERY_INFORMATION_PROCESS) (HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+/* PROCESS_BASIC_INFORMATION of NtQueryInformationProcess (ProcessBasicInformation) */
+typedef struct
+{
+  PVOID reserved1;
+  PVOID peb_base_address;
+  PVOID reserved2[2];
+  ULONG_PTR unique_process_id;
+  PVOID reserved3;
+} T_PROCESS_BASIC_INFORMATION;
+
+/* UNICODE_STRING of a 64-bit process */
+typedef struct
+{
+  USHORT length;              /* in bytes, without the terminating NUL */
+  USHORT maximum_length;
+  ULONG padding;
+  ULONGLONG buffer;
+} T_REMOTE_UNICODE_STRING;
+
+typedef struct
+{
+  int pid;
+  int ppid;
+  string exe_name;
+} T_WIN_PROC_ENTRY;
+
+/*
+ * _read_remote_memory () - read size bytes at address of the process h
+ *
+ *   return: true if all of them were read
+ */
+static bool
+_read_remote_memory (HANDLE h, ULONGLONG address, void *buf, SIZE_T size)
+{
+  SIZE_T read_size = 0;
+
+  return ReadProcessMemory (h, (LPCVOID) (ULONG_PTR) address, buf, size, &read_size) && read_size == size;
+}
+
+/*
+ * _read_remote_cmdline_and_env () - read the command line and the
+ *   environment block of the process h from its PEB
+ *
+ *   cmdline(out): the command line
+ *   env(out): the environment block, "KEY=VALUE" strings each ended by NUL
+ *
+ *   return: true if both were read
+ */
+static bool
+_read_remote_cmdline_and_env (HANDLE h, wstring &cmdline, wstring &env)
+{
+  static T_NT_QUERY_INFORMATION_PROCESS nt_query_information_process = NULL;
+  T_PROCESS_BASIC_INFORMATION pbi;
+  ULONG returned = 0;
+  ULONGLONG params = 0;
+  ULONGLONG env_address = 0;
+  ULONGLONG env_size = 0;
+  T_REMOTE_UNICODE_STRING remote_cmdline;
+
+  if (nt_query_information_process == NULL)
+    {
+      HMODULE ntdll = GetModuleHandleA ("ntdll.dll");
+
+      if (ntdll == NULL)
+	{
+	  return false;
+	}
+      nt_query_information_process =
+	      (T_NT_QUERY_INFORMATION_PROCESS) GetProcAddress (ntdll, "NtQueryInformationProcess");
+      if (nt_query_information_process == NULL)
+	{
+	  return false;
+	}
+    }
+
+  /* 0: ProcessBasicInformation */
+  if (nt_query_information_process (h, 0, &pbi, sizeof (pbi), &returned) != 0 || pbi.peb_base_address == NULL)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, (ULONGLONG) (ULONG_PTR) pbi.peb_base_address + PEB_PROCESS_PARAMETERS_OFFSET,
+			    &params, sizeof (params))
+      || params == 0)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, params + PROCESS_PARAMETERS_COMMAND_LINE_OFFSET, &remote_cmdline,
+			    sizeof (remote_cmdline))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_OFFSET, &env_address,
+			       sizeof (env_address))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET, &env_size,
+			       sizeof (env_size)))
+    {
+      return false;
+    }
+
+  if (remote_cmdline.buffer == 0 || remote_cmdline.length == 0 || env_address == 0 || env_size == 0
+      || env_size > MAX_REMOTE_ENVIRONMENT_SIZE)
+    {
+      return false;
+    }
+
+  cmdline.assign (remote_cmdline.length / sizeof (wchar_t), L'\0');
+  env.assign ((size_t) (env_size / sizeof (wchar_t)), L'\0');
+  if (!_read_remote_memory (h, remote_cmdline.buffer, &cmdline[0], remote_cmdline.length)
+      || !_read_remote_memory (h, env_address, &env[0], (SIZE_T) (env.size () * sizeof (wchar_t))))
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * _env_block_has_entry () - true if the environment block env has entry
+ *   ("KEY=VALUE", ASCII) exactly
+ */
+static bool
+_env_block_has_entry (const wstring &env, const char *entry)
+{
+  wstring wide_entry (entry, entry + strlen (entry));
+  size_t begin = 0;
+
+  while (begin < env.size () && env[begin] != L'\0')
+    {
+      size_t end = env.find (L'\0', begin);
+
+      if (end == wstring::npos)
+	{
+	  end = env.size ();
+	}
+      if (env.compare (begin, end - begin, wide_entry) == 0)
+	{
+	  return true;
+	}
+      begin = end + 1;
+    }
+
+  return false;
+}
+
+/*
+ * _split_cmdline () - split a command line run_child_env () made into its
+ *   arguments: each argument is in double quotes, or ends at a space
+ */
+static void
+_split_cmdline (const wstring &cmdline, vector <string> &args)
+{
+  size_t pos = 0;
+
+  args.clear ();
+  while (pos < cmdline.size ())
+    {
+      wstring arg;
+      char buf[PATH_MAX];
+      int len;
+
+      while (pos < cmdline.size () && cmdline[pos] == L' ')
+	{
+	  pos++;
+	}
+      if (pos >= cmdline.size ())
+	{
+	  break;
+	}
+
+      if (cmdline[pos] == L'"')
+	{
+	  size_t end = cmdline.find (L'"', pos + 1);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos + 1, end - pos - 1);
+	  pos = end + 1;
+	}
+      else
+	{
+	  size_t end = cmdline.find (L' ', pos);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos, end - pos);
+	  pos = end;
+	}
+
+      /* the paths cub_manager compares with are in the ANSI code page */
+      len = WideCharToMultiByte (CP_ACP, 0, arg.c_str (), (int) arg.size (), buf, sizeof (buf) - 1, NULL, NULL);
+      if (len < 0)
+	{
+	  len = 0;
+	}
+      buf[len] = '\0';
+      args.push_back (buf);
+    }
+}
+
+/*
+ * _is_proc_of_current_user () - true if the process h runs as the user
+ *   cub_manager runs as
+ */
+static bool
+_is_proc_of_current_user (HANDLE h)
+{
+  HANDLE own_token = NULL;
+  HANDLE proc_token = NULL;
+  char own_buf[256];
+  char proc_buf[256];
+  DWORD size;
+  bool same = false;
+
+  if (OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY, &own_token)
+      && OpenProcessToken (h, TOKEN_QUERY, &proc_token)
+      && GetTokenInformation (own_token, TokenUser, own_buf, sizeof (own_buf), &size)
+      && GetTokenInformation (proc_token, TokenUser, proc_buf, sizeof (proc_buf), &size))
+    {
+      same = EqualSid (((TOKEN_USER *) own_buf)->User.Sid, ((TOKEN_USER *) proc_buf)->User.Sid) != FALSE;
+    }
+
+  if (own_token != NULL)
+    {
+      CloseHandle (own_token);
+    }
+  if (proc_token != NULL)
+    {
+      CloseHandle (proc_token);
+    }
+
+  return same;
+}
+
+/*
+ * _get_file_identity () - the volume serial number and the file index of
+ *   path, which name the same file whatever path text points to it (case,
+ *   '/' or '\\', a trailing separator, 8.3 names, links)
+ *
+ *   return: true if the file was found
+ */
+static bool
+_get_file_identity (const char *path, BY_HANDLE_FILE_INFORMATION &info)
+{
+  HANDLE h;
+  bool found;
+
+  h = CreateFileA (path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+		   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    {
+      return false;
+    }
+
+  found = GetFileInformationByHandle (h, &info) != FALSE;
+  CloseHandle (h);
+
+  return found;
+}
+
+/*
+ * _is_proc_of_image () - true if the process h runs the executable whose
+ *   identity (_get_file_identity ()) is expected
+ */
+static bool
+_is_proc_of_image (HANDLE h, const BY_HANDLE_FILE_INFORMATION &expected)
+{
+  char image[PATH_MAX];
+  DWORD size = sizeof (image);
+  BY_HANDLE_FILE_INFORMATION info;
+
+  if (!QueryFullProcessImageNameA (h, 0, image, &size) || !_get_file_identity (image, info))
+    {
+      return false;
+    }
+
+  return info.dwVolumeSerialNumber == expected.dwVolumeSerialNumber
+	 && info.nFileIndexHigh == expected.nFileIndexHigh && info.nFileIndexLow == expected.nFileIndexLow;
+}
+
+/*
+ * _match_statdump_dispatcher () - check whether pid is the dispatcher of a
+ *   statdump a cub_manager of this CUBRID started, and fill candidate if
+ *   it is
+ *
+ *   On Windows the dispatcher (cubrid.exe) keeps its arguments
+ *   (hide_cmd_line_args () of the engine wipes them on Linux only), so the
+ *   dispatcher is matched, and its cub_admin.exe child is the worker.
+ *   argv[0] is not compared: it is the text of %CUBRID% when the statdump
+ *   was started, which may differ now for the same installation, while
+ *   the executable is checked instead.
+ *
+ *   procs(in): the processes of one snapshot, to find the worker in
+ *   cubrid_identity(in): the identity of cubrid.exe of this CUBRID
+ *
+ *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
+ *           STATDUMP_PROC_UNREADABLE
+ */
+static T_STATDUMP_PROC_MATCH
+_match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs,
+			    const BY_HANDLE_FILE_INFORMATION &cubrid_identity, T_STATDUMP_CANDIDATE &candidate)
+{
+  HANDLE h;
+  wstring cmdline;
+  wstring env;
+  vector <string> args;
+  char raw_dbname[DB_NAME_LEN];
+  long long dispatcher_start_time;
+  int worker_pid = -1;
+  long long worker_start_time = -1;
+  size_t i;
+
+  h = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, (DWORD) pid);
+  if (h == NULL)
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  if (!_is_proc_of_current_user (h) || !_is_proc_of_image (h, cubrid_identity))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_read_remote_cmdline_and_env (h, cmdline, env))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_UNREADABLE;
+    }
+  CloseHandle (h);
+
+  _split_cmdline (cmdline, args);
+
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (strip_host_from_dbname (raw_dbname, args[4].c_str (), sizeof (raw_dbname)) < 0)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_env_block_has_entry (env, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  dispatcher_start_time = _get_proc_start_time (pid);
+  if (dispatcher_start_time < 0 || !_statdump_pid_is_alive (pid, dispatcher_start_time))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  /*
+   * the worker: a cub_admin.exe child of the dispatcher. A Windows parent
+   * pid is not cleared when the parent exits, so a child created before
+   * the dispatcher is another process's.
+   */
+  for (i = 0; i < procs.size (); i++)
+    {
+      long long start_time;
+
+      if (procs[i].ppid != pid || _stricmp (procs[i].exe_name.c_str (), UTIL_ADMIN_NAME) != 0)
+	{
+	  continue;
+	}
+      start_time = _get_proc_start_time (procs[i].pid);
+      if (start_time >= dispatcher_start_time)
+	{
+	  worker_pid = procs[i].pid;
+	  worker_start_time = start_time;
+	  break;
+	}
+    }
+
+  candidate.dbname = raw_dbname;
+  candidate.interval = atoi (args[3].c_str ());
+  candidate.dispatcher_pid = pid;
+  candidate.dispatcher_start_time = dispatcher_start_time;
+  candidate.worker_pid = worker_pid;
+  candidate.worker_start_time = worker_start_time;
+  candidate.started = (time_t) ((dispatcher_start_time - FILETIME_UNIX_EPOCH) / FILETIME_TICKS_PER_SECOND);
+
+  return STATDUMP_PROC_MATCHED;
+}
+
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   Windows: take one snapshot of the processes and match every
+ *   cubrid.exe in it (see _match_statdump_dispatcher ()).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  char cubrid_path[PATH_MAX];
+  BY_HANDLE_FILE_INFORMATION cubrid_identity;
+  vector <T_WIN_PROC_ENTRY> procs;
+  HANDLE snap;
+  PROCESSENTRY32 pe32;
+  size_t i;
+
+  candidates.clear ();
+
+  cubrid_cmd_name (cubrid_path);
+  if (!_get_file_identity (cubrid_path, cubrid_identity))
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  try
+    {
+      pe32.dwSize = sizeof (pe32);
+      if (Process32First (snap, &pe32))
+	{
+	  do
+	    {
+	      T_WIN_PROC_ENTRY proc;
+
+	      proc.pid = (int) pe32.th32ProcessID;
+	      proc.ppid = (int) pe32.th32ParentProcessID;
+	      proc.exe_name = pe32.szExeFile;
+	      procs.push_back (proc);
+	    }
+	  while (Process32Next (snap, &pe32));
+	}
+    }
+  catch (...)
+    {
+      CloseHandle (snap);
+      throw;
+    }
+  CloseHandle (snap);
+
+  for (i = 0; i < procs.size (); i++)
+    {
+      T_STATDUMP_CANDIDATE candidate;
+
+      if (_stricmp (procs[i].exe_name.c_str (), UTIL_CUBRID) != 0)
+	{
+	  continue;
+	}
+      if (_match_statdump_dispatcher (procs[i].pid, procs, cubrid_identity, candidate) == STATDUMP_PROC_MATCHED)
+	{
+	  candidates.push_back (candidate);
+	}
+    }
+
+  return COLLECT_STATDUMP_OK;
+}
+#else
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   32-bit Windows: not supported (the PEB offsets are for x64 only).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  candidates.clear ();
+
+  return COLLECT_STATDUMP_UNSUPPORTED;
+}
+#endif /* _WIN64 */
+#else
+/*
+ * _read_proc_file () - read the whole /proc/<pid>/<name> into content
+ *
+ *   return: true if the file was read, false if it could not be opened
+ *           (the process is gone or not readable)
+ */
+static bool
+_read_proc_file (int pid, const char *name, string &content)
+{
+  char path[PATH_MAX];
+  char buf[4096];
+  FILE *fp;
+  size_t n;
+
+  snprintf (path, sizeof (path), "/proc/%d/%s", pid, name);
+  fp = fopen (path, "r");
+  if (fp == NULL)
+    {
+      return false;
+    }
+
+  content.clear ();
+  while ((n = fread (buf, 1, sizeof (buf), fp)) > 0)
+    {
+      content.append (buf, n);
+    }
+  fclose (fp);
+
+  return true;
+}
+
+/*
+ * _split_nul_separated () - split the content of /proc/<pid>/cmdline or
+ *   /proc/<pid>/environ into its NUL-terminated strings
+ */
+static void
+_split_nul_separated (const string &content, vector <string> &items)
+{
+  size_t begin = 0;
+
+  items.clear ();
+  while (begin < content.size ())
+    {
+      size_t end = content.find ('\0', begin);
+
+      if (end == string::npos)
+	{
+	  end = content.size ();
+	}
+      items.push_back (content.substr (begin, end - begin));
+      begin = end + 1;
+    }
+}
+
+/*
+ * _proc_has_env_entry () - true if the environment of pid has entry
+ *   ("KEY=VALUE") exactly
+ */
+static bool
+_proc_has_env_entry (int pid, const char *entry)
+{
+  string content;
+  vector <string> env;
+
+  if (!_read_proc_file (pid, "environ", content))
+    {
+      return false;
+    }
+
+  _split_nul_separated (content, env);
+
+  return find (env.begin (), env.end (), string (entry)) != env.end ();
+}
+
+/*
+ * _read_proc_ppid () - the parent pid of pid from /proc/<pid>/stat, or -1
+ *   if it could not be read
+ */
+static int
+_read_proc_ppid (int pid)
+{
+  string content;
+  int ppid = -1;
+  size_t rparen;
+
+  if (!_read_proc_file (pid, "stat", content))
+    {
+      return -1;
+    }
+
+  /* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+  rparen = content.rfind (')');
+  if (rparen == string::npos || sscanf (content.c_str () + rparen + 1, " %*c %d", &ppid) != 1)
+    {
+      return -1;
+    }
+
+  return ppid;
+}
+
+/*
+ * _is_proc_of_exe () - true if pid is run by the effective uid uid from
+ *   the executable exe_real (a path resolved by realpath ())
+ */
+static bool
+_is_proc_of_exe (int pid, uid_t uid, const char *exe_real)
+{
+  char path[PATH_MAX];
+  char exe[PATH_MAX];
+  struct stat st;
+  ssize_t len;
+
+  snprintf (path, sizeof (path), "/proc/%d", pid);
+  if (stat (path, &st) != 0 || st.st_uid != uid)
+    {
+      return false;
+    }
+
+  snprintf (path, sizeof (path), "/proc/%d/exe", pid);
+  len = readlink (path, exe, sizeof (exe) - 1);
+  if (len < 0)
+    {
+      return false;
+    }
+  exe[len] = '\0';
+
+  return strcmp (exe, exe_real) == 0;
+}
+
+/*
+ * _match_statdump_worker () - check whether pid is the worker of a
+ *   statdump a cub_manager of this CUBRID started, and fill candidate if
+ *   it is
+ *
+ *   The dispatcher (cubrid) wipes its own arguments after it forks the
+ *   worker (hide_cmd_line_args () of the engine), so only the worker
+ *   (cub_admin) still shows "statdump -i <interval> <db>". argv[0] is not
+ *   compared: it is the text of $CUBRID when the statdump was started,
+ *   which may differ now for the same installation (e.g. a trailing '/'),
+ *   while the executables of both processes are checked instead.
+ *
+ *   uid(in): the effective uid of this cub_manager
+ *   cubrid_real(in): the path of cubrid resolved by realpath ()
+ *   cub_admin_real(in): the path of cub_admin resolved by realpath ()
+ *
+ *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
+ *           STATDUMP_PROC_UNREADABLE
+ */
+static T_STATDUMP_PROC_MATCH
+_match_statdump_worker (int pid, uid_t uid, const char *cubrid_real, const char *cub_admin_real,
+			T_STATDUMP_CANDIDATE &candidate)
+{
+  string content;
+  vector <string> args;
+  char raw_dbname[DB_NAME_LEN];
+  int dispatcher_pid;
+  long long worker_start_time;
+  long long dispatcher_start_time;
+
+  if (!_is_proc_of_exe (pid, uid, cub_admin_real))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  if (!_read_proc_file (pid, "cmdline", content))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+  _split_nul_separated (content, args);
+
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (strip_host_from_dbname (raw_dbname, args[4].c_str (), sizeof (raw_dbname)) < 0)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  if (!_proc_has_env_entry (pid, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  /*
+   * the dispatcher waits for the worker, so it is the parent. A worker
+   * whose dispatcher is gone is not restored: it was reparented and
+   * nothing of the statdump start_statdump ran is left but the worker.
+   */
+  dispatcher_pid = _read_proc_ppid (pid);
+  if (dispatcher_pid <= 1)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_is_proc_of_exe (dispatcher_pid, uid, cubrid_real)
+      || !_proc_has_env_entry (dispatcher_pid, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  worker_start_time = _get_proc_start_time (pid);
+  dispatcher_start_time = _get_proc_start_time (dispatcher_pid);
+  if (worker_start_time < 0 || dispatcher_start_time < 0
+      || !_statdump_pid_is_alive (pid, worker_start_time)
+      || !_statdump_pid_is_alive (dispatcher_pid, dispatcher_start_time))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  candidate.dbname = raw_dbname;
+  candidate.interval = atoi (args[3].c_str ());
+  candidate.dispatcher_pid = dispatcher_pid;
+  candidate.dispatcher_start_time = dispatcher_start_time;
+  candidate.worker_pid = pid;
+  candidate.worker_start_time = worker_start_time;
+  candidate.started = 0;
+
+  return STATDUMP_PROC_MATCHED;
+}
+
+/*
+ * _read_boot_time () - the boot time of the system ("btime" of /proc/stat)
+ *
+ *   return: true if it was read
+ */
+static bool
+_read_boot_time (time_t &boot_time)
+{
+  FILE *fp;
+  char line[256];
+  long long btime;
+  bool found = false;
+
+  fp = fopen ("/proc/stat", "r");
+  if (fp == NULL)
+    {
+      return false;
+    }
+
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (sscanf (line, "btime %lld", &btime) == 1)
+	{
+	  boot_time = (time_t) btime;
+	  found = true;
+	  break;
+	}
+    }
+  fclose (fp);
+
+  return found;
+}
+
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   Linux: scan /proc for the statdump workers (see
+ *   _match_statdump_worker ()).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  char cubrid_path[PATH_MAX];
+  char cub_admin_path[PATH_MAX];
+  char cubrid_real[PATH_MAX];
+  char cub_admin_real[PATH_MAX];
+  uid_t uid = geteuid ();
+  time_t boot_time = 0;
+  long clock_ticks = sysconf (_SC_CLK_TCK);
+  bool have_boot_time;
+  DIR *dp;
+  struct dirent *entry;
+
+  candidates.clear ();
+
+  cubrid_cmd_name (cubrid_path);
+  cub_admin_cmd_name (cub_admin_path, sizeof (cub_admin_path));
+  if (realpath (cubrid_path, cubrid_real) == NULL || realpath (cub_admin_path, cub_admin_real) == NULL)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  have_boot_time = _read_boot_time (boot_time) && clock_ticks > 0;
+
+  dp = opendir ("/proc");
+  if (dp == NULL)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  try
+    {
+      while ((entry = readdir (dp)) != NULL)
+	{
+	  T_STATDUMP_CANDIDATE candidate;
+	  int pid;
+
+	  if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+	    {
+	      continue;
+	    }
+	  pid = atoi (entry->d_name);
+	  if (pid <= 0)
+	    {
+	      continue;
+	    }
+
+	  if (_match_statdump_worker (pid, uid, cubrid_real, cub_admin_real, candidate) != STATDUMP_PROC_MATCHED)
+	    {
+	      continue;
+	    }
+
+	  /*
+	   * "started" of the statdump_daemon entry is when start_statdump ran
+	   * the dispatcher; the start time of /proc is in clock ticks since
+	   * boot
+	   */
+	  candidate.started = have_boot_time
+			      ? boot_time + (time_t) (candidate.dispatcher_start_time / clock_ticks)
+			      : time (NULL);
+	  candidates.push_back (candidate);
+	}
+    }
+  catch (...)
+    {
+      closedir (dp);
+      throw;
+    }
+
+  closedir (dp);
+
+  return COLLECT_STATDUMP_OK;
+}
+#endif
+
+/*
+ * _log_unrestored_statdump () - record a statdump that is left running
+ *   but is not put in statdump_daemon, with the reason. It is not killed:
+ *   it may still be collecting statistics for someone.
+ */
+static void
+_log_unrestored_statdump (const T_STATDUMP_CANDIDATE &candidate, const char *reason)
+{
+  LOG_WARN ("statdump of %s (pid %d, dispatcher pid %d) is left running but not restored: %s",
+	    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, reason);
+}
+
+/*
+ * restore_statdump_entries () - put the statdump processes a previous
+ *   cub_manager started back in statdump_daemon, so that start_statdump
+ *   answers them as "existing", stop_statdump can stop them and
+ *   getserverstatus lists them.
+ *
+ *   Called once from main () at startup, before any request is served.
+ *   Only a statdump that carries STATDUMP_OWNER_ENV is restored; one run
+ *   from a terminal, with nohup or by another CUBRID installation is not.
+ *   If a db has more than one, the most recently started is restored. No
+ *   more than MAX_STATDUMP_PROC are restored. A statdump that is not
+ *   restored is left running and logged.
+ */
+void
+restore_statdump_entries (void)
+{
+  try
+    {
+      vector <T_STATDUMP_CANDIDATE> candidates;
+      map <string, T_STATDUMP_CANDIDATE> newest;
+      T_COLLECT_STATDUMP_RESULT result;
+      size_t i;
+
+      result = _collect_cms_statdump_procs (candidates);
+      if (result == COLLECT_STATDUMP_UNSUPPORTED)
+	{
+	  LOG_INFO ("restoring the statdump processes of a previous cub_manager is not supported on this platform");
+	  return;
+	}
+      if (result == COLLECT_STATDUMP_FAILED)
+	{
+	  LOG_WARN ("could not look for the statdump processes of a previous cub_manager");
+	  return;
+	}
+
+      /* one statdump per db: the most recently started one */
+      for (i = 0; i < candidates.size (); i++)
+	{
+	  map <string, T_STATDUMP_CANDIDATE>::iterator itor = newest.find (candidates[i].dbname);
+
+	  if (itor == newest.end ())
+	    {
+	      newest.insert (make_pair (candidates[i].dbname, candidates[i]));
+	    }
+	  else if (candidates[i].dispatcher_start_time > itor->second.dispatcher_start_time)
+	    {
+	      _log_unrestored_statdump (itor->second, "a more recently started statdump of the same db is restored");
+	      itor->second = candidates[i];
+	    }
+	  else
+	    {
+	      _log_unrestored_statdump (candidates[i], "a more recently started statdump of the same db is restored");
+	    }
+	}
+
+      mutex_scope lock (*_statdumpd_mutex ());
+
+      for (map <string, T_STATDUMP_CANDIDATE>::const_iterator itor = newest.begin (); itor != newest.end (); ++itor)
+	{
+	  const T_STATDUMP_CANDIDATE &candidate = itor->second;
+
+	  if (statdump_daemon.find (candidate.dbname) != statdump_daemon.end ())
+	    {
+	      _log_unrestored_statdump (candidate, "the db already has a statdump entry");
+	      continue;
+	    }
+	  if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+	    {
+	      _log_unrestored_statdump (candidate, "too many concurrent statdump processes");
+	      continue;
+	    }
+
+	  T_STATDUMP_STAT entry;
+	  entry.status = STATD_RUNNING;
+	  entry.pid = candidate.dispatcher_pid;
+	  entry.interval = candidate.interval;
+	  entry.started = candidate.started;
+	  entry.worker_pid = candidate.worker_pid;
+	  entry.dispatcher_start_time = candidate.dispatcher_start_time;
+	  entry.worker_start_time = candidate.worker_start_time;
+	  statdump_daemon.insert (make_pair (candidate.dbname, entry));
+
+	  LOG_INFO ("restored the statdump of %s (pid %d, dispatcher pid %d, interval %d)",
+		    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, candidate.interval);
+	}
+    }
+  catch (std::bad_alloc &)
+    {
+      /* cub_manager still starts; only the restore is given up */
+      LOG_ERROR ("out of memory while restoring the statdump processes of a previous cub_manager");
+    }
 }
 
 static int
