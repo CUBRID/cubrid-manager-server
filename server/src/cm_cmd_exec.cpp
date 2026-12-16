@@ -1032,15 +1032,37 @@ static bool is_valid_volume_description (char *str)
   return true;
 }
 
-static bool is_valid_file_description (char *str)
+/*
+ * is_valid_file_description () - check whether a line of the "Detailed space
+ *   description for files" section of 'cubrid spacedb -p' is a file type row
+ *   to report.
+ *   return: true if the first word of the line is a file type label
+ *   str (in): a trimmed line of the spacedb output
+ *
+ *   The labels are the ones util_cs.c prints, in SPACEDB_FILE_TYPE order.
+ *   OOS is printed from 11.5 (CBRD-27350). An engine that does not print it
+ *   has no OOS line, so the same list serves both. The "-" total row is not
+ *   a file type and is left out.
+ */
+static bool is_valid_file_description (const char *str)
 {
-  if (strncmp (str, "INDEX", 5) != 0 && strncmp (str, "HEAP", 4) != 0 &&
-      strncmp (str, "SYSTEM", 6) != 0 && strncmp (str, "TEMP", 4) != 0)
+  static const char *file_type_labels[] = { "INDEX", "HEAP", "OOS", "SYSTEM", "TEMP" };
+  char first_word[COLUMN_VALUE_MAX_SIZE];
+
+  if (sscanf (str, "%31s", first_word) != 1)
     {
       return false;
     }
 
-  return true;
+  for (size_t i = 0; i < sizeof (file_type_labels) / sizeof (file_type_labels[0]); i++)
+    {
+      if (strcmp (first_word, file_type_labels[i]) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 static void
