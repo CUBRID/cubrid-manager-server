@@ -645,7 +645,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `"test_debug_only": true` | 디버그 빌드에만 있는 task의 요청. 러너가 지우고 보낸다. release 빌드에서는 이 요청이 `Undefined request - <task>`로 실패해야 통과하고, 이 요청의 다른 `test_*` 검사는 하지 않으며, 케이스는 baseline 비교 없이 상태로만 판정한다(`--answer`도 baseline을 쓰지 않는다). 빌드 종류는 첫 요청에서 한 번 `/upload`로 확인한다: 디버그 빌드만 `/upload`를 처리해 쿠키 없는 요청에 `{"failure" : true}`를 주고, release 빌드는 `{"error" : "Not Found"}`를 준다. 확인 결과는 `manager server: debug build`처럼 출력한다 |
 | `"test_smtp_connections": <n>` | 이 요청을 보내고 응답을 받는 동안 가짜 SMTP 서버 (`fake_smtp.py`)가 받은 연결이 정확히 n개여야 통과. 러너가 지우고 보낸다. sendmail이 cm.conf의 서버로만 접속하는지, 접속하지 않아야 할 때 (미설정, 잘못된 수신자) 접속하지 않는지 확인한다. 가짜 서버는 `task_sendmail_check` 세트에서만 뜬다 (4.12). 0 이상의 정수가 아니면 오류로 실행을 멈춘다 |
 | `"test_smtp_mail": ["<text>", ...]` | 이 요청 동안 받는 가짜 SMTP 서버가 메일을 하나 이상 받았고, 받은 메일마다 모든 텍스트가 들어 있어야 통과. 메일은 헤더, base64를 푼 본문, 로그인했으면 `X-Fake-Auth: <user>:<password>` 줄로 이루어진 텍스트다. 러너가 지우고 보낸다. `task_sendmail_check` 세트에서만 쓴다 (4.12) |
-| `"test_build": "debug"` / `"release"` | 그 빌드의 manager에만 요청을 보낸다. 다른 빌드면 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. 두 빌드에 모두 있지만 동작이 다른 task용이다 (debug 빌드에만 있는 task는 `test_debug_only`). 예: release 빌드는 `mail_config`의 25 아닌 포트를 거부하므로, 가짜 서버로 보내는 automail 요청은 `"debug"` |
+| `"test_build": "debug"` / `"release"` | 그 빌드의 manager에만 요청을 보낸다. 다른 빌드면 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. 두 빌드에 모두 있지만 동작이 다른 task용이다 (debug 빌드에만 있는 task는 `test_debug_only`) |
 | `"test_needs_ipv6": true` | 이 요청은 IPv6 loopback (`::1`)이 있어야 한다. 가짜 SMTP 서버가 `::1`에 뜨지 못한 호스트에서는 요청을 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. `task_sendmail_check` 세트에서만 쓴다 (4.12) |
 | `"test_file_mode": {"<경로>": "<8진수>", ...}` | 응답을 받은 뒤 이 호스트의 각 파일(링크면 대상)의 모드가 그 값이어야 통과. 러너가 지우고 보낸다. 예: `{"$CUBRID/tmp/a.sh": "0755"}`. 거부된 쓰기가 파일을 그대로 두었는지, 새 파일의 모드를 확인할 때 쓴다. 모드 대신 `"none"`이면 그 경로가 없어야 통과(만들어지면 안 되는 파일). 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 빈 객체나 8진수도 `"none"`도 아닌 값은 오류로 실행을 멈춘다 |
 | `"test_no_key": "<a.b.c>"` | 응답 JSON에 이 key 경로가 없어야 통과. 러너가 지우고 보낸다. `.`으로 key를 잇고, 경로 중간의 배열은 모든 원소를 찾는다(예: `userlist.user.@passwd`). 값이 무엇이든 key가 있으면 실패하므로 암호문 형태의 유출도 잡는다 |
@@ -819,7 +819,7 @@ API 테스트의 broker는 SHARD=OFF인 `query_editor`뿐이다. SHARD=ON broker
 ### 4.12 sendmail 세트 (`task_sendmail_check`)
 
 `sendmail` (CBRD-27830)이 cm.conf의 `smtp_server`로만 접속하고, 실패하면 원인과 관계없이
-`Failed to send mail.`만 돌려주는지 확인한다. 같은 가짜 서버로 자동 작업 메일 보고서 (`automail`)도 확인한다. 서버는 목록의 `cm_conf smtp_server=...` 줄로 바꾸고
+`Failed to send mail.`만 돌려주는지 확인한다. 같은 가짜 서버로 자동 작업 메일 보고서 (`automail`)도 cm.conf의 `smtp_server`로만 보내는지 확인한다 (CBRD-28492). 서버는 목록의 `cm_conf smtp_server=...` 줄로 바꾸고
 (4.4), 러너가 이 세트를 실행할 때만 루프백에 가짜 SMTP 서버 (`fake_smtp.py`)를 띄운다.
 
 | 포트 | 동작 |
@@ -859,23 +859,23 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `sendmail_timeout` | `127.0.0.1:25253` | 30초 뒤 `Failed to send mail.`, 연결 1 |
 | `sendmail_refused` | `127.0.0.1:25254` | `Failed to send mail.`, 연결 0 |
 | `sendmail_unresolved` | `no-such-host.invalid:25251` | `Failed to send mail.`, 연결 0 |
-| `automail_sent` | (`mail_config.smtp_server`: `127.0.0.1:25251`) | debug 빌드만. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
-| `automail_auth_login` | (`localhost:25251`) | debug 빌드만. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
-| `automail_failed` | (`127.0.0.1:25252`, `127.0.0.1:25254`) | debug 빌드만. 거부와 연결 거부 모두 수신자별 `Failed to send mail.`. 응답에 원인 (`554`, `refused`)이 없음 |
-| `automail_config_check` | (`setautojobconf` 로 저장) | 두 빌드. `smtp_server` 가 잘못된 형식 (`bad!host:25251`, `[::1]:70000`)이거나 문자열이 아니면 저장을 거부하고 (`invalid smtp_server of mail_config`), 저장된 값은 그대로임 (`getautojobconf`). 빈 값은 받음 |
-| `automail_release_port` | (`127.0.0.1:25251`) | release 빌드만: `setautojobconf` 가 25가 아닌 포트를 저장하지 않음 (`invalid smtp_server of mail_config: a port other than 25 ...`). debug 빌드에서는 건너뜀 |
+| `automail_unset` | 없음 | 두 빌드. `mail_config`에 받는 가짜 서버 (`127.0.0.1:25251`)를 넣어도 접속하지 않고 수신자별 `Failed to send mail.`, 연결 0 |
+| `automail_sent` | `127.0.0.1:25251` | 두 빌드. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
+| `automail_server_ignored` | `127.0.0.1:25251` | 두 빌드. `mail_config.smtp_server`에 거부하는 서버 (`127.0.0.1:25252`)를 넣어도 cm.conf의 서버로 보내 `Mail sent.`, 연결 1 |
+| `automail_config_check` | `127.0.0.1:25251` | 두 빌드. `setautojobconf`는 `mail_config.smtp_server`가 어떤 값이든 (다른 포트, 잘못된 형식, 문자열 아님) 받고 저장하지 않음. `getautojobconf` 응답 (`service: mail_config`와 전체 조회)에 `smtp_server`가 없음 |
+| `automail_auth_login` | `localhost:25251` | 두 빌드. AUTH LOGIN (`authtype` 1)과 `@` 없는 로컬 수신자 (`root`)로 `Mail sent.`, 로그인과 `To: root` 확인 |
+| `automail_rejected` | `127.0.0.1:25252` | 두 빌드. 수신자별 `Failed to send mail.`, 응답에 `554`가 없음, 연결 1 |
+| `automail_refused` | `127.0.0.1:25254` | 두 빌드. 수신자별 `Failed to send mail.`, 응답에 `refused`가 없음, 연결 0 |
 | `automail_off` | (`onoff` 0) | 보내지 않음, 연결 0. `mail_report`를 비워 세트가 남긴 설정을 정리 |
 
 `sendmail`은 디버그 빌드 전용이라 (CBRD-27830) sendmail 요청마다 `"test_debug_only": true`가 있다.
 release 빌드에 대해 이 세트를 돌리면 모든 sendmail 요청이 `Undefined request - sendmail`로 실패해야
 통과하고, 연결 수를 포함한 다른 검사는 하지 않는다.
 
-`automail_*` 케이스는 `cm.conf`가 아니라 `setautojobconf`로 `mail_config`와 `mail_report`를 바꾸고
-`automail`을 호출한다. automail은 release 빌드에도 있지만, release 빌드는 `mail_config`의 25가 아닌 포트를
-받지 않는다 (`setautojobconf` 가 저장을 거부한다). 그래서 가짜 서버 포트를 `mail_config` 에 저장하는 요청과 그 서버로
-보내는 automail 요청은 `"test_build": "debug"`이고 release 빌드에서는 건너뛴다. 포트를 쓰지 않는 `automail_config_check` 와
-`automail_off` 는 `127.0.0.1` (25번)을 저장한다. release 빌드에서는 `automail_release_port`가 `setautojobconf` 에서 그 포트를 거부하는지 확인하고,
-저장 시 형식 검사 (`automail_config_check`)와 `automail_off`는 두 빌드 모두에서 실행한다.
+`automail_*` 케이스는 `setautojobconf`로 `mail_config`와 `mail_report`를 바꾸고 `automail`을 호출한다.
+automail은 두 빌드에 모두 있고 cm.conf의 `smtp_server`로만 보내므로 (CBRD-28492) 이 케이스들은 release 빌드에서도
+그대로 실행된다. `mail_config`에 다른 서버를 넣는 케이스 (`automail_unset`, `automail_server_ignored`)는
+그 값이 쓰이지 않는 것을 연결 수와 결과로 확인한다.
 
 실패 네 경우 (`rejected`, `timeout`, `refused`, `unresolved`)는 `status`와 `note`가 모두 같은지를
 `test_value`로 본다. 포트를 생략했을 때의 25는 root 권한이 필요해 이 세트로 확인하지 않고, 단위

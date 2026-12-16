@@ -520,55 +520,27 @@ ext_get_autojob_conf (Json::Value &request, Json::Value &response)
       return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
     }
 
+  /*
+   * The password is never returned. smtp_server of mail_config, which an
+   * older autojobs.conf can still have, is not used (automail sends through
+   * smtp_server of cm.conf), so it is not returned either.
+   */
   if (key == EXT_JOBS_MAIL_CONF && root_jobs.isObject ())
     {
       root_jobs.removeMember ("password");
+      root_jobs.removeMember ("smtp_server");
     }
   else if (key.empty () && root_jobs.isObject () && root_jobs.isMember (EXT_JOBS_MAIL_CONF)
 	   && root_jobs[EXT_JOBS_MAIL_CONF].isObject ())
     {
       /* no service: the whole autojobs.conf, mail_config included */
       root_jobs[EXT_JOBS_MAIL_CONF].removeMember ("password");
+      root_jobs[EXT_JOBS_MAIL_CONF].removeMember ("smtp_server");
     }
 
   response["jobconf"] = root_jobs;
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
-}
-
-/*
- * mail_config_server_error () - what automail cannot use in smtp_server of
- *   mail_config, or "" if nothing: setautojobconf refuses such a value, and
- *   automail fails the mails of a run with one (a value written into
- *   autojobs.conf by other means).
- *
- *   smtp_server is host[:port] like smtp_server of cm.conf, 25 without a
- *   port. Release builds take no port but 25: whoever may set mail_config
- *   could otherwise point automail at any port of any host the CMS host
- *   reaches and tell from the answer whether it is open. Debug builds take
- *   any port, so that the tests can use a fake SMTP server.
- *
- *   return: "" when the value can be used, otherwise why not
- *   smtp_server(in): the value
- *   host(out), port(out): the server, when the value can be used
- */
-static string
-mail_config_server_error (const string &smtp_server, string &host, unsigned short &port)
-{
-  T_SMTP_ADDRESS_PARSE address_result;
-
-  address_result = smtp_parse_server_address (smtp_server, host, port);
-  if (address_result != SMTP_ADDRESS_OK)
-    {
-      return smtp_address_parse_name (address_result);
-    }
-#if defined (NDEBUG)
-  if (port != SMTP_DEFAULT_PORT)
-    {
-      return "a port other than 25 is taken only by debug builds";
-    }
-#endif
-  return "";
 }
 
 int
@@ -588,31 +560,14 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     }
 
   /*
-   * smtp_server of mail_config is checked here as automail checks it
-   * (mail_config_server_error ()), so that a value automail could not use is
-   * refused when it is set rather than found in the log after the next run.
-   * An empty value, mail_config without a mail server, is taken as before.
+   * automail connects only to smtp_server of cm.conf, which only an admin
+   * can set. smtp_server of mail_config is not stored: whoever may save
+   * mail_config could otherwise point automail, with the saved password,
+   * at a host of their own.
    */
   if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("smtp_server"))
     {
-      const Json::Value &smtp_server_value = request["jobconf"]["smtp_server"];
-      string smtp_host, server_error;
-      unsigned short smtp_port = SMTP_DEFAULT_PORT;
-
-      if (!smtp_server_value.isString ())
-	{
-	  return build_server_header (response, ERR_WITH_MSG, "smtp_server of mail_config must be a string");
-	}
-      if (!smtp_server_value.asString ().empty ())
-	{
-	  server_error = mail_config_server_error (smtp_server_value.asString (), smtp_host, smtp_port);
-	  if (!server_error.empty ())
-	    {
-	      string note = "invalid smtp_server of mail_config: " + server_error;
-
-	      return build_server_header (response, ERR_WITH_MSG, note.c_str ());
-	    }
-	}
+      request["jobconf"].removeMember ("smtp_server");
     }
 
   /*
@@ -1010,18 +965,17 @@ mail_report_compute_next_exec (unsigned int period_type, time_t cur_time, char *
   time_to_str (next_time, "%4d/%02d/%02d %02d:%02d:%02d", next_exec_time, TIME_STR_FMT_DATE_TIME);
 }
 
-#if !defined (NDEBUG)
 /* smtp_server of cm.conf, set by ext_load_smtp_server_conf (); empty host: not set or invalid */
 static string smtp_server_host;
 static unsigned short smtp_server_port = 0;
 
 /*
  * ext_load_smtp_server_conf () - check smtp_server of cm.conf, the SMTP
- *   server of the sendmail task, once at startup.
+ *   server of automail (and of sendmail in debug builds), once at startup.
  *
  *   A value that is not host[:port] or [IPv6 address][:port] with a port
- *   from 1 to 65535 is logged and taken as not set: sendmail then fails, and
- *   CMS still starts.
+ *   from 1 to 65535 is logged and taken as not set: automail and sendmail
+ *   then fail without connecting, and CMS still starts.
  */
 void
 ext_load_smtp_server_conf (void)
@@ -1040,19 +994,19 @@ ext_load_smtp_server_conf (void)
     }
   if (result != SMTP_ADDRESS_OK)
     {
-      LOG_ERROR ("invalid smtp_server in cm.conf (%s): %s; it is taken as not set, so sendmail fails",
+      LOG_ERROR ("invalid smtp_server in cm.conf (%s): %s; it is taken as not set, so no mail is sent",
 		 smtp_printable (sco.szSmtpServer).c_str (), smtp_address_parse_name (result));
       return;
     }
 
   smtp_server_host = host;
   smtp_server_port = port;
-  LOG_INFO ("smtp_server of sendmail: %s, port %u", smtp_server_host.c_str (), (unsigned int) smtp_server_port);
+  LOG_INFO ("smtp_server of cm.conf: %s, port %u", smtp_server_host.c_str (), (unsigned int) smtp_server_port);
 }
 
 /*
- * ext_get_smtp_server_conf () - the SMTP server of the sendmail task, from
- *   smtp_server of cm.conf.
+ * ext_get_smtp_server_conf () - the SMTP server of automail and sendmail,
+ *   from smtp_server of cm.conf.
  *
  *   return: true if smtp_server is set and valid; false otherwise, with host
  *           and port unchanged
@@ -1070,21 +1024,6 @@ ext_get_smtp_server_conf (string &host, unsigned short &port)
   port = smtp_server_port;
   return true;
 }
-#else
-/*
- * ext_load_smtp_server_conf () - release builds: sendmail, the only user of
- *   smtp_server of cm.conf, is built only in debug builds. A value is
- *   ignored, and the log says so.
- */
-void
-ext_load_smtp_server_conf (void)
-{
-  if (sco.szSmtpServer[0] != '\0')
-    {
-      LOG_INFO ("smtp_server in cm.conf is ignored: sendmail is built only in debug builds");
-    }
-}
-#endif
 
 /*
  * mail_conf_string () - a string member of a mail configuration; "" if it
@@ -1155,6 +1094,36 @@ send_mail_by_conf (const string &host, unsigned short port, const Json::Value &m
   return smtp_send_mail (server, mail, detail);
 }
 
+/*
+ * log_ignored_mail_config_server () - log, once per cub_manager process,
+ *   that smtp_server of mail_config is ignored, when autojobs.conf still
+ *   has one (setautojobconf of an older version stored it).
+ *
+ *   Called only from ext_exec_mail_report (), whose runs auto_mail_mutex ()
+ *   serializes, so the flag needs no lock of its own.
+ *
+ *   mail_conf (in): mail_config of autojobs.conf
+ */
+static void
+log_ignored_mail_config_server (const Json::Value &mail_conf)
+{
+  static bool logged = false;
+  string smtp_server;
+
+  if (logged)
+    {
+      return;
+    }
+  smtp_server = mail_conf_string (mail_conf, "smtp_server");
+  if (smtp_server.empty ())
+    {
+      return;
+    }
+  LOG_WARN ("automail: smtp_server of mail_config in autojobs.conf (%s) is ignored; "
+	    "the SMTP server is smtp_server of cm.conf", smtp_printable (smtp_server).c_str ());
+  logged = true;
+}
+
 int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
 {
   unsigned int i, period_type, save_flag = 0;
@@ -1167,8 +1136,9 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   time_t cur_time;
   char format_time[PATH_MAX], next_exec_time[PATH_MAX];
   string next_exec, prev_exec, mailhead, mailbody, userpasswd, receiver, detail;
-  string smtp_host, smtp_server, address_error;
+  string smtp_host;
   unsigned short smtp_port = SMTP_DEFAULT_PORT;
+  bool smtp_server_set;
   char decrypted[PASSWD_LENGTH + 1];
   T_SMTP_SEND_RESULT send_result;
 
@@ -1201,12 +1171,13 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   mail_conf["password"] = decrypted;
 
   /*
-   * setautojobconf refuses a smtp_server automail cannot use, but a value
-   * written into autojobs.conf by other means is checked again here: one
-   * that cannot be used fails every mail of this run without connecting.
+   * The SMTP server is smtp_server of cm.conf only. Without it every mail of
+   * this run fails without connecting, and each is logged with the reason;
+   * smtp_server of mail_config, which an older autojobs.conf can still
+   * have, is never used.
    */
-  smtp_server = mail_conf_string (mail_conf, "smtp_server");
-  address_error = mail_config_server_error (smtp_server, smtp_host, smtp_port);
+  log_ignored_mail_config_server (mail_conf);
+  smtp_server_set = ext_get_smtp_server_conf (smtp_host, smtp_port);
 
   cur_time = time (NULL);
   time_to_str (cur_time, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);
@@ -1258,7 +1229,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       mailbody += build_report_log (log_response);
 
       receiver = mailreport[i]["receiver"].isString () ? mailreport[i]["receiver"].asString () : "";
-      if (address_error.empty ())
+      if (smtp_server_set)
 	{
 	  send_result = send_mail_by_conf (smtp_host, smtp_port, mail_conf, receiver, mailhead, mailbody,
 					   SMTP_BODY_HTML, detail);
@@ -1266,7 +1237,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       else
 	{
 	  send_result = SMTP_SEND_INVALID_ARGUMENT;
-	  detail = "smtp_server of mail_config (" + smtp_printable (smtp_server) + "): " + address_error;
+	  detail = "smtp_server of cm.conf is not set or is invalid";
 	}
       if (send_result != SMTP_SEND_OK)
 	{

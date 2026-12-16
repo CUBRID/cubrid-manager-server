@@ -2040,7 +2040,7 @@ def build_env():
     wait_for_mon_data()
     start_kill_targets()
     if REPORT_BASE == SENDMAIL_SET:
-        # The SMTP servers sendmail is pointed at by "cm_conf smtp_server=..."
+        # The SMTP servers sendmail and automail are pointed at by "cm_conf smtp_server=..."
         # lines; a taken port stops the run (OSError).
         for warning in fake_smtp.start():
             print("\033[33mwarning: %s\033[0m" % warning)

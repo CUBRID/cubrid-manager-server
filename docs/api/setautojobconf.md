@@ -20,11 +20,14 @@ Permissions required to run this task: one of DBC, DBO, JOB
 | **Key** | **Description** |
 | --- | --- |
 | onoff | 1 to send the mail report, 0 not to |
-| smtp_server | SMTP server, `host[:port]` like `smtp_server` of `cm.conf`: a host name or an IPv4 address, or an IPv6 address in `[]`; port 1 to 65535, 25 when left out. Release builds take no port but 25, so that `automail` cannot be pointed at other ports; debug builds take any (for tests). `setautojobconf` refuses a value in another form, or with another port in a release build (`invalid smtp_server of mail_config: ...`), and keeps the stored one; an empty value is taken. A value in another form already in `autojobs.conf` fails every mail of the run, without connecting, and is logged |
 | sender | sender address, `user@host` or `name <user@host>`; a local address without `@` (`root`) is also taken. The receivers of `mail_report` take the same forms |
 | username | SMTP user name; empty for no authentication |
 | password | SMTP password (see below) |
 | authtype | 1: AUTH LOGIN, 2: AUTH PLAIN (default) |
+
+`mail_config` has no SMTP server: `automail` connects only to `smtp_server` of `cm.conf`, which only an admin can set (see [SMTP server](README.md#smtp-server)). When it is not set, every mail of the run fails without connecting, and the CMS log says why. `smtp_server` in `mail_config`, taken by older versions, is not stored: `setautojobconf` drops it, and a value still in `autojobs.conf` is ignored.
+
+The SMTP session is not encrypted, so the SMTP login and the report go over the network as they are. Use a relay on a network you trust.
 
 The report is sent as a UTF-8 HTML mail. Each wait for the SMTP server (connecting, each reply) is at most 30 seconds. A mail that cannot be sent is logged in the CMS log with the reason; the `automail` response tells only whether it was sent.
 
