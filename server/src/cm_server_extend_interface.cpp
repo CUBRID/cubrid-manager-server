@@ -83,7 +83,7 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
 #if !defined (NDEBUG)
   {"sendmail", 0, ext_send_mail, AU_DBC | AU_DBO | AU_MON},
 #endif
-  {"automail", 0, ext_exec_auto_mail, AU_DBC | AU_DBO | AU_MON},
+  {"automail", 0, ext_exec_auto_mail, AU_DBC | AU_DBO | AU_JOB},
   {"readprivatedata", 0, ext_read_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"writeprivatedata", 0, ext_write_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"setautoexecquery", 0, ext_set_autoexec_query, AU_DBC | AU_DBO | AU_JOB},

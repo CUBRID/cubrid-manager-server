@@ -15,7 +15,7 @@ Permissions required to run this task: one of DBC, DBO, JOB
 
 ### mail_config
 
-`automail` sends the mail report with these members of `mail_config`:
+`automail` sends the mail report with these members of `mail_config`. Like this task, `automail` needs one of DBC, DBO or JOB.
 
 | **Key** | **Description** |
 | --- | --- |

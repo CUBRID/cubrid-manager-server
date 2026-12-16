@@ -384,7 +384,7 @@ document of their own yet.
 | **Interface Name** | **Connection Type** | **Permission** |
 | --- | --- | --- |
 | adddbmtuser_new | http | ADMIN |
-| automail | http | DBC, DBO, MON |
+| automail | http | DBC, DBO, JOB |
 | autoupdate | socket, http | ADMIN |
 | broker_changer | socket, http | DBC, DBO, BRK |
 | [checkdir](checkdir.md) | socket, http | any logged-in user |
