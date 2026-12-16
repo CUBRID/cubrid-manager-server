@@ -35,7 +35,7 @@ Permissions required to run this task: one of DBC, DBO, MON
 | **Key** | **Description** |
 | --- | --- |
 | task | task name |
-| status | execution result, success or failed |
+| status | execution result, success or failure |
 | note | if failed, a brief description will be given here |
 
 ## Response Sample
