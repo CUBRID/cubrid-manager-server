@@ -57,11 +57,20 @@ sendmail_unset,failure
 // not set: every mail of the run fails without connecting
 cm_conf smtp_server
 automail_unset,success
+// smtp_server of mail_config left in autojobs.conf by an older version, which
+// setautojobconf no longer stores, so it is written into the file directly:
+// not used either, and not returned
+automail_legacy_prepare,success
+autojobs_conf mail_config.smtp_server=127.0.0.1:25251
+automail_legacy_unset,success
 
 // set: sent through it, whatever mail_config says
 cm_conf smtp_server=127.0.0.1:25251
 automail_sent,success
 automail_server_ignored,success
+automail_legacy_prepare,success
+autojobs_conf mail_config.smtp_server=127.0.0.1:25252
+automail_legacy_server,success
 // setautojobconf takes any smtp_server of mail_config and drops it
 automail_config_check,success
 // the stored password is kept only for the same username
@@ -80,5 +89,7 @@ automail_refused,success
 // the last case leaves mail_config off and mail_report empty
 automail_off,success
 
-// leave cm.conf as it was
+// leave cm.conf and autojobs.conf as they were (automail_off already saved
+// mail_config without smtp_server)
+autojobs_conf mail_config.smtp_server
 cm_conf smtp_server

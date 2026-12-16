@@ -275,6 +275,7 @@ sleep <초>          # 다음 케이스 전까지 대기 (예: sleep 10, sleep 2
 cm_conf <key>=<value>  # cm.conf 변경 후 manager 재시작
 cm_restart          # cm.conf를 바꾸지 않고 manager만 재시작
 statdump_procs <db> <개수>  # 이 호스트의 <db> statdump 프로세스 수 검사
+autojobs_conf <service>.<key>=<value>  # autojobs.conf 를 API를 거치지 않고 직접 변경
                     # 빈 줄은 무시 (가독성용 구분)
 // ...              # '/'로 시작하면 주석/구분 헤더 (실행 안 함)
 ```
@@ -343,6 +344,23 @@ cm_conf session_ip_check             # 항목을 지움 (서버 기본값으로)
   시작에서 `cmstest_backup`으로 복원된다(`prepare_confs ()`).
 - manager가 이 호스트에 있어야 한다. 로컬 환경을 준비하지 않는 세트(`task_ha_result_check`)에서는
   쓸 수 없다.
+
+### `autojobs_conf <service>.<key>=<value>` — autojobs.conf 직접 변경
+
+`setautojobconf`를 거치지 않고 `$CUBRID/conf/autojobs.conf`의 `<service>` 객체에 문자열 항목을 쓴다.
+현재 `setautojobconf`가 저장하지 않는 항목 (예: `mail_config.smtp_server`)이 이전 버전에서 남은 파일을 만들어,
+manager가 그 값을 쓰지 않는지 확인할 때 쓴다.
+
+```
+autojobs_conf mail_config.smtp_server=127.0.0.1:25252   # 항목을 이 값으로 (없으면 추가)
+autojobs_conf mail_config.smtp_server                   # 항목을 지움
+```
+
+- manager는 요청마다 `autojobs.conf`를 새로 읽으므로 재시작하지 않는다.
+- 임시 파일에 쓴 뒤 rename으로 바꾼다 (manager가 쓰는 방식과 같음). 파일 모드는 유지한다.
+- 파일이 JSON이 아니면 실행을 멈춘다.
+- `autojobs.conf`는 `cmstest_backup`의 복원 대상이 아니므로, 목록 끝에서 바꾼 항목을 지우는 줄을 둔다.
+- `cm_conf`와 마찬가지로 manager가 이 호스트에 있어야 한다.
 
 ### `cm_restart` — 설정 변경 없는 manager 재시작
 
@@ -862,8 +880,10 @@ CMS 로그에 남는 실패 원인은 확인하지 않는다.
 | `sendmail_refused` | `127.0.0.1:25254` | `Failed to send mail.`, 연결 0 |
 | `sendmail_unresolved` | `no-such-host.invalid:25251` | `Failed to send mail.`, 연결 0 |
 | `automail_unset` | 없음 | 두 빌드. `mail_config`에 받는 가짜 서버 (`127.0.0.1:25251`)를 넣어도 접속하지 않고 수신자별 `Failed to send mail.`, 연결 0 |
+| `automail_legacy_unset` | 없음 | 두 빌드. `automail_legacy_prepare`로 `mail_config`와 `mail_report`를 저장한 뒤 `autojobs_conf`로 파일에 직접 넣은 `mail_config.smtp_server` (받는 가짜 서버 `127.0.0.1:25251`, 이전 버전이 남긴 값)가 있어도 접속하지 않고 `Failed to send mail.`, 연결 0. `getautojobconf` 응답 (`service: mail_config`와 전체 조회)에 그 값이 없음 |
 | `automail_sent` | `127.0.0.1:25251` | 두 빌드. 수신자별 `Mail sent.`, 연결 1. 받은 메일에 복호화한 비밀번호로 한 로그인 (AUTH PLAIN), From/To, 제목 `Log Report for CUBRID`, `text/html; charset=UTF-8`, base64, 보고서 본문과 `url_prefix`. 응답에 비밀번호가 없음. 다시 실행하면 `next_exec`가 지나지 않아 보내지 않음 |
 | `automail_server_ignored` | `127.0.0.1:25251` | 두 빌드. `mail_config.smtp_server`에 거부하는 서버 (`127.0.0.1:25252`)를 넣어도 cm.conf의 서버로 보내 `Mail sent.`, 연결 1 |
+| `automail_legacy_server` | `127.0.0.1:25251` | 두 빌드. 파일에 직접 넣은 `mail_config.smtp_server` (거부하는 가짜 서버 `127.0.0.1:25252`)를 쓰지 않고 cm.conf 서버로 `Mail sent.`, 연결 1. `getautojobconf` 응답에 그 값이 없음 |
 | `automail_config_check` | `127.0.0.1:25251` | 두 빌드. `setautojobconf`는 `mail_config.smtp_server`가 어떤 값이든 (다른 포트, 잘못된 형식, 문자열 아님) 받고 저장하지 않음. `getautojobconf` 응답 (`service: mail_config`와 전체 조회)에 `smtp_server`가 없음 |
 | `automail_password` | `127.0.0.1:25251` | 두 빌드. 저장된 비밀번호는 같은 `username`일 때만 유지됨: `username`만 바꾸고 `password`가 없거나 빈 값이면 거부 (`password must be provided when changing username`)되고 automail 은 기존 계정으로 로그인. 같은 `username`이면 기존 비밀번호로 로그인. 새 `username`과 `password`를 함께 보내면 새 계정으로 로그인. 문자열이 아닌 `username`은 거부. 빈 `username`으로 저장하면 비밀번호가 지워져 다음 `username`은 `password` 없이 저장됨 |
 | `automail_escape` | `127.0.0.1:25251` | 두 빌드. `"`와 태그가 든 `url_prefix`, 태그가 든 `prev_exec`가 받은 메일에 escape되어 들어가고 (`&quot;`, `&lt;`, `&gt;`) 원래 문자열은 없음. `javascript:` 같은 http, https가 아닌 `url_prefix`는 링크 (`See More Detail Log`)가 없음. 로그 줄의 escape는 단위 테스트 (`test_smtp_client`)가 확인 |
@@ -879,7 +899,8 @@ release 빌드에 대해 이 세트를 돌리면 모든 sendmail 요청이 `Unde
 `automail_*` 케이스는 `setautojobconf`로 `mail_config`와 `mail_report`를 바꾸고 `automail`을 호출한다.
 automail은 두 빌드에 모두 있고 cm.conf의 `smtp_server`로만 보내므로 (CBRD-28492) 이 케이스들은 release 빌드에서도
 그대로 실행된다. `mail_config`에 다른 서버를 넣는 케이스 (`automail_unset`, `automail_server_ignored`)는
-그 값이 쓰이지 않는 것을 연결 수와 결과로 확인한다.
+그 값이 쓰이지 않는 것을 연결 수와 결과로 확인한다. `setautojobconf`는 그 값을 저장하지 않으므로, 이전 버전이 남긴
+`autojobs.conf`는 `autojobs_conf` 줄 (4.4)로 파일에 직접 만든다 (`automail_legacy_*`).
 
 실패 네 경우 (`rejected`, `timeout`, `refused`, `unresolved`)는 `status`와 `note`가 모두 같은지를
 `test_value`로 본다. 포트를 생략했을 때의 25는 root 권한이 필요해 이 세트로 확인하지 않고, 단위

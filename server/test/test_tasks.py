@@ -1300,7 +1300,13 @@ CM_CONF_LINE = re.compile(r"^cm_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
 CM_RESTART_LINE = re.compile(r"^cm_restart[ \t]*$")
 # "statdump_procs <db> <count>" checks the statdump processes of <db> on this
 # host, see check_statdump_procs().
+# "autojobs_conf <service>.<key>=<value>" writes a string member into
+# $CUBRID/conf/autojobs.conf directly, "autojobs_conf <service>.<key>"
+# removes it; see change_autojobs_conf().
 STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$")
+AUTOJOBS_CONF_LINE = re.compile(r"^autojobs_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
+                                r"\.([A-Za-z_][A-Za-z_0-9]*)"
+                                r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1340,6 +1346,10 @@ def do_all_jobs(token):
             procs = STATDUMP_PROCS_LINE.match(line)
             if procs:
                 check_statdump_procs(line, procs.group(1), int(procs.group(2)))
+                continue
+            jobs = AUTOJOBS_CONF_LINE.match(line)
+            if jobs:
+                change_autojobs_conf(jobs.group(1), jobs.group(2), jobs.group(3))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -2228,6 +2238,52 @@ def change_cm_conf(key, value):
     else:
         print("cm.conf: %s=%s" % (key, value))
     return restart_manager("cm_conf")
+
+
+def change_autojobs_conf(service, key, value):
+    """Handle an "autojobs_conf" line of the list: write autojobs.conf directly.
+
+    Sets the string member `key` of the object `service` in
+    $CUBRID/conf/autojobs.conf to `value`, or removes it when value is None,
+    bypassing setautojobconf. That is how a list makes the file of an older
+    version, with a member the current setautojobconf would not store (for
+    example smtp_server of mail_config), and checks that the manager does
+    not use it. The manager reads the file on every request, so no restart
+    is needed. The file is replaced by a rename, as the manager writes it.
+    """
+    require_local_manager("autojobs_conf")
+    path = os.path.join(os.environ["CUBRID"], "conf", "autojobs.conf")
+    root = {}
+    if os.path.isfile(path):
+        with open(path, "r") as f:
+            text = f.read()
+        if text.strip():
+            try:
+                root = json.loads(text)
+            except ValueError:
+                print("\033[31m%s is not JSON; \"autojobs_conf\" cannot change it."
+                      "\033[0m" % path)
+                sys.exit(1)
+    if not isinstance(root, dict):
+        print("\033[31m%s is not a JSON object.\033[0m" % path)
+        sys.exit(1)
+    section = root.get(service)
+    if not isinstance(section, dict):
+        section = {}
+        root[service] = section
+    if value is None:
+        section.pop(key, None)
+        print("autojobs.conf: removed %s.%s" % (service, key))
+    else:
+        section[key] = value
+        print("autojobs.conf: %s.%s=%s" % (service, key, value))
+    partial = path + ".cmstest"
+    with open(partial, "w") as f:
+        json.dump(root, f, indent=2)
+        f.write("\n")
+    if os.path.isfile(path):
+        shutil.copymode(path, partial)
+    os.replace(partial, path)
 
 
 def require_local_manager(directive):
