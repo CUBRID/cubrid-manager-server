@@ -1,0 +1,15 @@
+# Writes OUT: the sha256 of each HA node-adding script in SCRIPT_DIR as a C string constant.
+# Run by the build (cmake -P) whenever a script changes. All of them have to be there.
+set(content "/* generated from the scripts in server/scripts: do not edit */\n")
+string(APPEND content "#ifndef _CM_HA_SCRIPT_HASH_H_\n#define _CM_HA_SCRIPT_HASH_H_\n\n")
+foreach(script ${SCRIPTS})
+  if(NOT EXISTS "${SCRIPT_DIR}/${script}")
+    message(FATAL_ERROR "${SCRIPT_DIR}/${script} is missing: its sha256 has to go into cub_manager")
+  endif()
+  file(SHA256 "${SCRIPT_DIR}/${script}" hash)
+  string(REGEX REPLACE "\\.sh$" "" name "${script}")
+  string(TOUPPER "${name}" name)
+  string(APPEND content "#define ${name}_SHA256 \"${hash}\"\n")
+endforeach()
+string(APPEND content "\n#endif /* _CM_HA_SCRIPT_HASH_H_ */\n")
+file(WRITE "${OUT}" "${content}")

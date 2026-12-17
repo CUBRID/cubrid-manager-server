@@ -77,6 +77,7 @@
 #include "cm_db_user_sql.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
+#include "cm_ha_add_nodes.h"
 #endif
 
 #include <list>
@@ -2087,6 +2088,59 @@ ts2_restart_broker_as (nvplist *in, nvplist *out, char *_dbmt_error)
   return ERR_NO_ERROR;
 }
 
+/*
+ * ut_ha_job_lock_check () - refuse a general HA or database task while an HA job holds the HA group lock of this
+ *   host (ha_job_lock_refuses ()): error ha_job_locked with the job (lock_owner, lock_host, lock_task, lock_since) and
+ *   in the note how to go on. ignore_ha_job=<uuid> passes the group lock line of that ended job only.
+ *   return: ERR_NO_ERROR when the task may run, ERR_WITH_MSG (and the note in _dbmt_error) when refused
+ */
+int
+ut_ha_job_lock_check (nvplist *req, nvplist *res, char *_dbmt_error)
+{
+#if !defined(WINDOWS)
+  ha_job_lock_info info;
+  const char *ignore = nv_get_val (req, "ignore_ha_job");
+  if (!ha_job_lock_refuses (ignore != NULL ? ignore : "", &info))
+    {
+      return ERR_NO_ERROR;
+    }
+  nv_add_nvp (res, "error", "ha_job_locked");
+  nv_add_nvp (res, "lock_owner", info.owner.c_str ());
+  nv_add_nvp (res, "lock_host", info.host.c_str ());
+  nv_add_nvp (res, "lock_task", info.task.c_str ());
+  nv_add_nvp (res, "lock_since", info.since.c_str ());
+  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", ha_job_lock_note (info).c_str ());
+  return ERR_WITH_MSG;
+#else
+  return ERR_NO_ERROR;
+#endif
+}
+
+/* cubrid.conf, cubrid_ha.conf or databases.txt (an HA job changes them): the same file as path, by its real path */
+static bool
+is_ha_job_conf_file (const char *path)
+{
+#if defined(WINDOWS)
+  return false;
+#else
+  static const char *names[] = { "cubridconf", "haconf", "databases" };
+  char real[PATH_MAX], other[PATH_MAX], conf[PATH_MAX], err[DBMT_ERROR_MSG_SIZE];
+  if (realpath (path, real) == NULL)
+    {
+      return false;
+    }
+  for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      if (_get_confpath_by_name (names[i], conf, sizeof (conf), err) == 0 && realpath (conf, other) != NULL
+	  && strcmp (real, other) == 0)
+	{
+	  return true;
+	}
+    }
+  return false;
+#endif
+}
+
 int
 ts_set_sysparam (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -2126,6 +2180,11 @@ ts_set_sysparam (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
   else if (!is_authorized_filename (conf_path, FOR_WRITE, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  if (is_ha_job_conf_file (conf_path) && ut_ha_job_lock_check (req, res, _dbmt_error) != ERR_NO_ERROR)
     {
       return ERR_WITH_MSG;
     }
@@ -13431,6 +13490,11 @@ ts_write_and_save_conf (nvplist *req, nvplist *res, char *_dbmt_error)
    * file it opens again, as it can change in between.
    */
   if (ut_is_executable_file (conf_path, _dbmt_error, DBMT_ERROR_MSG_SIZE))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  if (is_ha_job_conf_file (conf_path) && ut_ha_job_lock_check (req, res, _dbmt_error) != ERR_NO_ERROR)
     {
       return ERR_WITH_MSG;
     }
