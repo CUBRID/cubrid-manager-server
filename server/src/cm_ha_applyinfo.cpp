@@ -1,0 +1,1399 @@
+/*
+ * Copyright 2016 CUBRID Corporation
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ */
+
+/*
+ * cm_ha_applyinfo.cpp - HA log copy and apply information of this host's HA databases.
+ *
+ * For each pair (HA database of this host, other node) "cub_admin applyinfo -L <copy log folder> -r <node> -a -v <db>"
+ * runs with a time limit; its output is cut into sections by their titles and every "name : value" line is read.
+ * The exit code is 0 even when sections fail, so each section is judged by itself. The pairs come from the HA
+ * settings (ha_db_list x ha_node_list without this node, ha_replica_list on request); the heartbeat list adds the
+ * process and node states and the copy log folders the engine really uses.
+ */
+
+#include "cm_log.h"
+#include "cm_dep.h"
+#include "cm_server_util.h"
+#include "cm_server_extend_interface.h"
+#include "cm_ha_applyinfo.h"
+
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+
+#if !defined(WINDOWS)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+#endif
+
+using std::string;
+using std::vector;
+
+namespace
+{
+  const int PAIR_LIMIT_MS = 15000;	/* one applyinfo run */
+  const int TOTAL_LIMIT_MS = 40000;	/* one request */
+  const int PARALLEL = 4;
+  const size_t RAW_MAX = 64 * 1024;
+
+  /* ------------------------------------------------------------------ small helpers */
+
+  string trim (const string &s)
+  {
+    size_t b = s.find_first_not_of (" \t\r\n");
+    if (b == string::npos)
+      {
+	return "";
+      }
+    return s.substr (b, s.find_last_not_of (" \t\r\n") - b + 1);
+  }
+
+  string lower (string s)
+  {
+    for (size_t i = 0; i < s.size (); i++)
+      {
+	s[i] = (char) tolower ((unsigned char) s[i]);
+      }
+    return s;
+  }
+
+  vector<string> split (const string &s, char sep)
+  {
+    vector<string> out;
+    string cur;
+    std::istringstream in (s);
+    while (std::getline (in, cur, sep))
+      {
+	cur = trim (cur);
+	if (!cur.empty ())
+	  {
+	    out.push_back (cur);
+	  }
+      }
+    return out;
+  }
+
+  long long now_ms ()
+  {
+    struct timeval tv;
+    gettimeofday (&tv, NULL);
+    return (long long) tv.tv_sec * 1000 + tv.tv_usec / 1000;
+  }
+
+  string env_or (const char *name, const string &def)
+  {
+    const char *v = getenv (name);
+    return (v != NULL && *v != '\0') ? string (v) : def;
+  }
+
+  bool valid_db_name (const string &s)
+  {
+    if (s.empty () || s.size () > 64)
+      {
+	return false;
+      }
+    for (size_t i = 0; i < s.size (); i++)
+      {
+	char c = s[i];
+	if (!isalnum ((unsigned char) c) && c != '_' && c != '-' && c != '.')
+	  {
+	    return false;
+	  }
+      }
+    return true;
+  }
+
+  bool file_exists (const string &p)
+  {
+    struct stat st;
+    return stat (p.c_str (), &st) == 0;
+  }
+
+  /* JSON strings must be valid UTF-8: bytes of a server message in another character set become '?' */
+  string clean_utf8 (const string &s)
+  {
+    string out;
+    size_t i = 0;
+    while (i < s.size ())
+      {
+	unsigned char c = (unsigned char) s[i];
+	int n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+	bool ok = n > 0 && i + n <= s.size ();
+	for (int k = 1; ok && k < n; k++)
+	  {
+	    ok = ((unsigned char) s[i + k] >> 6) == 2;
+	  }
+	if (ok && (n > 1 || c >= 0x20 || c == '\n' || c == '\t'))
+	  {
+	    out.append (s, i, n);
+	    i += n;
+	  }
+	else
+	  {
+	    out += '?';
+	    i++;
+	  }
+      }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ settings */
+
+  /* value of key in [common] of a CUBRID conf file (the last one wins, like the engine) */
+  string conf_common (const string &file, const string &key)
+  {
+    FILE *fp = fopen (file.c_str (), "r");
+    if (fp == NULL)
+      {
+	return "";
+      }
+    char buf[4096];
+    string section, val;
+    while (fgets (buf, sizeof (buf), fp) != NULL)
+      {
+	string t = trim (buf);
+	if (t.empty () || t[0] == '#')
+	  {
+	    continue;
+	  }
+	if (t[0] == '[')
+	  {
+	    section = lower (t);
+	    continue;
+	  }
+	size_t eq = t.find ('=');
+	if (eq == string::npos || section != "[common]")
+	  {
+	    continue;
+	  }
+	if (lower (trim (t.substr (0, eq))) == key)
+	  {
+	    val = trim (t.substr (eq + 1));
+	  }
+      }
+    fclose (fp);
+    return val;
+  }
+
+  /* "group@a:b:c" -> a, b, c */
+  vector<string> node_names (const string &list)
+  {
+    size_t at = list.find ('@');
+    return split (at == string::npos ? list : list.substr (at + 1), ':');
+  }
+
+  /* the engine's own-node check: case-insensitive, a short name equals the same name with a domain */
+  bool same_node (const string &a, const string &b)
+  {
+    string x = lower (a), y = lower (b);
+    if (x == y)
+      {
+	return true;
+      }
+    string xs = x.substr (0, x.find ('.')), ys = y.substr (0, y.find ('.'));
+    return (x.find ('.') == string::npos || y.find ('.') == string::npos) && xs == ys;
+  }
+
+  string host_name ()
+  {
+    char buf[256] = { 0 };
+    gethostname (buf, sizeof (buf) - 1);
+    return buf;
+  }
+
+  /* ------------------------------------------------------------------ running a command with a time limit */
+
+  struct run_result
+  {
+    int exit_code = -1;
+    bool timed_out = false;
+    bool exec_failed = false;
+    string out, err;
+    long long elapsed_ms = 0;
+  };
+
+#if !defined(WINDOWS)
+  /* stdout and stderr apart (the engine prints sections to stdout and connection errors to stderr) */
+  run_result run_limited (const vector<string> &argv, int limit_ms)
+  {
+    run_result r;
+    long long t0 = now_ms ();
+    int po[2], pe[2];
+    if (pipe (po) != 0)
+      {
+	r.exec_failed = true;
+	r.err = string ("pipe: ") + strerror (errno);
+	return r;
+      }
+    if (pipe (pe) != 0)
+      {
+	close (po[0]);
+	close (po[1]);
+	r.exec_failed = true;
+	r.err = string ("pipe: ") + strerror (errno);
+	return r;
+      }
+    vector<char *> args;
+    for (size_t i = 0; i < argv.size (); i++)
+      {
+	args.push_back (const_cast<char *> (argv[i].c_str ()));
+      }
+    args.push_back (NULL);
+    /* the environment is built before fork: the child of a threaded process only calls exec-safe functions */
+    vector<string> envs;
+    for (char **e = environ; e != NULL && *e != NULL; e++)
+      {
+	if (strncmp (*e, "CUBRID_MSG_LANG=", 16) != 0)
+	  {
+	    envs.push_back (*e);
+	  }
+      }
+    envs.push_back ("CUBRID_MSG_LANG=en_US");
+    vector<char *> envp;
+    for (size_t i = 0; i < envs.size (); i++)
+      {
+	envp.push_back (const_cast<char *> (envs[i].c_str ()));
+      }
+    envp.push_back (NULL);
+
+    pid_t pid = fork ();
+    if (pid < 0)
+      {
+	close (po[0]);
+	close (po[1]);
+	close (pe[0]);
+	close (pe[1]);
+	r.exec_failed = true;
+	r.err = string ("fork: ") + strerror (errno);
+	return r;
+      }
+    if (pid == 0)
+      {
+	setpgid (0, 0);
+	int dn = open ("/dev/null", O_RDONLY);
+	if (dn >= 0)
+	  {
+	    dup2 (dn, 0);
+	  }
+	dup2 (po[1], 1);
+	dup2 (pe[1], 2);
+	for (int fd = 3; fd < 1024; fd++)
+	  {
+	    close (fd);
+	  }
+	execve (args[0], &args[0], &envp[0]);
+	_exit (127);
+      }
+    close (po[1]);
+    close (pe[1]);
+    fcntl (po[0], F_SETFD, FD_CLOEXEC);
+    fcntl (pe[0], F_SETFD, FD_CLOEXEC);
+    bool open_o = true, open_e = true;
+    char buf[8192];
+    while (open_o || open_e)
+      {
+	long long left = limit_ms - (now_ms () - t0);
+	if (left <= 0)
+	  {
+	    r.timed_out = true;
+	    break;
+	  }
+	struct pollfd p[2];
+	int n = 0, io = -1, ie = -1;
+	if (open_o)
+	  {
+	    p[n].fd = po[0];
+	    p[n].events = POLLIN;
+	    io = n++;
+	  }
+	if (open_e)
+	  {
+	    p[n].fd = pe[0];
+	    p[n].events = POLLIN;
+	    ie = n++;
+	  }
+	int rc = poll (p, n, (int) (left > 1000 ? 1000 : left));
+	if (rc < 0 && errno != EINTR)
+	  {
+	    break;
+	  }
+	if (rc <= 0)
+	  {
+	    continue;
+	  }
+	if (io >= 0 && (p[io].revents & (POLLIN | POLLHUP | POLLERR)))
+	  {
+	    ssize_t k = read (po[0], buf, sizeof (buf));
+	    if (k <= 0)
+	      {
+		open_o = false;
+	      }
+	    else if (r.out.size () < RAW_MAX)
+	      {
+		r.out.append (buf, (size_t) k);
+	      }
+	  }
+	if (ie >= 0 && (p[ie].revents & (POLLIN | POLLHUP | POLLERR)))
+	  {
+	    ssize_t k = read (pe[0], buf, sizeof (buf));
+	    if (k <= 0)
+	      {
+		open_e = false;
+	      }
+	    else if (r.err.size () < RAW_MAX)
+	      {
+		r.err.append (buf, (size_t) k);
+	      }
+	  }
+      }
+    if (r.timed_out)
+      {
+	kill (-pid, SIGKILL);
+	kill (pid, SIGKILL);
+      }
+    close (po[0]);
+    close (pe[0]);
+    int st = 0;
+    while (waitpid (pid, &st, 0) < 0 && errno == EINTR)
+      {
+	;
+      }
+    if (!r.timed_out)
+      {
+	if (WIFEXITED (st))
+	  {
+	    r.exit_code = WEXITSTATUS (st);
+	    r.exec_failed = (r.exit_code == 127 && r.out.empty ());
+	  }
+	else
+	  {
+	    r.exit_code = -1;
+	  }
+      }
+    r.elapsed_ms = now_ms () - t0;
+    return r;
+  }
+#endif
+
+  /* ------------------------------------------------------------------ the heartbeat list */
+
+  struct hb_proc
+  {
+    string db, node, path, state;
+    int pid = 0;
+  };
+
+  struct hb_info
+  {
+    bool ok = false;
+    string current_node, current_state;
+    std::map<string, string> node_state;	/* lower-case node name -> state */
+    std::map<string, string> server_state;	/* db -> active / standby / ... */
+    vector<hb_proc> copylog, applylog;
+  };
+
+  /* "name (pid 123, state registered_and_active)" -> pid and state */
+  void pid_state (const string &rest, int *pid, string *state)
+  {
+    size_t p = rest.find ("pid ");
+    if (p != string::npos)
+      {
+	*pid = atoi (rest.c_str () + p + 4);
+      }
+    size_t s = rest.find ("state ");
+    if (s != string::npos)
+      {
+	*state = trim (rest.substr (s + 6, rest.find (')', s) - s - 6));
+      }
+  }
+
+  hb_info read_heartbeat (const string &cubrid)
+  {
+    hb_info h;
+#if !defined(WINDOWS)
+    run_result r = run_limited ({ cubrid + "/bin/cubrid", "heartbeat", "list" }, 10000);
+    if (r.timed_out || r.exit_code != 0)
+      {
+	return h;
+      }
+    std::istringstream in (r.out);
+    string line;
+    while (std::getline (in, line))
+      {
+	string t = trim (line);
+	if (t.compare (0, 13, "HA-Node Info ") == 0)
+	  {
+	    size_t c = t.find ("current "), s = t.find ("state ");
+	    if (c != string::npos)
+	      {
+		h.current_node = trim (t.substr (c + 8, t.find (',', c) - c - 8));
+	      }
+	    if (s != string::npos)
+	      {
+		h.current_state = trim (t.substr (s + 6, t.find (')', s) - s - 6));
+	      }
+	    h.ok = true;
+	  }
+	else if (t.compare (0, 5, "Node ") == 0 || t.compare (0, 8, "Replica ") == 0)
+	  {
+	    size_t sp = t.find (' ');
+	    string rest = t.substr (sp + 1);
+	    string name = trim (rest.substr (0, rest.find (' ')));
+	    size_t s = rest.find ("state ");
+	    if (s != string::npos)
+	      {
+		h.node_state[lower (name)] = trim (rest.substr (s + 6, rest.find (')', s) - s - 6));
+	      }
+	  }
+	else if (t.compare (0, 7, "Server ") == 0)
+	  {
+	    string rest = t.substr (7);
+	    string db = trim (rest.substr (0, rest.find (' ')));
+	    int pid = 0;
+	    string st;
+	    pid_state (rest, &pid, &st);
+	    h.server_state[db] = (st.compare (0, 15, "registered_and_") == 0) ? st.substr (15) : st;
+	  }
+	else if (t.compare (0, 10, "Copylogdb ") == 0 || t.compare (0, 11, "Applylogdb ") == 0)
+	  {
+	    bool copy = t[0] == 'C';
+	    string rest = t.substr (copy ? 10 : 11);
+	    string target = trim (rest.substr (0, rest.find (" (")));
+	    hb_proc p;
+	    size_t at = target.find ('@'), colon = target.find (':');
+	    if (at == string::npos || colon == string::npos || colon < at)
+	      {
+		continue;
+	      }
+	    p.db = target.substr (0, at);
+	    p.node = target.substr (at + 1, colon - at - 1);
+	    p.path = target.substr (colon + 1);
+	    pid_state (rest, &p.pid, &p.state);
+	    (copy ? h.copylog : h.applylog).push_back (p);
+	  }
+      }
+#endif
+    return h;
+  }
+
+  /* ------------------------------------------------------------------ the applyinfo output */
+
+  struct section
+  {
+    string name;
+    vector<std::pair<string, string> > items;	/* label, value */
+    vector<string> other;			/* lines that are not "label : value" (error messages on stdout) */
+  };
+
+  string section_key (const string &title)
+  {
+    string t = lower (title);
+    if (t.find ("applied info") != string::npos)
+      {
+	return "applied";
+      }
+    if (t.find ("replica-specific") != string::npos)
+      {
+	return "replica";
+      }
+    if (t.find ("copied active info") != string::npos)
+      {
+	return "copied_active";
+      }
+    if (t.find ("copied archive info") != string::npos)
+      {
+	return "copied_archive";
+      }
+    if (t.find ("active info") != string::npos)
+      {
+	return "active";
+      }
+    if (t.find ("delay in copying") != string::npos)
+      {
+	return "copy_delay";
+      }
+    if (t.find ("delay in applying") != string::npos)
+      {
+	return "apply_delay";
+      }
+    return "";
+  }
+
+  /* titles look like " *** Applied Info. *** " (Active Info has two blanks after the stars) */
+  vector<section> cut_sections (const string &out, vector<string> *before)
+  {
+    vector<section> secs;
+    std::istringstream in (out);
+    string line;
+    while (std::getline (in, line))
+      {
+	string t = trim (line);
+	if (t.empty ())
+	  {
+	    continue;
+	  }
+	if (t.size () > 6 && t.compare (0, 3, "***") == 0 && t.compare (t.size () - 3, 3, "***") == 0)
+	  {
+	    section s;
+	    s.name = section_key (trim (t.substr (3, t.size () - 6)));
+	    if (s.name.empty ())
+	      {
+		s.name = "unknown:" + trim (t.substr (3, t.size () - 6));
+	      }
+	    secs.push_back (s);
+	    continue;
+	  }
+	/* "%-30s : value": the label is the text before the first " : " */
+	size_t c = line.find (" : ");
+	if (c != string::npos && c <= 40)
+	  {
+	    string label = trim (line.substr (0, c)), value = trim (line.substr (c + 3));
+	    if (!secs.empty ())
+	      {
+		secs.back ().items.push_back (std::make_pair (label, value));
+	      }
+	    else
+	      {
+		before->push_back (t);
+	      }
+	    continue;
+	  }
+	if (secs.empty ())
+	  {
+	    before->push_back (t);
+	  }
+	else
+	  {
+	    secs.back ().other.push_back (t);
+	  }
+      }
+    return secs;
+  }
+
+  /* "120 | 4096" -> "120|4096"; "-1 | -1" -> null */
+  Json::Value lsa_value (const string &v)
+  {
+    size_t bar = v.find ('|');
+    if (bar == string::npos)
+      {
+	return Json::Value (Json::nullValue);
+      }
+    string a = trim (v.substr (0, bar)), b = trim (v.substr (bar + 1));
+    if (a == "-1" && b == "-1")
+      {
+	return Json::Value (Json::nullValue);
+      }
+    return Json::Value (a + "|" + b);
+  }
+
+  /* "10:11:12.000 AM 11/30/2026" -> "2026-11-30T10:11:12.000" ("" when it does not look like that) */
+  string iso_time (const string &text)
+  {
+    int hh = 0, mm = 0, ss = 0, ms = 0, mo = 0, dd = 0, yy = 0;
+    char ap[3] = { 0 };
+    if (sscanf (text.c_str (), "%d:%d:%d.%d %2s %d/%d/%d", &hh, &mm, &ss, &ms, ap, &mo, &dd, &yy) == 8)
+      {
+	if (strcmp (ap, "PM") == 0 && hh < 12)
+	  {
+	    hh += 12;
+	  }
+	if (strcmp (ap, "AM") == 0 && hh == 12)
+	  {
+	    hh = 0;
+	  }
+	char buf[64];
+	snprintf (buf, sizeof (buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03d", yy, mo, dd, hh, mm, ss, ms);
+	return buf;
+      }
+    /* the replica's "YYYY-MM-DD hh:mm:ss[.mmm]" */
+    if (sscanf (text.c_str (), "%d-%d-%d %d:%d:%d", &yy, &mo, &dd, &hh, &mm, &ss) == 6)
+      {
+	string s = text;
+	size_t sp = s.find (' ');
+	return s.substr (0, sp) + "T" + s.substr (sp + 1);
+      }
+    return "";
+  }
+
+  /* a time of the engine: {"text", "iso"[, "epoch"]}; a log header time has "(epoch)" at the end. epoch 0 -> null */
+  Json::Value time_value (const string &v, bool zero_is_null)
+  {
+    Json::Value t;
+    string text = v, epoch;
+    size_t lp = v.rfind (" (");
+    if (lp != string::npos && v[v.size () - 1] == ')')
+      {
+	text = trim (v.substr (0, lp));
+	epoch = trim (v.substr (lp + 2, v.size () - lp - 3));
+	if (zero_is_null && epoch == "0")
+	  {
+	    return Json::Value (Json::nullValue);
+	  }
+      }
+    t["text"] = clean_utf8 (text);
+    string iso = iso_time (text);
+    t["iso"] = iso.empty () ? Json::Value (Json::nullValue) : Json::Value (iso);
+    if (!epoch.empty ())
+      {
+	t["epoch"] = epoch;
+      }
+    return t;
+  }
+
+  Json::Value num_value (const string &v)
+  {
+    char *end = NULL;
+    long n = strtol (v.c_str (), &end, 10);
+    if (end != NULL && *end == '\0' && !v.empty ())
+      {
+	return Json::Value ((int) n);
+      }
+    return Json::Value (clean_utf8 (v));
+  }
+
+  enum value_kind { V_STR, V_BIG, V_NUM, V_LSA, V_TIME, V_TIME0, V_BOOL, V_CHARSET, V_DELAY };
+
+  struct label_map
+  {
+    const char *label;
+    const char *key;
+    value_kind kind;
+  };
+
+  const label_map APPLIED[] =
+  {
+    {"Insert count", "insert_count", V_BIG}, {"Update count", "update_count", V_BIG},
+    {"Delete count", "delete_count", V_BIG}, {"Schema count", "schema_count", V_BIG},
+    {"Commit count", "commit_count", V_BIG}, {"Fail count", "fail_count", V_BIG},
+    {"DB creation time", "db_creation_time", V_TIME},
+    {"Last committed LSA", "last_committed_lsa", V_LSA}, {"Last committed replog LSA", "last_committed_replog_lsa", V_LSA},
+    {"Last append LSA", "last_append_lsa", V_LSA}, {"Last EOF LSA", "last_eof_lsa", V_LSA},
+    {"Final LSA", "final_lsa", V_LSA}, {"Required LSA", "required_lsa", V_LSA},
+    {"Log record time", "log_record_time", V_TIME}, {"Log committed time", "log_committed_time", V_TIME},
+    {"Last access time", "last_access_time", V_TIME}, {"Start time", "start_time", V_TIME},
+    {NULL, NULL, V_STR}
+  };
+  const label_map REPLICA[] =
+  {
+    {"Deliberate lag", "deliberate_lag_sec", V_DELAY},
+    {"Last applied log record time", "last_applied_log_record_time", V_TIME},
+    {"Will apply log records up to", "apply_up_to", V_STR},
+    {NULL, NULL, V_STR}
+  };
+  const label_map HEADER[] =
+  {
+    {"Magic", "magic", V_STR}, {"DB name", "db_name", V_STR},
+    {"DB creation time", "db_creation_time", V_TIME}, {"Vol creation time", "vol_creation_time", V_TIME},
+    {"EOF LSA", "eof_lsa", V_LSA}, {"Append LSA", "append_lsa", V_LSA},
+    {"HA server state", "ha_server_state", V_STR}, {"CUBRID release", "cubrid_release", V_STR},
+    {"DB iopagesize", "db_iopagesize", V_NUM}, {"DB logpagesize", "db_logpagesize", V_NUM},
+    {"Is log shutdown", "is_log_shutdown", V_NUM}, {"Next transaction identifier", "next_transaction_identifier", V_NUM},
+    {"Number of pages", "number_of_pages", V_NUM}, {"Charset", "charset", V_CHARSET},
+    {"Logical pageid", "logical_pageid", V_BIG}, {"CHKPT LSA", "chkpt_lsa", V_LSA},
+    {"Next archive pageid", "next_archive_pageid", V_BIG}, {"Next archive physical pageid", "next_archive_physical_pageid", V_BIG},
+    {"Next archive number", "next_archive_number", V_NUM}, {"HA file status", "ha_file_status", V_STR},
+    {"HA promotion time", "ha_promotion_time", V_TIME0}, {"DB restore time", "db_restore_time", V_TIME0},
+    {"Mark will be deleted", "mark_will_be_deleted", V_BOOL}, {"Archive number", "archive_number", V_NUM},
+    {NULL, NULL, V_STR}
+  };
+  const label_map DELAY[] =
+  {
+    {"Delayed log page count", "delayed_log_page_count", V_BIG},
+    {"Estimated Delay", "estimated_delay_sec", V_DELAY},
+    {NULL, NULL, V_STR}
+  };
+
+  const label_map *labels_of (const string &sec)
+  {
+    if (sec == "applied")
+      {
+	return APPLIED;
+      }
+    if (sec == "replica")
+      {
+	return REPLICA;
+      }
+    if (sec == "copied_active" || sec == "copied_archive" || sec == "active")
+      {
+	return HEADER;
+      }
+    if (sec == "copy_delay" || sec == "apply_delay")
+      {
+	return DELAY;
+      }
+    return NULL;
+  }
+
+  Json::Value convert (value_kind kind, const string &v)
+  {
+    switch (kind)
+      {
+      case V_BIG:
+	return Json::Value (clean_utf8 (v));
+      case V_NUM:
+	return num_value (v);
+      case V_LSA:
+	return lsa_value (v);
+      case V_TIME:
+	return time_value (v, false);
+      case V_TIME0:
+	return time_value (v, true);
+      case V_BOOL:
+	return Json::Value (v == "true");
+      case V_CHARSET:
+      {
+	Json::Value c;
+	c["id"] = atoi (v.c_str ());
+	size_t lp = v.find ('('), rp = v.find (')');
+	c["name"] = (lp != string::npos && rp != string::npos && rp > lp) ? v.substr (lp + 1, rp - lp - 1) : string ("");
+	return c;
+      }
+      case V_DELAY:
+      {
+	/* "12 second(s)" -> 12, "- second(s)" -> null */
+	string n = trim (v.substr (0, v.find (' ')));
+	if (n.empty () || n == "-")
+	  {
+	    return Json::Value (Json::nullValue);
+	  }
+	return num_value (n);
+      }
+      default:
+	return Json::Value (clean_utf8 (v));
+      }
+  }
+
+  /* ------------------------------------------------------------------ one pair */
+
+  struct pair_spec
+  {
+    string db, node, kind;	/* kind: node | replica */
+    string copy_log_path;	/* empty: -r only */
+    bool applies = false;
+    string node_state;
+    hb_proc copylog, applylog;
+    bool has_copylog = false, has_applylog = false;
+  };
+
+  void add_error (Json::Value &errors, const string &section, const string &code, const string &message)
+  {
+    Json::Value e;
+    e["section"] = section;
+    e["code"] = code;
+    e["message"] = clean_utf8 (message);
+    errors.append (e);
+  }
+
+  /* the connection failure messages name the host they could not reach */
+  string conn_error_code (const string &msg, const string &node)
+  {
+    string m = lower (msg);
+    if (m.find ("localhost") != string::npos || m.find (lower (host_name ())) != string::npos)
+      {
+	return "local_server_down";
+      }
+    if (!node.empty () && m.find (lower (node)) != string::npos)
+      {
+	return "peer_server_down";
+      }
+    return "unknown";
+  }
+
+  Json::Value run_pair (const string &cubrid, const pair_spec &p, int limit_ms, bool raw)
+  {
+    Json::Value v;
+    v["node"] = p.node;
+    v["node_state"] = p.node_state.empty () ? Json::Value (Json::nullValue) : Json::Value (p.node_state);
+    v["kind"] = p.kind;
+    v["copy_log_path"] = p.copy_log_path.empty () ? Json::Value (Json::nullValue) : Json::Value (p.copy_log_path);
+    v["applies"] = p.applies;
+    if (p.has_copylog)
+      {
+	Json::Value c;
+	c["state"] = p.copylog.state;
+	c["pid"] = p.copylog.pid;
+	v["copylogdb"] = c;
+      }
+    else
+      {
+	v["copylogdb"] = Json::Value (Json::nullValue);
+      }
+    if (p.has_applylog)
+      {
+	Json::Value a;
+	a["state"] = p.applylog.state;
+	a["pid"] = p.applylog.pid;
+	v["applylogdb"] = a;
+      }
+    else
+      {
+	v["applylogdb"] = Json::Value (Json::nullValue);
+      }
+    Json::Value errors (Json::arrayValue), unparsed (Json::arrayValue);
+    const char *sec_names[] = { "applied", "replica", "copied_active", "copied_archive", "active", "copy_delay", "apply_delay" };
+    for (size_t i = 0; i < sizeof (sec_names) / sizeof (sec_names[0]); i++)
+      {
+	v[sec_names[i]] = Json::Value (Json::nullValue);
+      }
+
+#if defined(WINDOWS)
+    v["result"] = "failed";
+    add_error (errors, "all", "exec_failed", "HA is not supported on this platform");
+    v["errors"] = errors;
+    return v;
+#else
+    vector<string> argv;
+    argv.push_back (cubrid + "/bin/cub_admin");
+    argv.push_back ("applyinfo");
+    bool want_copied = !p.copy_log_path.empty ();
+    if (want_copied)
+      {
+	argv.push_back ("-L");
+	argv.push_back (p.copy_log_path);
+      }
+    argv.push_back ("-r");
+    argv.push_back (p.node);
+    if (want_copied)
+      {
+	argv.push_back ("-a");
+      }
+    argv.push_back ("-v");
+    argv.push_back (p.db);
+
+    run_result r = run_limited (argv, limit_ms);
+    v["exit_code"] = r.exit_code;
+    v["elapsed_ms"] = (int) r.elapsed_ms;
+    if (raw)
+      {
+	v["raw_stdout"] = clean_utf8 (r.out);
+	v["raw_stderr"] = clean_utf8 (r.err);
+      }
+    if (r.timed_out)
+      {
+	add_error (errors, "all", "timeout", "applyinfo did not end in " + std::to_string (limit_ms / 1000) + " s and was stopped");
+      }
+    if (r.exec_failed)
+      {
+	add_error (errors, "all", "exec_failed", "cannot run " + argv[0] + ": " + trim (r.err));
+      }
+    else if (!r.timed_out && r.exit_code != 0)
+      {
+	add_error (errors, "all", "exec_failed", "applyinfo ended with " + std::to_string (r.exit_code) + ": " + trim (r.err));
+      }
+
+    vector<string> before;
+    vector<section> secs = cut_sections (r.out, &before);
+    std::map<string, bool> got;
+    for (size_t i = 0; i < secs.size (); i++)
+      {
+	const section &s = secs[i];
+	const label_map *lm = labels_of (s.name);
+	if (lm == NULL)
+	  {
+	    for (size_t k = 0; k < s.items.size (); k++)
+	      {
+		unparsed.append (s.name + ": " + clean_utf8 (s.items[k].first + " : " + s.items[k].second));
+	      }
+	    continue;
+	  }
+	/* a section that failed has its title and an error line instead of values */
+	for (size_t k = 0; k < s.other.size (); k++)
+	  {
+	    const string &o = s.other[k];
+	    if (s.name == "copied_active" && o.find ("Unable to mount") != string::npos)
+	      {
+		string lgat = p.copy_log_path + "/" + p.db + "_lgat";
+		add_error (errors, s.name, file_exists (lgat) ? "copied_log_reinit" : "copied_log_missing", o);
+	      }
+	    else if (s.name == "applied")
+	      {
+		add_error (errors, s.name, "apply_query_failed", o);
+	      }
+	    else
+	      {
+		add_error (errors, s.name, "unknown", o);
+	      }
+	  }
+	if (s.items.empty ())
+	  {
+	    continue;
+	  }
+	Json::Value obj (Json::objectValue);
+	for (size_t k = 0; k < s.items.size (); k++)
+	  {
+	    const string &label = s.items[k].first, &val = s.items[k].second;
+	    const label_map *m = lm;
+	    while (m->label != NULL && label != m->label)
+	      {
+		m++;
+	      }
+	    if (m->label == NULL)
+	      {
+		unparsed.append (s.name + ": " + clean_utf8 (label + " : " + val));
+		continue;
+	      }
+	    obj[m->key] = convert (m->kind, val);
+	  }
+	v[s.name] = obj;
+	got[s.name] = true;
+      }
+    for (size_t i = 0; i < before.size (); i++)
+      {
+	unparsed.append (clean_utf8 (before[i]));
+      }
+
+    /* stderr: connection failures, "not configured for HA", no applied record */
+    std::istringstream es (r.err);
+    string line;
+    while (std::getline (es, line))
+      {
+	string t = trim (line);
+	if (t.empty () || r.exec_failed || (!r.timed_out && r.exit_code != 0))
+	  {
+	    continue;
+	  }
+	if (t.find ("not configured for HA") != string::npos)
+	  {
+	    add_error (errors, "applied", "not_ha_server", t);
+	  }
+	else if (t.find ("applied info") != string::npos || t.find ("Can't generate") != string::npos)
+	  {
+	    add_error (errors, "applied", "no_apply_record", t);
+	  }
+	else if (lower (t).find ("connect") != string::npos || lower (t).find ("server") != string::npos)
+	  {
+	    string code = conn_error_code (t, p.node);
+	    add_error (errors, code == "local_server_down" ? "applied" : code == "peer_server_down" ? "active" : "unknown", code, t);
+	  }
+	else if (t.compare (0, 5, "Time:") == 0 || t.find ("previous error") != string::npos)
+	  {
+	    continue;
+	  }
+	else
+	  {
+	    add_error (errors, "unknown", "unknown", t);
+	  }
+      }
+
+    /* the engine computes the apply delay with an empty LSA when the copy log could not be read */
+    if (want_copied && !got["copied_active"] && got["apply_delay"])
+      {
+	v["apply_delay"] = Json::Value (Json::nullValue);
+	got["apply_delay"] = false;
+	add_error (errors, "apply_delay", "apply_delay_dropped", "the copy log could not be read, so the apply delay is not meaningful");
+      }
+
+    int want = 1 + (want_copied ? 2 : 0), have = (got["active"] ? 1 : 0);
+    if (want_copied)
+      {
+	have += (got["applied"] ? 1 : 0) + (got["copied_active"] ? 1 : 0);
+      }
+    v["result"] = r.timed_out ? "timeout" : have == want ? "ok" : have == 0 ? "failed" : "partial";
+    v["errors"] = errors;
+    v["unparsed"] = unparsed;
+    return v;
+#endif
+  }
+
+  /* ------------------------------------------------------------------ the host and its pairs */
+
+  struct host_view
+  {
+    string cubrid, ha_mode, copy_log_base, self;
+    vector<string> dbs, nodes, replicas;
+    hb_info hb;
+  };
+
+  bool load_host (host_view *h, string *why)
+  {
+    h->cubrid = env_or ("CUBRID", "");
+    if (h->cubrid.empty ())
+      {
+	*why = "CUBRID is not set for the manager";
+	return false;
+      }
+    string conf = h->cubrid + "/conf/cubrid.conf", ha = h->cubrid + "/conf/cubrid_ha.conf";
+    h->ha_mode = lower (conf_common (conf, "ha_mode"));
+    if (h->ha_mode == "yes")
+      {
+	h->ha_mode = "on";
+      }
+    if (h->ha_mode != "on" && h->ha_mode != "replica")
+      {
+	*why = "this host is not an HA node (ha_mode is " + (h->ha_mode.empty () ? string ("off") : h->ha_mode) + ")";
+	return false;
+      }
+    h->dbs = split (conf_common (ha, "ha_db_list"), ',');
+    h->nodes = node_names (conf_common (ha, "ha_node_list"));
+    h->replicas = node_names (conf_common (ha, "ha_replica_list"));
+    h->copy_log_base = conf_common (ha, "ha_copy_log_base");
+    if (h->copy_log_base.empty ())
+      {
+	h->copy_log_base = env_or ("CUBRID_DATABASES", h->cubrid + "/databases");
+      }
+    if (h->dbs.empty () || h->nodes.empty ())
+      {
+	*why = "cubrid_ha.conf has no ha_db_list or ha_node_list";
+	return false;
+      }
+    h->hb = read_heartbeat (h->cubrid);
+    h->self = h->hb.current_node.empty () ? host_name () : h->hb.current_node;
+    return true;
+  }
+
+  vector<pair_spec> pairs_of (const host_view &h, const string &db, bool include_replicas, const string &only_node)
+  {
+    vector<pair_spec> out;
+    vector<std::pair<string, string> > peers;	/* node, kind */
+    for (size_t i = 0; i < h.nodes.size (); i++)
+      {
+	if (!same_node (h.nodes[i], h.self))
+	  {
+	    peers.push_back (std::make_pair (h.nodes[i], string ("node")));
+	  }
+      }
+    for (size_t i = 0; i < h.replicas.size (); i++)
+      {
+	if (!same_node (h.replicas[i], h.self) && (include_replicas || !only_node.empty ()))
+	  {
+	    peers.push_back (std::make_pair (h.replicas[i], string ("replica")));
+	  }
+      }
+    for (size_t i = 0; i < peers.size (); i++)
+      {
+	if (!only_node.empty () && !same_node (peers[i].first, only_node))
+	  {
+	    continue;
+	  }
+	pair_spec p;
+	p.db = db;
+	p.node = peers[i].first;
+	p.kind = peers[i].second;
+	std::map<string, string>::const_iterator ns = h.hb.node_state.find (lower (p.node));
+	p.node_state = ns == h.hb.node_state.end () ? "" : ns->second;
+	p.applies = (p.node_state == "master");
+	if (p.kind == "node")
+	  {
+	    /* the folder the engine uses: from the heartbeat list when its copylogdb runs, else <base>/<db>_<node> */
+	    p.copy_log_path = h.copy_log_base + "/" + db + "_" + p.node;
+	    for (size_t k = 0; k < h.hb.copylog.size (); k++)
+	      {
+		const hb_proc &c = h.hb.copylog[k];
+		if (c.db == db && same_node (c.node, p.node))
+		  {
+		    p.copylog = c;
+		    p.has_copylog = true;
+		    p.copy_log_path = c.path;
+		  }
+	      }
+	    for (size_t k = 0; k < h.hb.applylog.size (); k++)
+	      {
+		const hb_proc &a = h.hb.applylog[k];
+		if (a.db == db && a.path == p.copy_log_path)
+		  {
+		    p.applylog = a;
+		    p.has_applylog = true;
+		  }
+	      }
+	  }
+	out.push_back (p);
+      }
+    return out;
+  }
+
+  Json::Value host_json (const host_view &h)
+  {
+    Json::Value v;
+    v["current_node"] = h.self;
+    v["current_node_state"] = h.hb.current_state.empty () ? Json::Value (Json::nullValue) : Json::Value (h.hb.current_state);
+    v["ha_mode"] = h.ha_mode;
+    v["heartbeat"] = h.hb.ok ? "running" : "stopped";
+    v["copy_log_base"] = h.copy_log_base;
+    return v;
+  }
+
+  /* run the pairs, PARALLEL at a time, within TOTAL_LIMIT_MS (pairs not started by then: not_run) */
+  vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw)
+  {
+    vector<Json::Value> res (pairs.size ());
+    std::atomic<size_t> next (0);
+    long long t0 = now_ms ();
+    auto work = [&] ()
+    {
+      for (;;)
+	{
+	  size_t i = next++;
+	  if (i >= pairs.size ())
+	    {
+	      return;
+	    }
+	  long long left = TOTAL_LIMIT_MS - (now_ms () - t0);
+	  if (left < 1000)
+	    {
+	      Json::Value v;
+	      v["node"] = pairs[i].node;
+	      v["kind"] = pairs[i].kind;
+	      v["result"] = "not_run";
+	      Json::Value errors (Json::arrayValue);
+	      add_error (errors, "all", "not_run", "not started: the request's time limit was reached");
+	      v["errors"] = errors;
+	      res[i] = v;
+	      continue;
+	    }
+	  res[i] = run_pair (cubrid, pairs[i], (int) (left < PAIR_LIMIT_MS ? left : PAIR_LIMIT_MS), raw);
+	}
+    };
+    vector<std::thread> threads;
+    int n = (int) (pairs.size () < (size_t) PARALLEL ? pairs.size () : PARALLEL);
+    for (int i = 0; i < n; i++)
+      {
+	threads.push_back (std::thread (work));
+      }
+    for (size_t i = 0; i < threads.size (); i++)
+      {
+	threads[i].join ();
+      }
+    return res;
+  }
+
+  int fail_resp (Json::Value &response, const string &note)
+  {
+    return build_server_header (response, ERR_WITH_MSG, note.c_str ());
+  }
+
+  bool yes (const Json::Value &request, const char *key, bool def)
+  {
+    if (!request.isMember (key) || !request[key].isString ())
+      {
+	return def;
+      }
+    string v = lower (request[key].asString ());
+    return v == "yes" || v == "y" || v == "true" || v == "1";
+  }
+}
+
+/* ha_applyinfo_all: dblist (optional, comma list), include_replica_peers (no), raw (yes) */
+int
+ext_ha_applyinfo_all (Json::Value &request, Json::Value &response)
+{
+#if defined(WINDOWS)
+  return fail_resp (response, "HA is not supported on this platform");
+#else
+  long long t0 = now_ms ();
+  host_view h;
+  string why;
+  if (!load_host (&h, &why))
+    {
+      return fail_resp (response, why);
+    }
+  vector<string> dbs = h.dbs;
+  if (request.isMember ("dblist") && request["dblist"].isString () && !trim (request["dblist"].asString ()).empty ())
+    {
+      vector<string> want = split (request["dblist"].asString (), ',');
+      dbs.clear ();
+      for (size_t i = 0; i < want.size (); i++)
+	{
+	  bool ha = false;
+	  for (size_t k = 0; k < h.dbs.size (); k++)
+	    {
+	      ha = ha || h.dbs[k] == want[i];
+	    }
+	  if (!valid_db_name (want[i]) || !ha)
+	    {
+	      return fail_resp (response, "not an HA database of this host: " + want[i]);
+	    }
+	  dbs.push_back (want[i]);
+	}
+    }
+  bool reps = yes (request, "include_replica_peers", false), raw = yes (request, "raw", true);
+  vector<pair_spec> all;
+  vector<size_t> owner;
+  for (size_t i = 0; i < dbs.size (); i++)
+    {
+      vector<pair_spec> ps = pairs_of (h, dbs[i], reps, "");
+      for (size_t k = 0; k < ps.size (); k++)
+	{
+	  all.push_back (ps[k]);
+	  owner.push_back (i);
+	}
+    }
+  response["collected_at"] = std::to_string ((long long) time (NULL));
+  vector<Json::Value> res = run_pairs (h.cubrid, all, raw);
+  Json::Value dbv (Json::arrayValue);
+  for (size_t i = 0; i < dbs.size (); i++)
+    {
+      Json::Value d;
+      d["dbname"] = dbs[i];
+      std::map<string, string>::const_iterator s = h.hb.server_state.find (dbs[i]);
+      d["server_state"] = s == h.hb.server_state.end () ? Json::Value (Json::nullValue) : Json::Value (s->second);
+      Json::Value peers (Json::arrayValue);
+      for (size_t k = 0; k < all.size (); k++)
+	{
+	  if (owner[k] == i)
+	    {
+	      peers.append (res[k]);
+	    }
+	}
+      d["peers"] = peers;
+      dbv.append (d);
+    }
+  response["host"] = host_json (h);
+  response["databases"] = dbv;
+  response["elapsed_ms"] = (int) (now_ms () - t0);
+  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
+#endif
+}
+
+/* ha_applyinfo: dbname, node (required), raw (yes) */
+int
+ext_ha_applyinfo (Json::Value &request, Json::Value &response)
+{
+#if defined(WINDOWS)
+  return fail_resp (response, "HA is not supported on this platform");
+#else
+  long long t0 = now_ms ();
+  string db = request.isMember ("dbname") && request["dbname"].isString () ? request["dbname"].asString () : "";
+  string node = request.isMember ("node") && request["node"].isString () ? request["node"].asString () : "";
+  if (!valid_db_name (db))
+    {
+      return fail_resp (response, "Parameter(dbname) missing or invalid in the request");
+    }
+  if (node.empty ())
+    {
+      return fail_resp (response, "Parameter(node) missing in the request");
+    }
+  host_view h;
+  string why;
+  if (!load_host (&h, &why))
+    {
+      return fail_resp (response, why);
+    }
+  bool ha = false;
+  for (size_t k = 0; k < h.dbs.size (); k++)
+    {
+      ha = ha || h.dbs[k] == db;
+    }
+  if (!ha)
+    {
+      return fail_resp (response, "not an HA database of this host: " + db);
+    }
+  vector<pair_spec> ps = pairs_of (h, db, true, node);
+  if (ps.empty ())
+    {
+      return fail_resp (response, "not another node of this host's HA lists: " + node);
+    }
+  response["collected_at"] = std::to_string ((long long) time (NULL));
+  Json::Value v = run_pair (h.cubrid, ps[0], PAIR_LIMIT_MS, yes (request, "raw", true));
+  Json::Value::Members keys = v.getMemberNames ();
+  for (size_t i = 0; i < keys.size (); i++)
+    {
+      response[keys[i]] = v[keys[i]];
+    }
+  response["dbname"] = db;
+  std::map<string, string>::const_iterator s = h.hb.server_state.find (db);
+  response["server_state"] = s == h.hb.server_state.end () ? Json::Value (Json::nullValue) : Json::Value (s->second);
+  response["host"] = host_json (h);
+  response["elapsed_ms"] = (int) (now_ms () - t0);
+  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
+#endif
+}
+
+/*
+ * gethaapplyinfo: copylogpath, remotehostname, dbname -> the 8 old values (strings). The new runner and parser:
+ * sections that came out are returned even when another one failed; a time limit; the engine's messages.
+ */
+int
+ha_applyinfo_legacy (Json::Value &request, Json::Value &response)
+{
+#if defined(WINDOWS)
+  return fail_resp (response, "HA is not supported on this platform");
+#else
+  const char *keys[] = { "copylogpath", "remotehostname", "dbname" };
+  for (size_t i = 0; i < 3; i++)
+    {
+      if (!request.isMember (keys[i]) || !request[keys[i]].isString ())
+	{
+	  return build_server_header (response, ERR_PARAM_MISSING,
+				      (string ("Parameter(") + keys[i] + ") missing in the request").c_str ());
+	}
+    }
+  char err[DBMT_ERROR_MSG_SIZE] = { 0 };
+  pair_spec p;
+  p.copy_log_path = request["copylogpath"].asString ();
+  p.node = request["remotehostname"].asString ();
+  p.db = request["dbname"].asString ();
+  p.kind = "node";
+  if (!is_authorized_filename (p.copy_log_path.c_str (), FOR_READ, err))
+    {
+      return build_server_header (response, ERR_FILE_OPEN_FAIL, err);
+    }
+  if (!valid_db_name (p.db) || p.node.empty () || p.node[0] == '-')
+    {
+      return fail_resp (response, "invalid dbname or remotehostname");
+    }
+  string cubrid = env_or ("CUBRID", "");
+  Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, false);
+  string res = v["result"].asString ();
+  if (res == "timeout" || res == "failed")
+    {
+      string msg = "applyinfo " + res;
+      if (v["errors"].size () > 0)
+	{
+	  msg += ": " + v["errors"][0u]["message"].asString ();
+	}
+      return fail_resp (response, msg);
+    }
+  /* the old values: strings, "" when the section did not come out */
+  Json::Value &cd = v["copy_delay"], &ad = v["apply_delay"];
+  response["copyinglog_count"] = cd.isObject () ? cd["delayed_log_page_count"].asString () : "";
+  response["copyinglog_estimated_time"] = (cd.isObject () && cd["estimated_delay_sec"].isInt ())
+					  ? std::to_string (cd["estimated_delay_sec"].asInt ()) : "";
+  response["applyinglog_count"] = ad.isObject () ? ad["delayed_log_page_count"].asString () : "";
+  response["applyinglog_estimated_time"] = (ad.isObject () && ad["estimated_delay_sec"].isInt ())
+      ? std::to_string (ad["estimated_delay_sec"].asInt ()) : "";
+  const char *src[] = { "copied_active", "active" };
+  const char *dst[] = { "copied_active_eof_lsa", "active_eof_lsa" };
+  for (size_t i = 0; i < 2; i++)
+    {
+      Json::Value lsa;
+      string s = v[src[i]].isObject () && v[src[i]]["eof_lsa"].isString () ? v[src[i]]["eof_lsa"].asString () : "";
+      size_t bar = s.find ('|');
+      lsa["pageid"] = bar == string::npos ? "" : s.substr (0, bar);
+      lsa["offset"] = bar == string::npos ? "" : s.substr (bar + 1);
+      response[dst[i]] = lsa;
+    }
+  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
+#endif
+}
