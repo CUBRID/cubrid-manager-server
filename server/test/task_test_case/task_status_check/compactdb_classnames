@@ -1,0 +1,5 @@
+{"task":"compactdb",
+"token":"",
+"dbname":"compactdbtest",
+"verbose":"n",
+"class-names":["_db_class", "_db_user"]}

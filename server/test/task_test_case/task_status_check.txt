@@ -132,6 +132,12 @@ createdb_for_compactdb
 sleep 10
 compactdb
 sleep 10
+// target classes given by "class-names" or "input-class-file". The two keys
+// cannot be given together, and an input-class-file that does not exist fails.
+compactdb_classnames,success
+sleep 10
+compactdb_both_keys,failure
+compactdb_inputclassfile_nofile,failure
 deletedb_for_compactdb
 sleep 10
 

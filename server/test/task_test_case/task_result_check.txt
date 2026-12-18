@@ -97,6 +97,11 @@ restoredb
 // compactdb runs against a database of its own: create it, compact it, drop it.
 createdb_for_compactdb
 compactdb
+// target classes given by "class-names" or "input-class-file". The two keys
+// cannot be given together, and an input-class-file that does not exist fails.
+compactdb_classnames,success
+compactdb_both_keys,failure
+compactdb_inputclassfile_nofile,failure
 deletedb_for_compactdb
 
 copydb
