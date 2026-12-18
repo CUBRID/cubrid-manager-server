@@ -432,6 +432,46 @@ test_printable (void)
 }
 
 static void
+test_html_escape (void)
+{
+  check (smtp_html_escape ("ERROR: table t1 not found") == "ERROR: table t1 not found", "plain text is kept");
+  check (smtp_html_escape ("") == "", "empty text");
+  check (smtp_html_escape ("<script>alert(1)</script>") == "&lt;script&gt;alert(1)&lt;/script&gt;",
+	 "a tag is escaped");
+  check (smtp_html_escape ("a & b") == "a &amp; b", "'&' is escaped");
+  check (smtp_html_escape ("&lt;") == "&amp;lt;", "a character reference is escaped again, not kept");
+  check (smtp_html_escape ("http://h/\" onmouseover=\"x") == "http://h/&quot; onmouseover=&quot;x",
+	 "'\"' is escaped");
+  check (smtp_html_escape ("it's") == "it&#39;s", "'\\'' is escaped");
+  check (smtp_html_escape ("\xed\x95\x9c\xea\xb8\x80 <b>") == "\xed\x95\x9c\xea\xb8\x80 &lt;b&gt;", "UTF-8 is kept");
+  check (smtp_html_escape (std::string ("a\0<", 3)) == std::string ("a\0&lt;", 6), "NUL is kept, the rest escaped");
+}
+
+static void
+test_http_url (void)
+{
+  const char *valid[] =
+  {
+    "http://localhost:8001", "https://cms.example.com/x?a=1&b=2", "HTTP://HOST", "Https://h", "http://h/\"x"
+  };
+  const char *invalid[] =
+  {
+    "", "http://", "https://", "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,x", "ftp://h",
+    "//h", "/path", "localhost:8001", " http://h", "http:/h", "httpx://h"
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof (valid) / sizeof (valid[0]); ++i)
+    {
+      check (smtp_is_http_url (valid[i]), std::string ("an http URL: '") + valid[i] + "'");
+    }
+  for (i = 0; i < sizeof (invalid) / sizeof (invalid[0]); ++i)
+    {
+      check (!smtp_is_http_url (invalid[i]), std::string ("not an http URL: '") + invalid[i] + "'");
+    }
+}
+
+static void
 test_server_address (void)
 {
   struct
@@ -945,6 +985,8 @@ main (void)
   test_base64 ();
   test_mailbox ();
   test_printable ();
+  test_html_escape ();
+  test_http_url ();
   test_server_address ();
   test_message ();
   test_invalid_argument ();

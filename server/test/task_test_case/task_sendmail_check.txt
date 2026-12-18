@@ -50,21 +50,46 @@ sendmail_unset,failure
 cm_conf smtp_server=bad!host:25251
 sendmail_unset,failure
 
-// automail, the only mail of release builds: through smtp_server of
-// mail_config in autojobs.conf, host[:port] (25 without a port). Only debug
-// builds take a port other than 25, so the requests that send to a fake
-// server run only against debug builds ("test_build"), and
-// automail_release_port checks that setautojobconf of a release build
-// refuses the port. The
-// last case leaves mail_config off and mail_report empty.
+// automail (CBRD-28492): through smtp_server of cm.conf only, in both builds.
+// smtp_server of mail_config is not stored, not returned and never used: the
+// cases put one there that points elsewhere.
+//
+// not set: every mail of the run fails without connecting
+cm_conf smtp_server
+automail_unset,success
+// smtp_server of mail_config left in autojobs.conf by an older version, which
+// setautojobconf no longer stores, so it is written into the file directly:
+// not used either, and not returned
+automail_legacy_prepare,success
+autojobs_conf mail_config.smtp_server=127.0.0.1:25251
+automail_legacy_unset,success
+
+// set: sent through it, whatever mail_config says
+cm_conf smtp_server=127.0.0.1:25251
 automail_sent,success
-automail_auth_login,success
-automail_failed,success
-automail_release_port,success
-// setautojobconf refuses a smtp_server automail could not use, and keeps
-// the stored one; an empty one is taken
+automail_server_ignored,success
+automail_legacy_prepare,success
+autojobs_conf mail_config.smtp_server=127.0.0.1:25252
+automail_legacy_server,success
+// setautojobconf takes any smtp_server of mail_config and drops it
 automail_config_check,success
+// the stored password is kept only for the same username
+automail_password,success
+// the values put into the HTML body are escaped; url_prefix is a link only
+// when it is an http or https URL
+automail_escape,success
+cm_conf smtp_server=localhost:25251
+automail_auth_login,success
+
+// every kind of failure has the same answer; the reason is only in the log
+cm_conf smtp_server=127.0.0.1:25252
+automail_rejected,success
+cm_conf smtp_server=127.0.0.1:25254
+automail_refused,success
+// the last case leaves mail_config off and mail_report empty
 automail_off,success
 
-// leave cm.conf as it was
+// leave cm.conf and autojobs.conf as they were (automail_off already saved
+// mail_config without smtp_server)
+autojobs_conf mail_config.smtp_server
 cm_conf smtp_server
