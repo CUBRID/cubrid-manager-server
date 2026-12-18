@@ -462,6 +462,7 @@ static int create_input_class_file (nvplist *req, const char *filename, char *_d
 static T_TARGET_CLASS_FILE prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
 						      char *tmp_class_file, size_t tmp_class_file_size,
 						      const char **class_file, int *err_code, char *_dbmt_error);
+static bool has_invalid_class_name (nvplist *req, char *_dbmt_error);
 
 static char *allowed_env[]=
 {
@@ -5217,24 +5218,71 @@ ts_optimizedb (nvplist *req, nvplist *res, char *_dbmt_error)
   return cm_ts_optimizedb (req, res, _dbmt_error); /* server already running (CS mode): call cm_common libs */
 }
 
+/*
+ * has_invalid_class_name () - check the "class-names" values of req before
+ *   they are written to the file handed to a utility, one class name per
+ *   line. A name with a newline or any other control character would break
+ *   the format of the file, so it is refused here.
+ *
+ *   req (in)   : client request.
+ *   _dbmt_error (out) : error message buffer, set when true is returned.
+ *
+ *   return : true if a value of "class-names" has a control character,
+ *            false otherwise.
+ */
+static bool
+has_invalid_class_name (nvplist *req, char *_dbmt_error)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+  const unsigned char *p;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name == NULL || value == NULL || strcmp (name, "class-names") != 0)
+	{
+	  continue;
+	}
+
+      for (p = (const unsigned char *) value; *p != '\0'; p++)
+	{
+	  if (*p < 0x20 || *p == 0x7f)
+	    {
+	      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+			"A class name in 'class-names' has a newline or a control character");
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
 int
 ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   char dbname_at_hostname[MAXHOSTNAMELEN + DB_NAME_LEN];
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char task_name[TASKNAME_LEN];
-  const char *argv[7];
+  char class_names_file[PATH_MAX];
+  const char *argv[9];
   T_DB_SERVICE_MODE db_mode;
 
   int ha_mode = 0;
   int argc = 0;
   int retval = 0;
+  int class_file_err = ERR_NO_ERROR;
+  const char *class_file = NULL;
+  T_TARGET_CLASS_FILE target_class_file = TARGET_CLASS_FILE_NOT_GIVEN;
 
   char *dbname = NULL;
   char *repair_db = NULL;
 
   dbname_at_hostname[0] = '\0';
   cmd_name[0] = '\0';
+  class_names_file[0] = '\0';
 
   if ((repair_db = nv_get_val (req, "repairdb")) == NULL)
     {
@@ -5277,6 +5325,27 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
       argv[argc++] = "--" CHECK_REPAIR_L;
     }
 
+  if (has_invalid_class_name (req, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  /* once the temporary file of "class-names" is created, it is removed at the end of this function */
+  target_class_file = prepare_target_class_file (req, "checkdb_input_class", TS_CHECKDB,
+		      class_names_file, sizeof (class_names_file),
+		      &class_file, &class_file_err, _dbmt_error);
+  if (target_class_file == TARGET_CLASS_FILE_FAILED || target_class_file == TARGET_CLASS_FILE_EMPTY)
+    {
+      /* "class-names" without any class name is refused, not taken as the whole database */
+      return class_file_err;
+    }
+
+  if (class_file != NULL)
+    {
+      argv[argc++] = "-" CHECK_INPUT_FILE_S;
+      argv[argc++] = class_file;
+    }
+
   if (ha_mode != 0)
     {
       append_host_to_dbname (dbname_at_hostname, dbname,
@@ -5292,6 +5361,11 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   strncpy (task_name, "checkdb", TASKNAME_LEN);
   retval = run_child_with_msg (argv, 1, task_name, NULL, _dbmt_error);
+
+  if (target_class_file == TARGET_CLASS_FILE_CREATED)
+    {
+      unlink (class_names_file);
+    }
 
   return retval;
 }
