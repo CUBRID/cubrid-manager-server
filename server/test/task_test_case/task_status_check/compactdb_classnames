@@ -2,4 +2,4 @@
 "token":"",
 "dbname":"compactdbtest",
 "verbose":"n",
-"class-names":["_db_class", "_db_user"]}
+"class-names":["dba._db_class", "dba._db_user"]}

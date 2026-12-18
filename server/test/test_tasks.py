@@ -1307,6 +1307,9 @@ STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$"
 AUTOJOBS_CONF_LINE = re.compile(r"^autojobs_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
                                 r"\.([A-Za-z_][A-Za-z_0-9]*)"
                                 r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
+# "no_tmp_file <prefix>" checks that no file of $CUBRID/tmp starts with
+# <prefix>, see check_no_tmp_file().
+NO_TMP_FILE_LINE = re.compile(r"^no_tmp_file[ \t]+(\S+)[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1350,6 +1353,10 @@ def do_all_jobs(token):
             jobs = AUTOJOBS_CONF_LINE.match(line)
             if jobs:
                 change_autojobs_conf(jobs.group(1), jobs.group(2), jobs.group(3))
+                continue
+            tmp_file = NO_TMP_FILE_LINE.match(line)
+            if tmp_file:
+                check_no_tmp_file(line, tmp_file.group(1))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -2385,6 +2392,31 @@ def check_statdump_procs(line, dbname, count):
         runtime_vars.pop(key, None)
 
     record(line, LIST_FILE, "statdump_procs",
+           "failure" if note else "success", note, "success")
+
+
+def check_no_tmp_file(line, prefix):
+    """Handle a "no_tmp_file <prefix>" line of the list.
+
+    Passes when no file of $CUBRID/tmp, where the manager writes its temporary
+    files, starts with <prefix>. A task that writes a temporary file of its
+    own (checkdb and compactdb write "class-names" to one) is followed by this
+    line after each way it ends, so that every one of them is seen to remove
+    the file.
+    """
+    require_local_manager("no_tmp_file")
+    tmp_dir = os.path.join(CUBRID, "tmp")
+    try:
+        left = sorted(name for name in os.listdir(tmp_dir)
+                      if name.startswith(prefix))
+        note = ""
+        if left:
+            note = "%d file(s) left in %s: %s" % (len(left), tmp_dir,
+                                                  ", ".join(left))
+    except OSError as e:
+        note = "cannot list %s: %s" % (tmp_dir, e)
+
+    record(line, LIST_FILE, "no_tmp_file",
            "failure" if note else "success", note, "success")
 
 

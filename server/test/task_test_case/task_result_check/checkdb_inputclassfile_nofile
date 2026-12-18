@@ -1,0 +1,5 @@
+{"task":"checkdb",
+"token":"",
+"dbname":"demodb",
+"repairdb":"n",
+"input-class-file":"/nonexistent_dir/checkdb_class_file"}
