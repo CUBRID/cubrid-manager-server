@@ -204,10 +204,12 @@ checkdb_classnames_system,success
 checkdb_inputclassfile,success
 checkdb_classnames_noclass,failure
 no_tmp_file checkdb_input_class
-// refused before cubrid checkdb runs: both keys, no class name, a newline in
-// a class name, an input-class-file that does not exist
+// refused before cubrid checkdb runs: both keys, an empty class name (alone,
+// or first in the list, which used to be taken as no "class-names"), a newline
+// in a class name, an input-class-file that does not exist
 checkdb_both_keys,failure
 checkdb_classnames_empty,failure
+checkdb_classnames_emptyfirst,failure
 checkdb_classnames_newline,failure
 checkdb_inputclassfile_nofile,failure
 no_tmp_file checkdb_input_class

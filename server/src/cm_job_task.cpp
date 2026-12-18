@@ -5224,11 +5224,16 @@ ts_optimizedb (nvplist *req, nvplist *res, char *_dbmt_error)
  *   line. A name with a newline or any other control character would break
  *   the format of the file, so it is refused here.
  *
+ *   An empty name is refused as well. json_to_nv () keeps an empty string
+ *   as a value without a buffer, which nv_get_val () answers as NULL. When
+ *   the first value of "class-names" is empty, the request would look as if
+ *   it had no "class-names", and the whole database would be the target.
+ *
  *   req (in)   : client request.
  *   _dbmt_error (out) : error message buffer, set when true is returned.
  *
- *   return : true if a value of "class-names" has a control character,
- *            false otherwise.
+ *   return : true if a value of "class-names" is empty or has a control
+ *            character, false otherwise.
  */
 static bool
 has_invalid_class_name (nvplist *req, char *_dbmt_error)
@@ -5241,9 +5246,15 @@ has_invalid_class_name (nvplist *req, char *_dbmt_error)
   for (i = 0; i < req->nvplist_leng; i++)
     {
       nv_lookup (req, i, &name, &value);
-      if (name == NULL || value == NULL || strcmp (name, "class-names") != 0)
+      if (name == NULL || strcmp (name, "class-names") != 0)
 	{
 	  continue;
+	}
+
+      if (value == NULL || value[0] == '\0')
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "A class name in 'class-names' is empty");
+	  return true;
 	}
 
       for (p = (const unsigned char *) value; *p != '\0'; p++)

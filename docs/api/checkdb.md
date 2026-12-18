@@ -18,7 +18,7 @@ Permissions required to run this task: one of DBC, DBO
 
 * If neither `input-class-file` nor `class-names` is given, the whole database is checked. An empty list (`"class-names": []`) is the same as not giving the key
 * The classes are handed to `cubrid checkdb` by `-i` (`--input-file`). A class that does not exist fails the task
-* `class-names` without any class name (`"class-names": ""`) fails, and so does a class name with a newline or any other control character
+* An empty class name in `class-names` (`"class-names": ""`, or `""` in the list) fails the task, and so does a class name with a newline or any other control character
 * Since CUBRID 11.2, a class name is given with its owner, such as `public.athlete`. A system class is given with the owner `dba`, such as `dba._db_class`
 * The status of a task running in asynchronous mode can be checked using the 'gettaskstatus' api
 * Only one of these database tasks — addvoldb, backupdb, checkdb, compactdb, copydb, createdb, deletedb, loaddb, optimizedb, renamedb, restoredb, startdb, stopdb, unloaddb — can run against the same `dbname` at a time, whether or not `async` is used; a request is rejected immediately if another one of them is already running on that database
