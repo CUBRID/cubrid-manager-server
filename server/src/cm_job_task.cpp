@@ -463,6 +463,7 @@ static T_TARGET_CLASS_FILE prepare_target_class_file (nvplist *req, const char *
 						      char *tmp_class_file, size_t tmp_class_file_size,
 						      const char **class_file, int *err_code, char *_dbmt_error);
 static bool has_invalid_class_name (nvplist *req, char *_dbmt_error);
+static bool has_request_key (nvplist *req, const char *key);
 
 static char *allowed_env[]=
 {
@@ -5271,6 +5272,36 @@ has_invalid_class_name (nvplist *req, char *_dbmt_error)
   return false;
 }
 
+/*
+ * has_request_key () - check whether req has key, whatever its value.
+ *   nv_get_val () cannot tell a key given with an empty value from a key
+ *   not given: json_to_nv () keeps an empty string as a value without a
+ *   buffer, which nv_get_val () answers as NULL.
+ *
+ *   req (in)   : client request.
+ *   key (in)   : the key to look for.
+ *
+ *   return : true if req has key, false otherwise.
+ */
+static bool
+has_request_key (nvplist *req, const char *key)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name != NULL && strcmp (name, key) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
 int
 ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -5334,6 +5365,18 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
   if (uStringEqual (repair_db, "y"))
     {
       argv[argc++] = "--" CHECK_REPAIR_L;
+    }
+
+  /*
+   * a file of the client on the CMS host is not taken: cubrid checkdb prints
+   * what it cannot take as a class name, and the response would carry a part
+   * of any file the CMS can read. "class-names" is written to a file of CMS.
+   */
+  if (has_request_key (req, "input-class-file"))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"checkdb does not take 'input-class-file'. Give the classes by 'class-names'");
+      return ERR_WITH_MSG;
     }
 
   if (has_invalid_class_name (req, _dbmt_error))

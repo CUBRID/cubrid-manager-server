@@ -254,22 +254,19 @@ sleep 10
 no_tmp_file checkdb_input_class
 checkdb_classnames_system,success
 sleep 10
-checkdb_inputclassfile,success
-sleep 10
 checkdb_classnames_noclass,failure
 sleep 10
 no_tmp_file checkdb_input_class
 // followed with gettaskstatus until the job ends, see checkdb_async
 checkdb_classnames_async
 no_tmp_file checkdb_input_class
-// refused before cubrid checkdb runs: both keys, an empty class name (alone,
-// or first in the list, which used to be taken as no "class-names"), a newline
-// in a class name, an input-class-file that does not exist
-checkdb_both_keys,failure
+// refused before cubrid checkdb runs: "input-class-file", even of a file that
+// exists, an empty class name (alone, or first in the list, which used to be
+// taken as no "class-names"), a newline in a class name
+checkdb_inputclassfile,failure
 checkdb_classnames_empty,failure
 checkdb_classnames_emptyfirst,failure
 checkdb_classnames_newline,failure
-checkdb_inputclassfile_nofile,failure
 no_tmp_file checkdb_input_class
 // gettriggerinfo moved up next to addtrigger, see above
 // optimizedb  # removed: duplicate of the earlier optimizedb; alatestdb is already deleted here
