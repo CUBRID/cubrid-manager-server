@@ -13316,21 +13316,61 @@ error_return:
   return retval;
 }
 
+/*
+ * ts_get_envvar_by_name () - returns the value of each "envvar" of the
+ *   request. Every name is checked before any value is added, so a request
+ *   with no "envvar" (ERR_PARAM_MISSING), or with a name that is empty or
+ *   not queryable (is_queryable_env_var ()), fails with no value in the
+ *   response. A queryable variable that is not set is returned as an empty
+ *   string.
+ */
 int
 ts_get_envvar_by_name (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   int i;
+  int envvar_count = 0;
   char *n, *v;
 
   for (i = 0; i < req->nvplist_leng; i++)
     {
       nv_lookup (req, i, &n, &v);
-      if ((n != NULL) && (strcmp (n, "envvar") == 0))
+      if ((n == NULL) || (strcmp (n, "envvar") != 0))
 	{
-	  char *envvar_t = getenv (v);
-
-	  nv_add_nvp (res, v, (envvar_t == NULL ? "" : envvar_t));
+	  continue;
 	}
+
+      if (v == NULL || v[0] == '\0')
+	{
+	  strcpy_limit (_dbmt_error, "envvar is empty", DBMT_ERROR_MSG_SIZE);
+	  return ERR_WITH_MSG;
+	}
+
+      if (!is_queryable_env_var (v))
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "this environment variable is not permitted: %s", v);
+	  return ERR_WITH_MSG;
+	}
+
+      envvar_count++;
+    }
+
+  if (envvar_count == 0)
+    {
+      strcpy_limit (_dbmt_error, "envvar", DBMT_ERROR_MSG_SIZE);
+      return ERR_PARAM_MISSING;
+    }
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &n, &v);
+      if ((n == NULL) || (strcmp (n, "envvar") != 0))
+	{
+	  continue;
+	}
+
+      char *envvar_t = getenv (v);
+
+      nv_add_nvp (res, v, (envvar_t == NULL ? "" : envvar_t));
     }
 
   return ERR_NO_ERROR;

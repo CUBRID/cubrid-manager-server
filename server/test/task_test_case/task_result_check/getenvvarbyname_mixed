@@ -1,0 +1,5 @@
+{"task":"getenvvarbyname",
+"token":"",
+"envvar":["CUBRID","PATH"],
+"test_note":"this environment variable is not permitted: PATH",
+"test_no_key":"CUBRID"}

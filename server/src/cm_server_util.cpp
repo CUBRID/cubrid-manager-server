@@ -244,6 +244,22 @@ namespace
 
     return kAllowed;
   }
+
+  /*
+   * queryable_env_var_names () - the environment variables getenvvarbyname
+   *   returns. Kept apart from every other list of environment variables,
+   *   so that widening one does not open the other.
+   */
+  const std::unordered_set <std::string> &queryable_env_var_names ()
+  {
+    static const std::unordered_set <std::string> kQueryable =
+    {
+      "CUBRID",
+      "CUBRID_DATABASES",
+    };
+
+    return kQueryable;
+  }
 }
 
 static T_FSERVER_TASK_INFO task_info[] =
@@ -394,7 +410,7 @@ static T_FSERVER_TASK_INFO task_info[] =
     "getfolderswithkeyword", TS_GET_FOLDERS_WITH_KEYWORD, 0,DEF_TASK_FUNC (ts_get_folders_with_keyword),
     FSVR_SA_CS, AU_ANY
   },
-  {"getenvvarbyname", TS_GET_ENVVAR_BY_NAME, 0, DEF_TASK_FUNC (ts_get_envvar_by_name), FSVR_SA_CS, AU_ANY},
+  {"getenvvarbyname", TS_GET_ENVVAR_BY_NAME, 0, DEF_TASK_FUNC (ts_get_envvar_by_name), FSVR_SA_CS, AU_ADMIN},
   {"errortrace", TS_ERROR_TRACE, 0, DEF_TASK_FUNC (ts_error_trace), FSVR_SA_CS, AU_ANY},
   {"login", TS_LOGIN, 0, DEF_TASK_FUNC (ts_login), FSVR_SA_CS, AU_ANY},
   {"logout", TS_LOGOUT, 0, DEF_TASK_FUNC (ts_logout), FSVR_SA_CS, AU_ANY},
@@ -448,9 +464,6 @@ static int get_short_filename (char *ret_name, int ret_name_len,
 			       char *short_filename);
 static bool delete_directory (const std::string &path);
 bool attempt_to_access_parent_dir (const char *path);
-
-const std::string ALLOWED_ENV_VARS[] = {"CUBRID", "CUBRID_DATABASES"};
-const size_t ALLOWED_ENV_VARS_COUNT = sizeof (ALLOWED_ENV_VARS) / sizeof (ALLOWED_ENV_VARS[0]);
 
 /*
  * We allow $CUBRID on Linux and %CUBRID% on Windows.
@@ -4966,19 +4979,6 @@ isValidEnvChar (char c)
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c == '_');
 }
 
-bool
-isEnvVarAllowed (const std::string &var_name)
-{
-  for (size_t i = 0; i < ALLOWED_ENV_VARS_COUNT; ++i)
-    {
-      if (ALLOWED_ENV_VARS[i] == var_name)
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-
 /*
  * has_stream_name () - Windows: a ':' anywhere but after the drive letter
  *   names an NTFS alternate data stream (cm.pass:x, cm.pass::$DATA), another
@@ -6129,6 +6129,24 @@ is_allowed_script_env (const std::string &name)
   const auto &allowed = allowed_script_env_names ();
 
   return allowed.find (name) != allowed.end ();
+}
+
+/*
+ * is_queryable_env_var () - whether getenvvarbyname may return the
+ *   environment variable 'name'. Only the names of
+ *   queryable_env_var_names () are; an empty name never is.
+ */
+bool
+is_queryable_env_var (const std::string &name)
+{
+  if (name.empty ())
+    {
+      return false;
+    }
+
+  const auto &queryable = queryable_env_var_names ();
+
+  return queryable.find (name) != queryable.end ();
 }
 
 std::string

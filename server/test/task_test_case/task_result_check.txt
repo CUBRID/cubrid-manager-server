@@ -308,6 +308,14 @@ killprocess
 //broker_setparam
 
 getenvvarbyname
+getenvvarbyname_databases
+getenvvarbyname_notallowed,failure
+// one name not in the list fails the whole request: no value of the others
+getenvvarbyname_mixed,failure
+getenvvarbyname_empty,failure
+// no "envvar" at all (left out, or an empty array) is a missing parameter
+getenvvarbyname_noname,failure
+getenvvarbyname_emptyarray,failure
 copyfolder
 deletefolder
 
