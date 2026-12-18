@@ -87,6 +87,8 @@ typedef struct
 T_SMTP_SEND_RESULT smtp_send_mail (const T_SMTP_SERVER &server, const T_SMTP_MAIL &mail, std::string &detail);
 const char *smtp_send_result_name (T_SMTP_SEND_RESULT result);
 std::string smtp_printable (const std::string &text);
+std::string smtp_html_escape (const std::string &text);
+bool smtp_is_http_url (const std::string &url);
 T_SMTP_ADDRESS_PARSE smtp_parse_server_address (const std::string &text, std::string &host, unsigned short &port);
 const char *smtp_address_parse_name (T_SMTP_ADDRESS_PARSE result);
 

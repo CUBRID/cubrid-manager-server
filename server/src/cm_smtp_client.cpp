@@ -53,6 +53,7 @@
 #include <errno.h>
 #endif
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -252,6 +253,80 @@ smtp_printable (const std::string &text)
       out += "...";
     }
   return out;
+}
+
+/*
+ * smtp_html_escape () - text made safe for the body of an HTML mail, as
+ *   element content or as a quoted attribute value: '&', '<', '>', '"'
+ *   and '\'' become character references. Everything else, UTF-8
+ *   included, is kept as it is.
+ */
+std::string
+smtp_html_escape (const std::string &text)
+{
+  std::string out;
+  size_t i;
+
+  out.reserve (text.size ());
+  for (i = 0; i < text.size (); ++i)
+    {
+      switch (text[i])
+	{
+	case '&':
+	  out += "&amp;";
+	  break;
+	case '<':
+	  out += "&lt;";
+	  break;
+	case '>':
+	  out += "&gt;";
+	  break;
+	case '"':
+	  out += "&quot;";
+	  break;
+	case '\'':
+	  out += "&#39;";
+	  break;
+	default:
+	  out += text[i];
+	  break;
+	}
+    }
+  return out;
+}
+
+/*
+ * smtp_is_http_url () - whether url can be the target of a link in an HTML
+ *   mail: it starts with "http://" or "https://", in any case, and has
+ *   something after it. Any other scheme ("javascript:", "data:", ...) or
+ *   a relative reference is not taken.
+ */
+bool
+smtp_is_http_url (const std::string &url)
+{
+  static const char *schemes[] = { "http://", "https://" };
+  size_t i, j, length;
+
+  for (i = 0; i < sizeof (schemes) / sizeof (schemes[0]); ++i)
+    {
+      length = strlen (schemes[i]);
+      if (url.size () <= length)
+	{
+	  continue;
+	}
+      for (j = 0; j < length; ++j)
+	{
+	  if (tolower ((unsigned char) url[j]) != schemes[i][j])
+	    {
+	      break;
+	    }
+	}
+      if (j == length)
+	{
+	  return true;
+	}
+    }
+  return false;
 }
 
 /*

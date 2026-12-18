@@ -3,14 +3,14 @@
 > **Debug builds only.** Release builds do not offer this task and answer
 > `Undefined request - sendmail`: a request that sends a mail of its own to any receiver through
 > the SMTP server of CMS could send mail in the name of others, through a relay that trusts the
-> CMS host. `smtp_server` in `cm.conf` is ignored by release builds. The automatic mail report
-> (`automail`) is not affected.
+> CMS host. The automatic mail report (`automail`) is in both builds and sends through the same
+> `smtp_server` of `cm.conf`.
 
 Send one mail through the SMTP server set by `smtp_server` in `cm.conf`, for example to check the
 mail settings, and answer only whether it was sent.
 
 - The server is always the one of `smtp_server` in `cm.conf` (see
-  [SMTP server of sendmail](README.md#smtp-server-of-sendmail)); there is no default. When it is
+  [SMTP server](README.md#smtp-server)); there is no default. When it is
   not set, or was not valid at startup, the task fails with
   `smtp_server is not configured in cm.conf.` without connecting anywhere. `smtp_server` of the
   request is ignored.

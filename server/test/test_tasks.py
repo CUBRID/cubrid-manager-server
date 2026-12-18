@@ -520,6 +520,11 @@ helper_procs = []
 #                                  "X-Fake-Auth: <user>:<password>" when it
 #                                  logged in (removed before sending). Only
 #                                  in task_sendmail_check
+#   "test_smtp_mail_no_text": ["<text>", ...]
+#                                  as "test_smtp_mail", but none of the mails
+#                                  may hold any of the texts: checks that a
+#                                  value went into the mail escaped, or not
+#                                  at all. Only in task_sendmail_check
 #   "test_build": "debug"|"release"
 #                                  send the request only to a manager server
 #                                  of that build; with the other it is not
@@ -927,11 +932,12 @@ def follow_job(name, data, token):
 
 
 def smtp_connection_mismatch(expected, before, mail_texts=None,
-                             mails_before=0):
+                             mails_before=0, mail_no_texts=None):
     """What is wrong with what the fake SMTP servers got, or None.
 
-    `expected` is the "test_smtp_connections" of the request and
-    `mail_texts` its "test_smtp_mail" (None: not checked); `before` and
+    `expected` is the "test_smtp_connections" of the request,
+    `mail_texts` its "test_smtp_mail" and `mail_no_texts` its
+    "test_smtp_mail_no_text" (None: not checked); `before` and
     `mails_before` are the counts when the request was sent.
     """
     if expected is not None:
@@ -946,13 +952,21 @@ def smtp_connection_mismatch(expected, before, mail_texts=None,
             for text in mail_texts:
                 if text not in mail:
                     return "a mail without %r" % text
+    if mail_no_texts is not None:
+        mails = fake_smtp.mails()[mails_before:]
+        if not mails:
+            return "the fake SMTP server took no mail"
+        for mail in mails:
+            for text in mail_no_texts:
+                if text in mail:
+                    return "a mail with %r" % text
     return None
 
 
 def send_one(name, req, token, expected="success", casefile="",
              must_be_sync=False, note_text=None, no_text=None, no_key=None,
              values=None, source_ip=None, file_modes=None,
-             smtp_connections=None, smtp_mail=None):
+             smtp_connections=None, smtp_mail=None, smtp_mail_no_text=None):
     req["token"] = token
     task = req.get("task", name)
     started = time.time()
@@ -1006,7 +1020,8 @@ def send_one(name, req, token, expected="success", casefile="",
                                  smtp_connection_mismatch(smtp_connections,
                                                           smtp_before,
                                                           smtp_mail,
-                                                          smtp_mails_before)),
+                                                          smtp_mails_before,
+                                                          smtp_mail_no_text)),
                    data.get("note", ""), expected, body,
                    quiet=(file_check or strict_timeout))
             flag_timeout_fallback(name, uuid, started)
@@ -1019,7 +1034,8 @@ def send_one(name, req, token, expected="success", casefile="",
                          no_key, values, file_modes,
                          smtp_connection_mismatch(smtp_connections,
                                                   smtp_before, smtp_mail,
-                                                  smtp_mails_before)),
+                                                  smtp_mails_before,
+                                                  smtp_mail_no_text)),
            data.get("note", ""), expected, body, quiet=file_check)
     return data
 
@@ -1093,17 +1109,20 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_smtp = req.pop("test_smtp_connections", None)
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
+        req_smtp_mail_no_text = req.pop("test_smtp_mail_no_text", None)
         req_build = req.pop("test_build", None)
         if req_build not in (None, "debug", "release"):
             print("\033[31m%s: \"test_build\" must be \"debug\" or "
                   "\"release\".\033[0m" % taskfile)
             sys.exit(1)
-        if req_smtp_mail is not None and (
-                not isinstance(req_smtp_mail, list)
-                or not all(isinstance(t, str) for t in req_smtp_mail)):
-            print("\033[31m%s: \"test_smtp_mail\" must be a list of texts."
-                  "\033[0m" % taskfile)
-            sys.exit(1)
+        for key, texts in (("test_smtp_mail", req_smtp_mail),
+                           ("test_smtp_mail_no_text", req_smtp_mail_no_text)):
+            if texts is not None and (
+                    not isinstance(texts, list)
+                    or not all(isinstance(t, str) for t in texts)):
+                print("\033[31m%s: \"%s\" must be a list of texts."
+                      "\033[0m" % (taskfile, key))
+                sys.exit(1)
         if req_smtp is not None and (isinstance(req_smtp, bool)
                                      or not isinstance(req_smtp, int)
                                      or req_smtp < 0):
@@ -1115,7 +1134,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
             req_expected = "failure"
             req_note = "Undefined request - %s" % req.get("task")
             req_no_text = req_no_key = req_values = req_file_modes = None
-            req_smtp = req_smtp_mail = None
+            req_smtp = req_smtp_mail = req_smtp_mail_no_text = None
             undefined_in_release = True
         label = ("%s[%d]" % (name, index)) if isinstance(request, list) else name
         if req_build is not None and \
@@ -1134,7 +1153,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
-                        req_smtp_mail)
+                        req_smtp_mail, req_smtp_mail_no_text)
         if (req.get("task") == "login" and data.get("status") == "success"
                 and data.get("token")):
             case_tokens.append(data["token"])
@@ -1281,7 +1300,13 @@ CM_CONF_LINE = re.compile(r"^cm_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
 CM_RESTART_LINE = re.compile(r"^cm_restart[ \t]*$")
 # "statdump_procs <db> <count>" checks the statdump processes of <db> on this
 # host, see check_statdump_procs().
+# "autojobs_conf <service>.<key>=<value>" writes a string member into
+# $CUBRID/conf/autojobs.conf directly, "autojobs_conf <service>.<key>"
+# removes it; see change_autojobs_conf().
 STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$")
+AUTOJOBS_CONF_LINE = re.compile(r"^autojobs_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
+                                r"\.([A-Za-z_][A-Za-z_0-9]*)"
+                                r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1321,6 +1346,10 @@ def do_all_jobs(token):
             procs = STATDUMP_PROCS_LINE.match(line)
             if procs:
                 check_statdump_procs(line, procs.group(1), int(procs.group(2)))
+                continue
+            jobs = AUTOJOBS_CONF_LINE.match(line)
+            if jobs:
+                change_autojobs_conf(jobs.group(1), jobs.group(2), jobs.group(3))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -2040,7 +2069,7 @@ def build_env():
     wait_for_mon_data()
     start_kill_targets()
     if REPORT_BASE == SENDMAIL_SET:
-        # The SMTP servers sendmail is pointed at by "cm_conf smtp_server=..."
+        # The SMTP servers sendmail and automail are pointed at by "cm_conf smtp_server=..."
         # lines; a taken port stops the run (OSError).
         for warning in fake_smtp.start():
             print("\033[33mwarning: %s\033[0m" % warning)
@@ -2209,6 +2238,52 @@ def change_cm_conf(key, value):
     else:
         print("cm.conf: %s=%s" % (key, value))
     return restart_manager("cm_conf")
+
+
+def change_autojobs_conf(service, key, value):
+    """Handle an "autojobs_conf" line of the list: write autojobs.conf directly.
+
+    Sets the string member `key` of the object `service` in
+    $CUBRID/conf/autojobs.conf to `value`, or removes it when value is None,
+    bypassing setautojobconf. That is how a list makes the file of an older
+    version, with a member the current setautojobconf would not store (for
+    example smtp_server of mail_config), and checks that the manager does
+    not use it. The manager reads the file on every request, so no restart
+    is needed. The file is replaced by a rename, as the manager writes it.
+    """
+    require_local_manager("autojobs_conf")
+    path = os.path.join(os.environ["CUBRID"], "conf", "autojobs.conf")
+    root = {}
+    if os.path.isfile(path):
+        with open(path, "r") as f:
+            text = f.read()
+        if text.strip():
+            try:
+                root = json.loads(text)
+            except ValueError:
+                print("\033[31m%s is not JSON; \"autojobs_conf\" cannot change it."
+                      "\033[0m" % path)
+                sys.exit(1)
+    if not isinstance(root, dict):
+        print("\033[31m%s is not a JSON object.\033[0m" % path)
+        sys.exit(1)
+    section = root.get(service)
+    if not isinstance(section, dict):
+        section = {}
+        root[service] = section
+    if value is None:
+        section.pop(key, None)
+        print("autojobs.conf: removed %s.%s" % (service, key))
+    else:
+        section[key] = value
+        print("autojobs.conf: %s.%s=%s" % (service, key, value))
+    partial = path + ".cmstest"
+    with open(partial, "w") as f:
+        json.dump(root, f, indent=2)
+        f.write("\n")
+    if os.path.isfile(path):
+        shutil.copymode(path, partial)
+    os.replace(partial, path)
 
 
 def require_local_manager(directive):

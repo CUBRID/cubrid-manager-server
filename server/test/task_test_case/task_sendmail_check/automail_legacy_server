@@ -1,0 +1,30 @@
+[
+ {
+  "task": "getautojobconf",
+  "token": "",
+  "service": "mail_config",
+  "test_expect": "success",
+  "test_no_key": "jobconf.smtp_server",
+  "test_no_text": "2525"
+ },
+ {
+  "task": "getautojobconf",
+  "token": "",
+  "test_expect": "success",
+  "test_no_key": "jobconf.mail_config.smtp_server",
+  "test_no_text": "2525"
+ },
+ {
+  "task": "automail",
+  "token": "",
+  "test_expect": "success",
+  "test_value": {
+   "response.receiver": "dba@example.com",
+   "response.message": "Mail sent."
+  },
+  "test_smtp_connections": 1,
+  "test_smtp_mail": [
+   "X-Fake-Auth: cmsreport:report-secret-pw"
+  ]
+ }
+]
