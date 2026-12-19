@@ -254,16 +254,24 @@ sleep 10
 no_tmp_file checkdb_input_class
 checkdb_classnames_system,success
 sleep 10
+// input-class-file under $CUBRID_DATABASES, in allowed_db_dirs by default
+checkdb_inputclassfile,success
+sleep 10
 checkdb_classnames_noclass,failure
 sleep 10
 no_tmp_file checkdb_input_class
 // followed with gettaskstatus until the job ends, see checkdb_async
 checkdb_classnames_async
 no_tmp_file checkdb_input_class
-// refused before cubrid checkdb runs: "input-class-file", even of a file that
-// exists, an empty class name (alone, or first in the list, which used to be
-// taken as no "class-names"), a newline in a class name
-checkdb_inputclassfile,failure
+// refused before cubrid checkdb runs: input-class-file outside allowed_db_dirs
+// though the file is there ($CUBRID/tmp, cm.conf), one that does not exist, an
+// empty one, both keys, an empty class name (alone, or first in the list,
+// which used to be taken as no "class-names"), a newline in a class name
+checkdb_inputclassfile_tmp,failure
+checkdb_inputclassfile_conf,failure
+checkdb_inputclassfile_nofile,failure
+checkdb_inputclassfile_empty,failure
+checkdb_both_keys,failure
 checkdb_classnames_empty,failure
 checkdb_classnames_emptyfirst,failure
 checkdb_classnames_newline,failure

@@ -5368,15 +5368,27 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
     }
 
   /*
-   * a file of the client on the CMS host is not taken: cubrid checkdb prints
-   * what it cannot take as a class name, and the response would carry a part
-   * of any file the CMS can read. "class-names" is written to a file of CMS.
+   * "input-class-file" is a file on the CMS host, handed to cubrid checkdb as
+   * it is. cubrid checkdb prints what it cannot take as a class name, and the
+   * response carries the output, so only a path the DB utility tasks may use
+   * is taken: under allowed_db_dirs of cm.conf (default $CUBRID_DATABASES) or
+   * a directory of the database. An empty value is refused rather than taken
+   * as no "input-class-file".
    */
   if (has_request_key (req, "input-class-file"))
     {
-      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
-		"checkdb does not take 'input-class-file'. Give the classes by 'class-names'");
-      return ERR_WITH_MSG;
+      const char *input_class_file = nv_get_val (req, "input-class-file");
+
+      if (input_class_file == NULL)
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "'input-class-file' is empty");
+	  return ERR_WITH_MSG;
+	}
+
+      if (!is_authorized_db_path (input_class_file, dbname, _dbmt_error))
+	{
+	  return ERR_WITH_MSG;
+	}
     }
 
   if (has_invalid_class_name (req, _dbmt_error))

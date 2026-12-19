@@ -2,4 +2,4 @@
 "token":"",
 "dbname":"demodb",
 "repairdb":"n",
-"input-class-file":"$CUBRID/conf/cm.conf"}
+"input-class-file":"$CUBRID_DATABASES/test_checkdb_class_list"}

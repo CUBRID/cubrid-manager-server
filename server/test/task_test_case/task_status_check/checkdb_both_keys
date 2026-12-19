@@ -1,0 +1,6 @@
+{"task":"checkdb",
+"token":"",
+"dbname":"demodb",
+"repairdb":"n",
+"input-class-file":"$CUBRID_DATABASES/test_checkdb_class_list",
+"class-names":["public.athlete"]}

@@ -1597,6 +1597,32 @@ def make_loaddb_input(tmpdir):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+# checkdb_inputclassfile reads the list under $CUBRID_DATABASES, which is in
+# allowed_db_dirs of cm.conf by default. checkdb_inputclassfile_tmp asks for
+# the same list in $CUBRID/tmp, which is not, and must be refused although
+# the file is there.
+CHECKDB_CLASS_LIST = "test_checkdb_class_list"
+
+
+def checkdb_class_list_paths():
+    return [os.path.join(CUBRID_DATABASES, CHECKDB_CLASS_LIST),
+            os.path.join(CUBRID, "tmp", CHECKDB_CLASS_LIST)]
+
+
+def make_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        with open(path, "w") as f:
+            f.write("public.athlete\npublic.event\n")
+
+
+def remove_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def demodb_is_up():
     return subprocess.call(["pgrep", "-f", "^cub_server demodb$"],
                            stdout=subprocess.DEVNULL) == 0
@@ -2058,6 +2084,7 @@ def build_env():
     if not os.path.isdir(folder):
         os.makedirs(folder)
     make_loaddb_input(CUBRID_DATABASES)
+    make_checkdb_class_lists()
     copy_extra_files()
     # Decoys for the log file name matching cases (CBRD-26446).
     make_name_match_decoys()
@@ -2092,6 +2119,7 @@ def clean_env():
     remove_script_files()
     remove_copy_dirs()
     remove_createdb_dirs()
+    remove_checkdb_class_lists()
 
 
 def reset_leftovers():
