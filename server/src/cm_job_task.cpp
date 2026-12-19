@@ -75,9 +75,9 @@
 #include "cm_server_autoupdate.h"
 #include "cm_ssl_cert.h"
 #include "cm_db_user_sql.h"
+#include "cm_arg_limit.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
-#include "cm_arg_limit.h"
 #endif
 
 #include <list>
