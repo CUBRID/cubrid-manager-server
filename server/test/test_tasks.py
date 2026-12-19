@@ -1307,6 +1307,9 @@ STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$"
 AUTOJOBS_CONF_LINE = re.compile(r"^autojobs_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
                                 r"\.([A-Za-z_][A-Za-z_0-9]*)"
                                 r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
+# "no_tmp_file <prefix>" checks that no file of $CUBRID/tmp starts with
+# <prefix>, see check_no_tmp_file().
+NO_TMP_FILE_LINE = re.compile(r"^no_tmp_file[ \t]+(\S+)[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1350,6 +1353,10 @@ def do_all_jobs(token):
             jobs = AUTOJOBS_CONF_LINE.match(line)
             if jobs:
                 change_autojobs_conf(jobs.group(1), jobs.group(2), jobs.group(3))
+                continue
+            tmp_file = NO_TMP_FILE_LINE.match(line)
+            if tmp_file:
+                check_no_tmp_file(line, tmp_file.group(1))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -1588,6 +1595,32 @@ def make_loaddb_input(tmpdir):
                      "--CS-mode", "-u", "dba", "-O", tmpdir,
                      "--output-prefix", "test_loaddb", "demodb"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# checkdb_inputclassfile reads the list under $CUBRID_DATABASES, which is in
+# allowed_db_dirs of cm.conf by default. checkdb_inputclassfile_tmp asks for
+# the same list in $CUBRID/tmp, which is not, and must be refused although
+# the file is there.
+CHECKDB_CLASS_LIST = "test_checkdb_class_list"
+
+
+def checkdb_class_list_paths():
+    return [os.path.join(CUBRID_DATABASES, CHECKDB_CLASS_LIST),
+            os.path.join(CUBRID, "tmp", CHECKDB_CLASS_LIST)]
+
+
+def make_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        with open(path, "w") as f:
+            f.write("public.athlete\npublic.event\n")
+
+
+def remove_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def demodb_is_up():
@@ -2051,6 +2084,7 @@ def build_env():
     if not os.path.isdir(folder):
         os.makedirs(folder)
     make_loaddb_input(CUBRID_DATABASES)
+    make_checkdb_class_lists()
     copy_extra_files()
     # Decoys for the log file name matching cases (CBRD-26446).
     make_name_match_decoys()
@@ -2085,6 +2119,7 @@ def clean_env():
     remove_script_files()
     remove_copy_dirs()
     remove_createdb_dirs()
+    remove_checkdb_class_lists()
 
 
 def reset_leftovers():
@@ -2385,6 +2420,31 @@ def check_statdump_procs(line, dbname, count):
         runtime_vars.pop(key, None)
 
     record(line, LIST_FILE, "statdump_procs",
+           "failure" if note else "success", note, "success")
+
+
+def check_no_tmp_file(line, prefix):
+    """Handle a "no_tmp_file <prefix>" line of the list.
+
+    Passes when no file of $CUBRID/tmp, where the manager writes its temporary
+    files, starts with <prefix>. A task that writes a temporary file of its
+    own (checkdb and compactdb write "class-names" to one) is followed by this
+    line after each way it ends, so that every one of them is seen to remove
+    the file.
+    """
+    require_local_manager("no_tmp_file")
+    tmp_dir = os.path.join(CUBRID, "tmp")
+    try:
+        left = sorted(name for name in os.listdir(tmp_dir)
+                      if name.startswith(prefix))
+        note = ""
+        if left:
+            note = "%d file(s) left in %s: %s" % (len(left), tmp_dir,
+                                                  ", ".join(left))
+    except OSError as e:
+        note = "cannot list %s: %s" % (tmp_dir, e)
+
+    record(line, LIST_FILE, "no_tmp_file",
            "failure" if note else "success", note, "success")
 
 
