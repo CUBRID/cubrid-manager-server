@@ -5609,14 +5609,22 @@ statdump_finale:
 /*
  * create_input_class_file () - write the "class-names" values of req to
  *   filename, one class name per line, so the resulting file can be
- *   handed to compactdb the same way a user supplied "input-class-file"
- *   is.
+ *   handed to a utility (checkdb, compactdb) the same way a user supplied
+ *   "input-class-file" is.
+ *
+ *   A list cut short (no space left in dbmt_tmp_dir, a quota) would make
+ *   the utility run on part of the classes and still succeed, so a failed
+ *   write, including the one fclose () flushes, fails the whole file: it is
+ *   removed and no utility is run.
  *
  *   req (in)   : client request.
  *   filename (in) : path of the temporary file to create.
  *   _dbmt_error (out) : error message buffer.
  *
- *   return : ERR_NO_ERROR on success, an ERR_ code on failure.
+ *   return : ERR_NO_ERROR on success, ERR_TMPFILE_OPEN_FAIL when the file
+ *            cannot be created, ERR_WITH_MSG when it cannot be written,
+ *            ERR_PARAM_MISSING when "class-names" has no class name. No
+ *            file is left unless ERR_NO_ERROR is returned.
  */
 static int
 create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error)
@@ -5625,6 +5633,7 @@ create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error)
   char *name = NULL;
   char *value = NULL;
   int class_cnt = 0;
+  int write_errno = 0;
   FILE *fp;
 
   fp = fopen (filename, "w");
@@ -5639,12 +5648,33 @@ create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error)
       nv_lookup (req, i, &name, &value);
       if ((name != NULL) && (strcmp (name, "class-names") == 0) && (value != NULL) && (value[0] != '\0'))
 	{
-	  fprintf (fp, "%s\n", value);
+	  if (fprintf (fp, "%s\n", value) < 0)
+	    {
+	      write_errno = errno;
+	      break;
+	    }
 	  class_cnt++;
 	}
     }
 
-  fclose (fp);
+  if (write_errno == 0 && ferror (fp))
+    {
+      write_errno = (errno != 0) ? errno : EIO;
+    }
+
+  /* fclose () writes what is still buffered: a full disk is often found only here */
+  if (fclose (fp) != 0 && write_errno == 0)
+    {
+      write_errno = errno;
+    }
+
+  if (write_errno != 0)
+    {
+      unlink (filename);
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "cannot write the class names to a temporary file: %s",
+		strerror (write_errno));
+      return ERR_WITH_MSG;
+    }
 
   if (class_cnt == 0)
     {
@@ -5714,19 +5744,19 @@ prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
     {
       gen_tempfile_path (tmp_class_file, sco.dbmt_tmp_dir, tmp_prefix, task_code, tmp_class_file_size);
 
+      /* create_input_class_file () leaves no file unless it succeeds */
       retval = create_input_class_file (req, tmp_class_file, _dbmt_error);
-      if (retval == ERR_TMPFILE_OPEN_FAIL)
+      if (retval == ERR_PARAM_MISSING)
+	{
+	  tmp_class_file[0] = '\0';
+	  *err_code = retval;
+	  return TARGET_CLASS_FILE_EMPTY;
+	}
+      else if (retval != ERR_NO_ERROR)
 	{
 	  tmp_class_file[0] = '\0';
 	  *err_code = retval;
 	  return TARGET_CLASS_FILE_FAILED;
-	}
-      else if (retval != ERR_NO_ERROR)
-	{
-	  unlink (tmp_class_file);
-	  tmp_class_file[0] = '\0';
-	  *err_code = retval;
-	  return TARGET_CLASS_FILE_EMPTY;
 	}
 
       input_class_file = tmp_class_file;
