@@ -77,6 +77,7 @@
 #include "cm_db_user_sql.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
+#include "cm_arg_limit.h"
 #endif
 
 #include <list>
@@ -88,6 +89,7 @@
 #include <sstream>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <algorithm>
 
 #include<assert.h>
@@ -10906,6 +10908,46 @@ analyzecaslog_mutex (void)
   return &h.m;
 }
 
+/*
+ * analyzecaslog_file_key () - the key two logfile values of analyzecaslog
+ *   are compared by, to find the same log file given twice.
+ *
+ *   return: the real path of the file when it can be resolved (links,
+ *           "." and "..", and on Windows the case of the name), otherwise
+ *           the value with its environment variables expanded, otherwise
+ *           the value as it is
+ *   logfile (in): a logfile value that passed is_authorized_filename ()
+ */
+static std::string
+analyzecaslog_file_key (const char *logfile)
+{
+  std::string expanded;
+  std::string real;
+
+  try
+    {
+      expanded = expand_env_path (logfile);
+    }
+  catch (const std::invalid_argument &)
+    {
+      expanded = logfile;
+    }
+
+  if (ut_get_real_path (expanded.c_str (), real))
+    {
+      return real;
+    }
+  return expanded;
+}
+
+/*
+ * ts_analyzecaslog () - analyzecaslog: run broker_log_top over the CAS logs
+ *   of logfilelist and answer its report.
+ *
+ *   logfilelist may hold at most ARG_LIMIT_ANALYZECASLOG_FILES log files, each
+ *   at most ARG_LIMIT_PATH_LEN long, and the same file only once
+ *   (CBRD-29004). argv[] is sized from that limit.
+ */
 int
 ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
 		  char *diag_error)
@@ -10917,7 +10959,11 @@ ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
   char *logfile, *option_t;
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char diag_err_file[PATH_MAX];
-  const char *argv[256];
+  /* broker_log_top, -t, the log files and the NULL at the end */
+  const int argv_size = ARG_LIMIT_ANALYZECASLOG_FILES + 3;
+  const char *argv[argv_size];
+  std::set<std::string> logfile_keys;
+  ARG_LIMIT_RESULT limit_result;
   char buf[1024], logbuf[2048];
   char qnum[16], max[32], min[32], avg[32], cnt[16], err[16];
   FILE *fdRes = NULL, *fdQ = NULL, *fdT = NULL, *fdAnalyzeResult = NULL;
@@ -10947,13 +10993,38 @@ ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
       snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "%s", "logfilelist");
       return ERR_PARAM_MISSING;
     }
+  limit_result = check_request_item_count ((size_t) sect_len, ARG_LIMIT_ANALYZECASLOG_FILES);
+  if (limit_result != ARG_LIMIT_OK)
+    {
+      format_arg_limit_error (limit_result, "logfilelist", ARG_LIMIT_ANALYZECASLOG_FILES, diag_error,
+			      DBMT_ERROR_MSG_SIZE);
+      return ERR_WITH_MSG;
+    }
   for (i = 0; i < sect_len; i++)
     {
       nv_lookup (cli_request, sect + i, NULL, &logfile);
       if (logfile)
 	{
+	  limit_result = check_request_value_length (logfile, ARG_LIMIT_PATH_LEN);
+	  if (limit_result != ARG_LIMIT_OK)
+	    {
+	      format_arg_limit_error (limit_result, "logfile", ARG_LIMIT_PATH_LEN, diag_error, DBMT_ERROR_MSG_SIZE);
+	      return ERR_WITH_MSG;
+	    }
 	  if (!is_authorized_filename (logfile, FOR_READ, diag_error))
 	    {
+	      return ERR_WITH_MSG;
+	    }
+	  if (!logfile_keys.insert (analyzecaslog_file_key (logfile)).second)
+	    {
+	      snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "%s", "logfilelist has the same log file more than once.");
+	      return ERR_WITH_MSG;
+	    }
+	  /* keep the last slot for the NULL; cannot fail after the count check above */
+	  if (arg_index >= argv_size - 1)
+	    {
+	      format_arg_limit_error (ARG_LIMIT_TOO_MANY, "logfilelist", ARG_LIMIT_ANALYZECASLOG_FILES, diag_error,
+				      DBMT_ERROR_MSG_SIZE);
 	      return ERR_WITH_MSG;
 	    }
 	  argv[arg_index++] = logfile;

@@ -1,0 +1,6 @@
+{"task":"analyzecaslog",
+"token":"",
+"logfilelist":[{"logfile":"$CUBRID/tmp/test_analyzecaslog.sql.log"},
+{"logfile":"$CUBRID/tmp/test_analyzecaslog.sql.log"}],
+"option_t":"no",
+"test_note":"logfilelist has the same log file more than once."}

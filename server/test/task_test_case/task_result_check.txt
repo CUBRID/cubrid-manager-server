@@ -243,6 +243,9 @@ checkfile
 analyzecaslog
 analyzecaslog_option_no
 analyzecaslog_nolist,failure
+analyzecaslog_too_many,failure
+analyzecaslog_duplicate,failure
+analyzecaslog_too_long,failure
 getadminloginfo
 getallsysparam
 getallsysparam_errorconf,failure
