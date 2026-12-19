@@ -18,6 +18,9 @@ startinfo
 getdbmtuserinfo
 userverify
 userverify_fail,failure
+userverify_user_too_long,failure
+userverify_user_2k,failure
+userverify_passwd_too_long,failure
 adddbmtuser
 adddbmtuser_existid,failure
 adddbmtuser_nullid,failure

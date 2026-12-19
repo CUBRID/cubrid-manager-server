@@ -12779,11 +12779,20 @@ run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int t
   return retval;
 }
 
+/*
+ * ts_user_verify () - userverify: check dbuser and dbpasswd against the
+ *   database dbname by running a query with csql.
+ *
+ *   dbuser and dbpasswd become csql arguments, so a value longer than the
+ *   engine accepts (ARG_LIMIT_DB_USER_LEN, ARG_LIMIT_DB_PASSWORD_LEN) is
+ *   refused before csql runs (CBRD-29004).
+ */
 int
 ts_user_verify (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   char *dbname, *dbuser, *dbpasswd;
   int retval = ERR_NO_ERROR;
+  ARG_LIMIT_RESULT limit_result;
 
   /* every user can access db_user table. */
   const char *sql_stat = "select 1 from db_root";
@@ -12802,6 +12811,24 @@ ts_user_verify (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
       return ERR_PARAM_MISSING;
+    }
+
+  /* both become csql arguments (CBRD-29004); no password is the empty one */
+  limit_result = check_request_value_length (dbuser, ARG_LIMIT_DB_USER_LEN);
+  if (limit_result != ARG_LIMIT_OK)
+    {
+      format_arg_limit_error (limit_result, "dbuser", ARG_LIMIT_DB_USER_LEN, _dbmt_error, DBMT_ERROR_MSG_SIZE);
+      return ERR_WITH_MSG;
+    }
+  if (dbpasswd != NULL)
+    {
+      limit_result = check_request_value_length (dbpasswd, ARG_LIMIT_DB_PASSWORD_LEN);
+      if (limit_result != ARG_LIMIT_OK)
+	{
+	  format_arg_limit_error (limit_result, "dbpasswd", ARG_LIMIT_DB_PASSWORD_LEN, _dbmt_error,
+				  DBMT_ERROR_MSG_SIZE);
+	  return ERR_WITH_MSG;
+	}
     }
 
   /*
