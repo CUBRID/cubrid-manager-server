@@ -460,8 +460,8 @@ static int expand_path (const char *src, char *dst, int dest_len);
 static int is_ha_updates_disabled (char *dbname, char *_dbmt_error);
 static int create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error);
 static T_TARGET_CLASS_FILE prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
-						      char *tmp_class_file, size_t tmp_class_file_size,
-						      const char **class_file, int *err_code, char *_dbmt_error);
+    char *tmp_class_file, size_t tmp_class_file_size,
+    const char **class_file, int *err_code, char *_dbmt_error);
 static bool has_invalid_class_name (nvplist *req, char *_dbmt_error);
 static bool has_request_key (nvplist *req, const char *key);
 
