@@ -38,7 +38,8 @@ cm_admin_SOURCES = \
 	$(DBMT_DIR)/cm_connect_info.cpp \
 	$(DBMT_DIR)/cm_cmd_task.cpp \
 	$(DBMT_DIR)/cm_server_status.cpp \
-	$(DBMT_DIR)/cm_task_file.cpp
+	$(DBMT_DIR)/cm_task_file.cpp \
+	$(DBMT_DIR)/cm_arg_limit.cpp
 cm_admin_CFLAGS = -D_FILE_OFFSET_BITS=64
 cm_admin_CPPFLAGS = $(AM_CPPFLAGS) @EXTERNAL_INC@
 cm_admin_LDFLAGS =  @CMDEP_LIB@ -D_FILE_OFFSET_BITS=64
@@ -67,6 +68,7 @@ cub_manager_SOURCES = \
         $(DBMT_DIR)/cm_os_release.cpp \
         $(DBMT_DIR)/cm_log_name.cpp \
         $(DBMT_DIR)/cm_smtp_client.cpp \
-        $(DBMT_DIR)/cm_db_user_sql.cpp
+        $(DBMT_DIR)/cm_db_user_sql.cpp \
+        $(DBMT_DIR)/cm_arg_limit.cpp
 cub_manager_CPPFLAGS = $(AM_CFLAGS) -DFSERVER_SLAVE -DJSON_SUPPORT -DEVENT__HAVE_OPENSSL -D_FILE_OFFSET_BITS=64 @EXTERNAL_INC@
 cub_manager_LDFLAGS = -lcubridcs @CMSTAT_LIB@ @CMDEP_LIB@ @EXTERNAL_LIB@ -lrt

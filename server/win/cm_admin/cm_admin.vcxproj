@@ -113,6 +113,7 @@
     <ResourceCompile Include="version.rc" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\src\cm_arg_limit.cpp" />
     <ClCompile Include="..\..\src\cm_cmd.cpp" />
     <ClCompile Include="..\..\src\cm_cmd_task.cpp" />
     <ClCompile Include="..\..\src\cm_cmd_util.cpp" />
