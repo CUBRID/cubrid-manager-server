@@ -16397,11 +16397,24 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 {
 #if defined(WINDOWS)
   WIN32_FIND_DATA data;
-  char find_file[512];
+  char find_file[PATH_MAX];
   HANDLE handle;
   int found;
+  int n;
 
-  sprintf (find_file, "%s/%s", search_folder_path, keyword);
+  /*
+   * snprintf () is _snprintf () on Windows, which returns -1 and leaves the
+   * buffer without NUL when the result does not fit. Do not search with a
+   * cut search path: it would be another pattern, or another folder.
+   */
+  n = snprintf (find_file, sizeof (find_file), "%s/%s", search_folder_path, keyword);
+  if (n < 0 || (size_t) n >= sizeof (find_file))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE - 1,
+		"The search path is longer than %d bytes.", PATH_MAX - 1);
+      return ERR_WITH_MSG;
+    }
+
   handle = FindFirstFile (find_file, &data);
   if (handle == INVALID_HANDLE_VALUE)
     {
