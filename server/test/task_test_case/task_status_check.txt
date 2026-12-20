@@ -376,6 +376,16 @@ copyfolder
 deletefolder
 
 getfolderswithkeyword
+getfolderswithkeyword_question,success
+getfolderswithkeyword_empty,failure
+getfolderswithkeyword_too_long,failure
+getfolderswithkeyword_slash,failure
+getfolderswithkeyword_backslash,failure
+getfolderswithkeyword_colon,failure
+getfolderswithkeyword_parent,failure
+getfolderswithkeyword_lt,failure
+getfolderswithkeyword_quote,failure
+getfolderswithkeyword_ctrl,failure
 
 runscript
 

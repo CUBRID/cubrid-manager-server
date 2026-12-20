@@ -627,6 +627,10 @@ python3 test_tasks.py --dump <name> [<name> ...]
   써서 다시 `null`이 된다. 픽스처를 쓰는 이유가 이것이다.
 - `getfolderswithkeyword`의 `keyword`는 부분 문자열이 아니라 **glob 패턴**이다
   (`fnmatch`). `res`는 `res`라는 이름의 디렉터리만 찾는다.
+- `getfolderswithkeyword`의 `keyword`는 `search_folder` 안의 이름 패턴만 받는다 (CBRD-29031).
+  빈 값, 255바이트 초과, `/`, `\`, `:`, `..`, `<`, `>`, `"`, `|`, 제어 문자는 거부한다.
+  `*`, `?`는 두 플랫폼 모두 와일드카드이고, `[`는 Linux (`fnmatch`)에서만 와일드카드이며
+  Windows (`FindFirstFile`)에서는 일반 문자다. 케이스는 `getfolderswithkeyword_*`이다.
 
 남아 있는 `null` 두 가지는 데이터 성격상 정상이라 그대로 둔다.
 
