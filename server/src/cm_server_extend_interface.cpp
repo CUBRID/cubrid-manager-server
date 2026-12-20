@@ -2286,6 +2286,7 @@ int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
   char _dbmt_error[DBMT_ERROR_MSG_SIZE];
 
   int retval;
+  int exit_status = 0;
 
   Json::Value copied_active_eof_lsa, active_eof_lsa;
 
@@ -2325,7 +2326,7 @@ int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
    * as an empty result. On Windows this is also how a command line longer
    * than CreateProcess () takes is refused (CBRD-29004).
    */
-  if (run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, NULL) < 0)
+  if (run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, &exit_status) < 0)
     {
       unlink (stdout_log_file);
       unlink (stderr_log_file);
@@ -2337,6 +2338,18 @@ int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
       unlink (stdout_log_file);
       unlink (stderr_log_file);
       return build_server_header (response, retval, "Invalid options or command format!");
+    }
+
+  /*
+   * On Linux a child whose execv () fails exits with 127 and writes nothing,
+   * which reads as an empty result above; any other unsuccessful exit
+   * without a message is not a result either.
+   */
+  if (!ut_child_exited_ok (exit_status))
+    {
+      unlink (stdout_log_file);
+      unlink (stderr_log_file);
+      return build_server_header (response, ERR_SYSTEM_CALL, "cubrid applyinfo did not complete");
     }
 
   response["copyinglog_count"] = str_result[0];
