@@ -431,6 +431,8 @@ typedef enum
 
 static FOLDER_KEYWORD_CHECK check_folder_keyword (const char *keyword);
 static void format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error);
+static void add_folder_to_list (nvplist *res, const char *folder_name);
+static void add_empty_folder_list (nvplist *res);
 static int _get_block_from_log (FILE *fp, char *block_buf, int len);
 static int
 _update_nvplist_name (nvplist *ref, const char *name, const char *value);
@@ -16391,10 +16393,48 @@ format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error)
     }
 }
 
+/*
+ * add_folder_to_list () - add a folder name to the "folders" list of the
+ *                         response
+ *   return: none
+ *   res(out): the response
+ *   folder_name(in): the name of the folder
+ *
+ * Each folder is put in an "open"/"close" pair of its own. nv_to_json ()
+ * appends every pair to the "folders" array of the JSON response, while
+ * several "foldername" in one pair would overwrite each other and leave only
+ * the last one. One folder gives "folders": [{"foldername": ...}], the same
+ * as before.
+ */
+static void
+add_folder_to_list (nvplist *res, const char *folder_name)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "foldername", folder_name);
+  nv_add_nvp (res, "close", "folders");
+}
+
+/*
+ * add_empty_folder_list () - add the "folders" list of no folder to the
+ *                            response
+ *   return: none
+ *   res(out): the response
+ *
+ * An empty "open"/"close" pair, which nv_to_json () turns into
+ * "folders": null, as before.
+ */
+static void
+add_empty_folder_list (nvplist *res)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "close", "folders");
+}
+
 static int
 _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 			   nvplist *res, char *_dbmt_error)
 {
+  int folder_count = 0;
 #if defined(WINDOWS)
   WIN32_FIND_DATA data;
   char find_file[PATH_MAX];
@@ -16423,7 +16463,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   for (found = 1; found; found = FindNextFile (handle, &data))
     {
       if (strcmp (data.cFileName, ".") == 0
@@ -16435,10 +16474,10 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       /* a folder can have other attributes too: read-only, hidden, ... */
       if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 	{
-	  nv_add_nvp (res, "foldername", data.cFileName);
+	  add_folder_to_list (res, data.cFileName);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   FindClose (handle);
 #else
@@ -16454,7 +16493,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   while ((dirp = readdir (dp)) != NULL)
     {
       char dir[PATH_MAX] = { 0 };
@@ -16471,13 +16509,18 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       if (S_ISDIR (statbuf.st_mode) &&
 	  (fnmatch (keyword, dirp->d_name, 0) == 0))
 	{
-	  nv_add_nvp (res, "foldername", dirp->d_name);
+	  add_folder_to_list (res, dirp->d_name);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   closedir (dp);
 #endif
+
+  if (folder_count == 0)
+    {
+      add_empty_folder_list (res);
+    }
 
   return ERR_NO_ERROR;
 }

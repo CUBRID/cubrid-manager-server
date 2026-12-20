@@ -321,6 +321,7 @@ deletefolder
 
 getfolderswithkeyword
 getfolderswithkeyword_question,success
+getfolderswithkeyword_multi,success
 getfolderswithkeyword_empty,failure
 getfolderswithkeyword_too_long,failure
 getfolderswithkeyword_slash,failure

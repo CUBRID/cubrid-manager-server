@@ -618,6 +618,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `analyzecaslog`, `analyzecaslog_option_no` | `resultlist` | 질의 2건이 담긴 CAS 로그 픽스처(`task_test_config/test_analyzecaslog.sql.log`)를 `$CUBRID/tmp`로 복사하고 케이스가 그것을 분석하게 한다 |
 | `killtransaction` | `transactioninfo` | demodb에 트랜잭션을 **두 개** 연다. 하나를 죽이고 남은 하나가 목록에 잡힌다 |
 | `getfolderswithkeyword` | `folders` | `$CUBRID/tmp/test_result_folder`를 만들고 케이스의 패턴을 `*result*`로 둔다 |
+| `getfolderswithkeyword_multi` | `folders` | `$CUBRID/tmp/test_multi_folder_1`, `_2`와 파일 `test_multi_file`을 만들고 패턴을 `test_multi_*`로 둔다. 두 폴더가 모두 나오고 파일은 나오지 않아야 한다 |
 | `adddbmtuser`, `setdbmtpasswd` | `dbauth` | `adddbmtuser` 케이스에 `dbauth`(demodb) 항목을 넣어 CM 사용자에게 DB 권한을 준다 |
 
 주의할 점 두 가지.
