@@ -2320,7 +2320,17 @@ int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
   argv[7] = dbname.c_str();
   argv[8] = NULL;
 
-  run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, NULL);
+  /*
+   * applyinfo did not run: its output files are missing and would be read
+   * as an empty result. On Windows this is also how a command line longer
+   * than CreateProcess () takes is refused (CBRD-29004).
+   */
+  if (run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, NULL) < 0)
+    {
+      unlink (stdout_log_file);
+      unlink (stderr_log_file);
+      return build_server_header (response, ERR_SYSTEM_CALL, "cannot run cubrid applyinfo");
+    }
 
   if ((retval=_read_apply_info_cmd_output (stdout_log_file, stderr_log_file, str_result)) != ERR_NO_ERROR)
     {
