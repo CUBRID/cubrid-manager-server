@@ -16432,7 +16432,8 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 	  continue;
 	}
 
-      if (data.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY)
+      /* a folder can have other attributes too: read-only, hidden, ... */
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 	{
 	  nv_add_nvp (res, "foldername", data.cFileName);
 	}
