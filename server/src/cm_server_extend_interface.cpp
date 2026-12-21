@@ -1972,7 +1972,25 @@ class temp_file_remover
     bool m_keep;
 };
 
-static int _find_dba_password (const string &dbname, const string &query_id, char *userpass, char *_dbmt_error)
+/*
+ * _find_dba_password () - find the stored password of an auto-query entry
+ *   return: ERR_NO_ERROR when found, ERR_FILE_OPEN_FAIL when
+ *           autoexecquery.conf cannot be opened, ERR_WITH_MSG when no
+ *           entry matches
+ *   dbname (in): database name
+ *   query_id (in): auto-query id
+ *   db_user (in): DB user the query runs as
+ *   owner (in): CMS user that owns the entry (_ID of the session)
+ *   userpass (out): the encrypted password, PASSWD_ENC_LENGTH bytes
+ *   _dbmt_error (out): error message
+ *
+ *   The password is reused only from the entry whose dbname, query_id,
+ *   DB user and owner are all the same as the request, so that a CMS user
+ *   cannot copy a password that another CMS user stored, or the password
+ *   of another DB user, into an entry of their own.
+ */
+static int _find_dba_password (const string &dbname, const string &query_id, const string &db_user,
+			       const string &owner, char *userpass, char *_dbmt_error)
 {
   char autoexecquery_conf_file[PATH_MAX];
   ifstream conf_file;
@@ -1999,10 +2017,11 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
       string tmp_queryid;
       string tmp_id;
       string tmp_password;
+      string tmp_owner;
 
-      stream_buf >> tmp_dbname >> tmp_queryid >> tmp_id >> tmp_password;
+      stream_buf >> tmp_dbname >> tmp_queryid >> tmp_id >> tmp_password >> tmp_owner;
 
-      if (tmp_dbname == dbname || tmp_queryid == query_id)
+      if (tmp_dbname == dbname && tmp_queryid == query_id && tmp_id == db_user && tmp_owner == owner)
 	{
 	  strncpy (userpass, tmp_password.c_str(), PASSWD_ENC_LENGTH - 1);
 	  userpass[PASSWD_ENC_LENGTH - 1] = '\0';
@@ -2014,8 +2033,10 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
 
   if (!is_find)
     {
-      strncpy (_dbmt_error, autoexecquery_conf_file, DBMT_ERROR_MSG_SIZE);
-      return ERR_FILE_INTEGRITY;
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
+		"No stored password of the same dbname, query_id, username and owner to reuse. "
+		"Enter the password of the query.");
+      return ERR_WITH_MSG;
     }
 
   return ERR_NO_ERROR;
@@ -2167,7 +2188,8 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       else if (queryplan[index]["userpass"].asString() == "unknown" ||
 	       queryplan[index]["userpass"].asString() == "<<AUTO_QUERY_PASSWD_NO_CHANGES>>")
 	{
-	  if ((ret_val = _find_dba_password (conf_item[0], conf_item[1], userpass, _dbmt_error)) != ERR_NO_ERROR)
+	  if ((ret_val = _find_dba_password (conf_item[0], conf_item[1], conf_item[2], conf_item[4], userpass,
+				     _dbmt_error)) != ERR_NO_ERROR)
 	    {
 	      return build_server_header (response, ret_val, _dbmt_error);
 	    }

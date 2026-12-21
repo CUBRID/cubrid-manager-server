@@ -14,9 +14,21 @@ Permissions required to run this task: one of DBC, DBO, JOB
 | planlist | auto-query plan list |
 | queryplan | auto-query plan |
 | query_id | auto-query id |
+| username | DB user that runs the query |
+| userpass | password of the DB user, or one of the values in [Description of 'userpass'](#description-of-userpass) |
 | period | the cycle of auto-query, such as weekly, monthly, everyday and "one". |
 | detail | auto-query time (or interval,start with "i", the measurement is minutes) |
 | query_string | sql statement |
+
+## Description of 'userpass'
+
+* **none** or **<<AUTO_QUERY_EMPTY_PASSWD>>**: the DB user has no password.
+* **unknown** or **<<AUTO_QUERY_PASSWD_NO_CHANGES>>**: keep the stored password of the query.
+  The stored password is kept only when autoexecquery.conf has an entry whose dbname, query_id,
+  username and owner (the CMS user who sent the request) are all the same as the request.
+  Otherwise the task fails, and the request has to give the password.
+  A query of another CMS user, or a query whose username is changed, needs the password.
+* any other value: the password, stored encrypted.
 
 ## Description of 'period', 'detail'
 
