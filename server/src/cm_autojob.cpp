@@ -166,6 +166,7 @@ typedef enum
 } T_AUTOBACKUP_PERIOD_TYPE;
 
 static void aj_load_execquery_conf (ajob *p_aj);
+static bool parse_execquery_period (const char *str, T_EXECQUERY_PERIOD_TYPE *period);
 static void aj_execquery_handler (void *hd, time_t prev_check_time,
 				  time_t cur_time);
 static int aj_execquery_get_exec_time (autoexecquery_node *c,
@@ -973,6 +974,39 @@ aj_load_autobackupdb_conf (ajob *p_aj)
   p_aj->is_on = 1;
 }
 
+/*
+ * parse_execquery_period () - the period of an entry of autoexecquery.conf
+ *   return: true when str is ONE, DAY, WEEK or MONTH, false otherwise
+ *   str (in): the period field of the entry
+ *   period (out): the period, set only when true is returned
+ */
+static bool
+parse_execquery_period (const char *str, T_EXECQUERY_PERIOD_TYPE *period)
+{
+  if (strcmp (str, "ONE") == 0)
+    {
+      *period = AEQT_ONE;
+    }
+  else if (strcmp (str, "DAY") == 0)
+    {
+      *period = AEQT_DAY;
+    }
+  else if (strcmp (str, "WEEK") == 0)
+    {
+      *period = AEQT_WEEK;
+    }
+  else if (strcmp (str, "MONTH") == 0)
+    {
+      *period = AEQT_MONTH;
+    }
+  else
+    {
+      return false;
+    }
+
+  return true;
+}
+
 static void
 aj_load_execquery_conf (ajob *p_aj)
 {
@@ -981,6 +1015,7 @@ aj_load_execquery_conf (ajob *p_aj)
   char buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   autoexecquery_node *c;
   int line_num = 0;
+  T_EXECQUERY_PERIOD_TYPE period;
 
   p_aj->is_on = 0;
 
@@ -1026,6 +1061,18 @@ aj_load_execquery_conf (ajob *p_aj)
 	  continue;
 	}
 
+      /*
+       * skip an entry of an unknown period: c->period would be left as
+       * malloc () returned it, which may match a period, so the query
+       * could run on a schedule no one set
+       */
+      if (!parse_execquery_period (conf_item[5], &period))
+	{
+	  LOG_WARN ("autoexecquery.conf line %d (DB = %.64s, QID = %.64s): unknown period, the query is not run",
+		    line_num, conf_item[0], conf_item[1]);
+	  continue;
+	}
+
       if (c == NULL)
 	{
 	  c = (autoexecquery_node *) malloc (sizeof (autoexecquery_node));
@@ -1048,23 +1095,7 @@ aj_load_execquery_conf (ajob *p_aj)
       snprintf (c->db_passwd, sizeof (c->db_passwd) - 1, "%s", conf_item[3]);
       c->db_passwd[sizeof (c->db_passwd) - 1] = '\0';
       snprintf (c->dbmt_uid, sizeof (c->dbmt_uid) - 1, "%s", conf_item[4]);
-
-      if (strcmp (conf_item[5], "ONE") == 0)
-	{
-	  c->period = AEQT_ONE;
-	}
-      else if (strcmp (conf_item[5], "DAY") == 0)
-	{
-	  c->period = AEQT_DAY;
-	}
-      else if (strcmp (conf_item[5], "WEEK") == 0)
-	{
-	  c->period = AEQT_WEEK;
-	}
-      else if (strcmp (conf_item[5], "MONTH") == 0)
-	{
-	  c->period = AEQT_MONTH;
-	}
+      c->period = period;
 
       //      snprintf (c->detail1, sizeof (c->detail1) - 1, "%s", conf_item[6]);
 
