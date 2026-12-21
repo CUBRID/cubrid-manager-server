@@ -106,6 +106,15 @@ getautoexecquery
 getautoexecqueryerrlog,success
 getautoexecqueryerrlog_optional,success
 setautoexecquery_clear,success
+setautoexecquery_crlf,failure
+setautoexecquery_detail_lf,failure
+setautoexecquery_space_id,failure
+setautoexecquery_hash_db,failure
+setautoexecquery_long_user,failure
+setautoexecquery_bad_period,failure
+setautoexecquery_not_string,failure
+setautoexecquery_planlist_object,failure
+setautoexecquery_long_line,failure
 getautobackupdberrlog
 getautobackupdberrlog_optional
 deletebackupinfo
