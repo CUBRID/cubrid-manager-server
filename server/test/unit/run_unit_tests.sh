@@ -39,6 +39,8 @@ tests=(
   "test_script_path:cm_task_file.cpp"
   "test_smtp_client:cm_smtp_client.cpp"
   "test_db_user_sql:cm_db_user_sql.cpp"
+  "test_arg_limit:cm_arg_limit.cpp"
+  "test_win_command_line:cm_win_command_line.cpp cm_arg_limit.cpp"
 )
 
 status=0
