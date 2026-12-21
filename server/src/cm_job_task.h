@@ -180,7 +180,7 @@ typedef enum
   TS_GETTRIGGERINFO,
   TS_GETFILE,
   TS_GETAUTOEXECQUERY,
-  TS_SETAUTOEXECQUERY,
+  TS_SETAUTOEXECQUERY,         /* not used: setautoexecquery is ext_set_autoexec_query (); kept so that the codes after it stay */
   TS_GETDIAGINFO,
   TS_GET_DIAGDATA,
   TS_GET_BROKER_DIAGDATA,
@@ -386,7 +386,6 @@ int tsGetAutoaddvolLog (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_check_file (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_trigger_operation (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_get_triggerinfo (nvplist *req, nvplist *res, char *_dbmt_error);
-int ts_set_autoexec_query (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_get_autoexec_query (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_get_diagdata (nvplist *req, nvplist *res, char *diag_error);
 int ts_get_broker_diagdata (nvplist *req, nvplist *res, char *diag_error);
