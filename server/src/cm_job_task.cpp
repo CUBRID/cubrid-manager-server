@@ -418,6 +418,23 @@ static void _op_print_br_diagdata_to_res (nvplist *res,
 static int _write_conf_to_file (nvplist *req, char *conf_path, char *_dbmt_error);
 static int _get_folders_with_keyword (char *search_folder_path,
 				      const char *keyword, nvplist *res, char *_dbmt_error);
+
+#define FOLDER_KEYWORD_MAX_LEN 255
+
+typedef enum
+{
+  FOLDER_KEYWORD_VALID,
+  FOLDER_KEYWORD_EMPTY,
+  FOLDER_KEYWORD_TOO_LONG,
+  FOLDER_KEYWORD_PATH_CHAR,
+  FOLDER_KEYWORD_PARENT_DIR,
+  FOLDER_KEYWORD_INVALID_CHAR
+} FOLDER_KEYWORD_CHECK;
+
+static FOLDER_KEYWORD_CHECK check_folder_keyword (const char *keyword);
+static void format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error);
+static void add_folder_to_list (nvplist *res, const char *folder_name);
+static void add_empty_folder_list (nvplist *res);
 static int _get_block_from_log (FILE *fp, char *block_buf, int len);
 static int
 _update_nvplist_name (nvplist *ref, const char *name, const char *value);
@@ -13690,6 +13707,7 @@ ts_get_folders_with_keyword (nvplist *req, nvplist *res, char *_dbmt_error)
   int retval;
   char *search_folder;
   char *keyword;
+  FOLDER_KEYWORD_CHECK keyword_check;
 
   if ((search_folder = nv_get_val (req, "search_folder")) == NULL)
     {
@@ -13706,6 +13724,13 @@ ts_get_folders_with_keyword (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       strcpy_limit (_dbmt_error, "keyword", DBMT_ERROR_MSG_SIZE);
       return ERR_PARAM_MISSING;
+    }
+
+  keyword_check = check_folder_keyword (keyword);
+  if (keyword_check != FOLDER_KEYWORD_VALID)
+    {
+      format_folder_keyword_error (keyword_check, _dbmt_error);
+      return ERR_WITH_MSG;
     }
 
   retval =
@@ -16371,17 +16396,163 @@ alter_dblocation (const char *dbname, const char *new_dbpath, char *_dbmt_error)
   return retval;
 }
 
+/*
+ * check_folder_keyword () - check the keyword of getfolderswithkeyword
+ *   return: FOLDER_KEYWORD_VALID if the keyword is a pattern of a folder
+ *           name only, or the reason why it is not
+ *   keyword(in): the "keyword" of the request, not NULL
+ *
+ * The keyword is joined to the search folder as the last component of the
+ * search path, so it must not name anything outside the search folder:
+ *   - a path separator ('/', '\\') or a drive or a stream (':')
+ *   - the parent directory ("..")
+ * It must also not contain the characters that Windows does not allow in a
+ * file name ('<', '>', '"', '|' and the control characters). Windows treats
+ * '<', '>' and '"' as wildcards in FindFirstFile (), while fnmatch () on
+ * Linux treats them as plain characters, so they are refused on every
+ * platform to keep the results the same. The wildcards '*' and '?' (and '['
+ * of fnmatch ()) are allowed.
+ */
+static FOLDER_KEYWORD_CHECK
+check_folder_keyword (const char *keyword)
+{
+  size_t len;
+  const char *p;
+
+  len = strnlen (keyword, FOLDER_KEYWORD_MAX_LEN + 1);
+  if (len == 0)
+    {
+      return FOLDER_KEYWORD_EMPTY;
+    }
+  if (len > FOLDER_KEYWORD_MAX_LEN)
+    {
+      return FOLDER_KEYWORD_TOO_LONG;
+    }
+
+  for (p = keyword; *p != '\0'; p++)
+    {
+      unsigned char c = (unsigned char) *p;
+
+      if (c == '/' || c == '\\' || c == ':')
+	{
+	  return FOLDER_KEYWORD_PATH_CHAR;
+	}
+      if (c == '<' || c == '>' || c == '"' || c == '|' || c < 0x20)
+	{
+	  return FOLDER_KEYWORD_INVALID_CHAR;
+	}
+    }
+
+  if (strstr (keyword, "..") != NULL)
+    {
+      return FOLDER_KEYWORD_PARENT_DIR;
+    }
+
+  return FOLDER_KEYWORD_VALID;
+}
+
+/*
+ * format_folder_keyword_error () - write the error message of a keyword that
+ *                                  check_folder_keyword () refused
+ *   return: none
+ *   result(in): the result of check_folder_keyword (), not FOLDER_KEYWORD_VALID
+ *   _dbmt_error(out): the error message, DBMT_ERROR_MSG_SIZE bytes
+ *
+ * The keyword itself is not written, as it can be long or hold control
+ * characters.
+ */
+static void
+format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error)
+{
+  switch (result)
+    {
+    case FOLDER_KEYWORD_EMPTY:
+      strcpy_limit (_dbmt_error, "keyword is empty.", DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_TOO_LONG:
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "keyword is longer than %d bytes.",
+		FOLDER_KEYWORD_MAX_LEN);
+      break;
+    case FOLDER_KEYWORD_PATH_CHAR:
+      strcpy_limit (_dbmt_error, "keyword must not contain '/', '\\' or ':'.",
+		    DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_PARENT_DIR:
+      strcpy_limit (_dbmt_error, "keyword must not contain \"..\".", DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_INVALID_CHAR:
+      strcpy_limit (_dbmt_error,
+		    "keyword must not contain '<', '>', '\"', '|' or a control character.",
+		    DBMT_ERROR_MSG_SIZE);
+      break;
+    default:
+      strcpy_limit (_dbmt_error, "keyword is not valid.", DBMT_ERROR_MSG_SIZE);
+      break;
+    }
+}
+
+/*
+ * add_folder_to_list () - add a folder name to the "folders" list of the
+ *                         response
+ *   return: none
+ *   res(out): the response
+ *   folder_name(in): the name of the folder
+ *
+ * Each folder is put in an "open"/"close" pair of its own. nv_to_json ()
+ * appends every pair to the "folders" array of the JSON response, while
+ * several "foldername" in one pair would overwrite each other and leave only
+ * the last one. One folder gives "folders": [{"foldername": ...}], the same
+ * as before.
+ */
+static void
+add_folder_to_list (nvplist *res, const char *folder_name)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "foldername", folder_name);
+  nv_add_nvp (res, "close", "folders");
+}
+
+/*
+ * add_empty_folder_list () - add the "folders" list of no folder to the
+ *                            response
+ *   return: none
+ *   res(out): the response
+ *
+ * An empty "open"/"close" pair, which nv_to_json () turns into
+ * "folders": null, as before.
+ */
+static void
+add_empty_folder_list (nvplist *res)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "close", "folders");
+}
+
 static int
 _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 			   nvplist *res, char *_dbmt_error)
 {
+  int folder_count = 0;
 #if defined(WINDOWS)
   WIN32_FIND_DATA data;
-  char find_file[512];
+  char find_file[PATH_MAX];
   HANDLE handle;
   int found;
+  int n;
 
-  sprintf (find_file, "%s/%s", search_folder_path, keyword);
+  /*
+   * snprintf () is _snprintf () on Windows, which returns -1 and leaves the
+   * buffer without NUL when the result does not fit. Do not search with a
+   * cut search path: it would be another pattern, or another folder.
+   */
+  n = snprintf (find_file, sizeof (find_file), "%s/%s", search_folder_path, keyword);
+  if (n < 0 || (size_t) n >= sizeof (find_file))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE - 1,
+		"The search path is longer than %d bytes.", PATH_MAX - 1);
+      return ERR_WITH_MSG;
+    }
+
   handle = FindFirstFile (find_file, &data);
   if (handle == INVALID_HANDLE_VALUE)
     {
@@ -16390,7 +16561,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   for (found = 1; found; found = FindNextFile (handle, &data))
     {
       if (strcmp (data.cFileName, ".") == 0
@@ -16399,12 +16569,13 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 	  continue;
 	}
 
-      if (data.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY)
+      /* a folder can have other attributes too: read-only, hidden, ... */
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 	{
-	  nv_add_nvp (res, "foldername", data.cFileName);
+	  add_folder_to_list (res, data.cFileName);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   FindClose (handle);
 #else
@@ -16420,7 +16591,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   while ((dirp = readdir (dp)) != NULL)
     {
       char dir[PATH_MAX] = { 0 };
@@ -16437,13 +16607,18 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       if (S_ISDIR (statbuf.st_mode) &&
 	  (fnmatch (keyword, dirp->d_name, 0) == 0))
 	{
-	  nv_add_nvp (res, "foldername", dirp->d_name);
+	  add_folder_to_list (res, dirp->d_name);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   closedir (dp);
 #endif
+
+  if (folder_count == 0)
+    {
+      add_empty_folder_list (res);
+    }
 
   return ERR_NO_ERROR;
 }

@@ -2050,6 +2050,15 @@ def build_env():
     folder = os.path.join(tmpdir, "test_result_folder")
     if not os.path.isdir(folder):
         os.makedirs(folder)
+    # getfolderswithkeyword_multi: two folders and a file that "test_multi_*"
+    # matches. Both folders must be in the response, and the file must not
+    # (CBRD-29031).
+    for name in ("test_multi_folder_1", "test_multi_folder_2"):
+        folder = os.path.join(tmpdir, name)
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+    with open(os.path.join(tmpdir, "test_multi_file"), "w") as f:
+        f.write("not a folder\n")
     make_loaddb_input(CUBRID_DATABASES)
     copy_extra_files()
     # Decoys for the log file name matching cases (CBRD-26446).
