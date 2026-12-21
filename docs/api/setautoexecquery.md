@@ -20,6 +20,19 @@ Permissions required to run this task: one of DBC, DBO, JOB
 | detail | auto-query time (or interval,start with "i", the measurement is minutes) |
 | query_string | sql statement |
 
+## Restrictions of the values
+
+autoexecquery.conf keeps a query in one line, and separates its values with spaces.
+The task fails, and autoexecquery.conf is not changed, when a value of the request breaks this:
+
+* every value must be a string, and planlist and queryplan must be arrays.
+* dbname, query_id and username: 1 to 62 bytes, without a space, a tab or a control character
+  (CR, LF, ...), and must not start with '#'.
+* period: one of ONE, DAY, WEEK and MONTH.
+* detail and query_string: not empty, and without a control character other than a tab.
+* the line of a query must be shorter than 4352 bytes (MAX_JOB_CONFIG_FILE_LINE_LENGTH), with
+  query_string of at most 4095 bytes.
+
 ## Description of 'userpass'
 
 * **none** or **<<AUTO_QUERY_EMPTY_PASSWD>>**: the DB user has no password.
