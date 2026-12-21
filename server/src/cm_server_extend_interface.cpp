@@ -1929,6 +1929,49 @@ int ext_read_private_data (Json::Value &request, Json::Value &response)
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
+/*
+ * temp_file_remover - removes a temporary file when it goes out of scope
+ *
+ *   path is the buffer that holds the path of the temporary file; it is
+ *   read when the remover goes out of scope, so the path may be made after
+ *   the remover. An empty path removes nothing.
+ *
+ *   Declare the remover before the stream that writes the file, so that the
+ *   stream is closed before the file is removed (Windows does not remove an
+ *   open file).
+ *
+ *   keep () leaves the file: call it when the file has to stay, e.g. it
+ *   could not be moved over the file it replaces.
+ */
+class temp_file_remover
+{
+  public:
+    explicit temp_file_remover (const char *path)
+      : m_path (path), m_keep (false)
+    {
+    }
+
+    ~temp_file_remover ()
+    {
+      if (!m_keep && m_path[0] != '\0')
+	{
+	  unlink (m_path);
+	}
+    }
+
+    void keep ()
+    {
+      m_keep = true;
+    }
+
+    temp_file_remover (const temp_file_remover &) = delete;
+    temp_file_remover &operator= (const temp_file_remover &) = delete;
+
+  private:
+    const char *m_path;
+    bool m_keep;
+};
+
 static int _find_dba_password (const string &dbname, const string &query_id, char *userpass, char *_dbmt_error)
 {
   char autoexecquery_conf_file[PATH_MAX];
@@ -1981,7 +2024,7 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
 int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 {
   char autoexecquery_conf_file[PATH_MAX];
-  char tmp_conf_file[PATH_MAX];
+  char tmp_conf_file[PATH_MAX] = "";
   char userpass[PASSWD_ENC_LENGTH];
   char line_buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   char _dbmt_error[DBMT_ERROR_MSG_SIZE];
@@ -1991,13 +2034,14 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
   Json::Value queryplan;
   string sql_script;
   string conf_item[AUTOEXECQUERY_CONF_ENTRY_NUM];
+  /* removes tmp_conf_file on every return and exception; before tmp_file, see temp_file_remover */
+  temp_file_remover tmp_conf_remover (tmp_conf_file);
   fstream conf_file;
   ofstream tmp_file;
   char detail2[TOKEN_LENGTH];
 
 
   autoexecquery_conf_file[0] = '\0';
-  tmp_conf_file[0] = '\0';
   userpass[0] = '\0';
   line_buf[0] = '\0';
   _dbmt_error[0] = '\0';
@@ -2059,6 +2103,10 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
     }
   conf_file.close();
   tmp_file.close();
+  if (tmp_file.fail())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "Temporal file write error.");
+    }
 
   index = 0;
 
@@ -2187,10 +2235,28 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       tmp_file << conf_item[7] << endl;
 
       tmp_file.close();
+      if (tmp_file.fail())
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "Temporal file write error.");
+	}
 
     }
 
-  move_file (tmp_conf_file, autoexecquery_conf_file);
+  if (move_file (tmp_conf_file, autoexecquery_conf_file) < 0)
+    {
+      char tmp[DBMT_ERROR_MSG_SIZE];
+
+      /*
+       * keep tmp_conf_file: across filesystems move_file () falls back to
+       * file_copy (), which truncates autoexecquery.conf first and removes it
+       * on a failed write, so the temp file may be the only complete copy
+       */
+      tmp_conf_remover.keep ();
+      /* the precisions keep the message within DBMT_ERROR_MSG_SIZE (-Wformat-truncation) */
+      snprintf (tmp, sizeof (tmp), "cannot replace %.2400s; the new content is kept in %.2400s",
+		autoexecquery_conf_file, tmp_conf_file);
+      return build_server_header (response, ERR_WITH_MSG, tmp);
+    }
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 
