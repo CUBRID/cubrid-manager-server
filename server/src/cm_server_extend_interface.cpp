@@ -2371,7 +2371,7 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 	       queryplan[index]["userpass"].asString() == "<<AUTO_QUERY_PASSWD_NO_CHANGES>>")
 	{
 	  if ((ret_val = _find_dba_password (conf_item[0], conf_item[1], conf_item[2], conf_item[4], userpass,
-				     _dbmt_error)) != ERR_NO_ERROR)
+					     _dbmt_error)) != ERR_NO_ERROR)
 	    {
 	      return build_server_header (response, ret_val, _dbmt_error);
 	    }
