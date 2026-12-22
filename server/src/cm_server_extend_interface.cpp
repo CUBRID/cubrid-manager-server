@@ -2139,7 +2139,7 @@ static int _find_dba_password (const string &dbname, const string &query_id, con
 {
   char autoexecquery_conf_file[PATH_MAX];
   ifstream conf_file;
-  char line_buf[LINE_MAX];
+  char line_buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   bool is_find = false;
 
   autoexecquery_conf_file[0] = '\0';
@@ -2155,7 +2155,7 @@ static int _find_dba_password (const string &dbname, const string &query_id, con
 
   strncpy (userpass, "", PASSWD_ENC_LENGTH);
 
-  while (conf_file.getline (line_buf, LINE_MAX))
+  while (conf_file.getline (line_buf, sizeof (line_buf)))
     {
       istringstream stream_buf (line_buf);
       string tmp_dbname;
