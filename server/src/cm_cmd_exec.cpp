@@ -77,6 +77,7 @@ cmd_csql (char *dbname, char *uid, char *passwd, T_CUBRID_MODE mode,
   char cmd_name[CUBRID_CMD_NAME_LEN];
   const char *argv[15];
   int argc = 0;
+  int exit_status = 0;
 
   cmd_name[0] = '\0';
   cubrid_err_file[0] = '\0';
@@ -131,16 +132,36 @@ cmd_csql (char *dbname, char *uid, char *passwd, T_CUBRID_MODE mode,
   {
     const char *extra_envp[] = TRANSACTION_NO_WAIT_MODE_ENVP;
 
-    run_child_env (argv, RUN_FOREGROUND, NULL, NULL, out_file, NULL, extra_envp);    /* csql */
+    /*
+     * csql did not run: no output to read, and an empty err_msg would be
+     * taken for success. On Windows this is also how a command line longer
+     * than CreateProcess () takes is refused (CBRD-29004).
+     */
+    if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, out_file, &exit_status, extra_envp) < 0)    /* csql */
+      {
+	unlink (out_file);
+	return NULL;
+      }
   }
 
   res = new_csql_result ();
   if (res == NULL)
     {
+      unlink (out_file);
       return NULL;
     }
 
   read_error_file (out_file, res->err_msg, ERR_MSG_SIZE);
+
+  /*
+   * On Linux a child whose execv () fails (no csql, or not executable) exits
+   * with 127 and writes nothing, and run_child_env () itself succeeds. A csql
+   * that failed without a message must not be answered as success.
+   */
+  if (res->err_msg[0] == '\0' && !ut_child_exited_ok (exit_status))
+    {
+      snprintf (res->err_msg, ERR_MSG_SIZE, "%s", "csql did not complete successfully.");
+    }
 
   unlink (out_file);
   return res;

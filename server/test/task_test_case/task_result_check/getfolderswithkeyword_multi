@@ -1,0 +1,11 @@
+[{"task":"getfolderswithkeyword",
+"token":"",
+"search_folder":"$CUBRID/tmp",
+"keyword":"test_multi_*",
+"test_value":{"folders.foldername":"test_multi_folder_1"},
+"test_no_text":"test_multi_file"},
+{"task":"getfolderswithkeyword",
+"token":"",
+"search_folder":"$CUBRID/tmp",
+"keyword":"test_multi_*",
+"test_value":{"folders.foldername":"test_multi_folder_2"}}]

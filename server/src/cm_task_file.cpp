@@ -480,13 +480,13 @@ ut_copy_file (const char *src, const char *dest, char *err_buf, size_t err_size)
 }
 
 /*
- * real_path_of () - the path the operating system really opens for the
+ * ut_get_real_path () - the path the operating system really opens for the
  *   existing file or directory `path`: on Linux realpath (), with symbolic
  *   links resolved; on Windows win_final_path (). false if it does not
  *   exist or cannot be resolved.
  */
-static bool
-real_path_of (const char *path, std::string &real)
+bool
+ut_get_real_path (const char *path, std::string &real)
 {
 #if defined (WINDOWS)
   HANDLE h;
@@ -516,7 +516,7 @@ real_path_of (const char *path, std::string &real)
 }
 
 /*
- * parent_of () - `path` without its last part, for a path real_path_of ()
+ * parent_of () - `path` without its last part, for a path ut_get_real_path ()
  *   gave ("/a/b/c" -> "/a/b", "/a" -> "/").
  */
 static std::string
@@ -580,7 +580,7 @@ owned_and_not_shared (const struct stat &st, unsigned int cms_uid, const char *w
 
 /*
  * parents_owned_and_not_shared () - every directory above `real_dir` (a real
- *   path, from real_path_of ()), up to "/", belongs to the user CMS runs as
+ *   path, from ut_get_real_path ()), up to "/", belongs to the user CMS runs as
  *   (cms_uid) or to root, and is not writable by the group or others.
  *   Whoever can write one of them can rename real_dir, or a directory on the
  *   way to it, away and put another in its place between the check and the
@@ -639,7 +639,7 @@ parents_owned_and_not_shared (const std::string &real_dir, unsigned int cms_uid,
  *   to run, with links resolved, so that the file checked is the file run.
  *
  *   - The file must be directly under script_dir, not in a subdirectory.
- *     Both are compared by their real paths (real_path_of ()), so a link in
+ *     Both are compared by their real paths (ut_get_real_path ()), so a link in
  *     script_dir that points outside it is refused, and a link that points
  *     to a file in script_dir is that file.
  *   - It must be a regular file.
@@ -676,13 +676,13 @@ ut_check_script_path (const char *script_path, const char *script_dir, unsigned 
       return false;
     }
 
-  if (!real_path_of (script_dir, real_dir))
+  if (!ut_get_real_path (script_dir, real_dir))
     {
       set_path_reason (err_buf, err_size, "the script directory does not exist", script_dir);
       return false;
     }
 
-  if (!real_path_of (script_path, real_file))
+  if (!ut_get_real_path (script_path, real_file))
     {
       set_path_reason (err_buf, err_size, "the script does not exist", script_path);
       return false;
