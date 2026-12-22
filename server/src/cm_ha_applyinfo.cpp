@@ -63,8 +63,9 @@ using std::vector;
 
 namespace
 {
-  const int PAIR_LIMIT_MS = 15000;	/* one applyinfo run */
-  const int TOTAL_LIMIT_MS = 40000;	/* one request */
+  const int PAIR_LIMIT_MS = 15000;	/* one applyinfo run of a one-pair request (the monitor thread's too) */
+  const int ALL_PAIR_LIMIT_MS = 60000;	/* one applyinfo run of all=yes */
+  const int ALL_TOTAL_LIMIT_MS = 300000;	/* an all=yes request (within the manager's 360 s) */
   const int PARALLEL = 4;
   const size_t RAW_MAX = 64 * 1024;
 
@@ -1144,8 +1145,8 @@ namespace
     return v;
   }
 
-  /* run the pairs, PARALLEL at a time, within TOTAL_LIMIT_MS (pairs not started by then: not_run) */
-  vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw)
+  /* run the pairs, PARALLEL at a time, each within pair_ms, all within total_ms (pairs not started by then: not_run) */
+  vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw, int pair_ms, int total_ms)
   {
     vector<Json::Value> res (pairs.size ());
     std::atomic<size_t> next (0);
@@ -1159,7 +1160,7 @@ namespace
 	    {
 	      return;
 	    }
-	  long long left = TOTAL_LIMIT_MS - (now_ms () - t0);
+	  long long left = total_ms - (now_ms () - t0);
 	  if (left < 1000)
 	    {
 	      Json::Value v;
@@ -1172,7 +1173,7 @@ namespace
 	      res[i] = v;
 	      continue;
 	    }
-	  res[i] = run_pair (cubrid, pairs[i], (int) (left < PAIR_LIMIT_MS ? left : PAIR_LIMIT_MS), raw);
+	  res[i] = run_pair (cubrid, pairs[i], (int) (left < pair_ms ? left : pair_ms), raw);
 	}
     };
     vector<std::thread> threads;
@@ -1186,6 +1187,48 @@ namespace
 	threads[i].join ();
       }
     return res;
+  }
+
+  /* the 8 values gethaapplyinfo always gave (strings, "" when the section did not come out) */
+  void old_values (Json::Value &v, Json::Value &out)
+  {
+    Json::Value &cd = v["copy_delay"], &ad = v["apply_delay"];
+    out["copyinglog_count"] = cd.isObject () ? cd["delayed_log_page_count"].asString () : "";
+    out["copyinglog_estimated_time"] = (cd.isObject () && cd["estimated_delay_sec"].isInt ())
+				       ? std::to_string (cd["estimated_delay_sec"].asInt ()) : "";
+    out["applyinglog_count"] = ad.isObject () ? ad["delayed_log_page_count"].asString () : "";
+    out["applyinglog_estimated_time"] = (ad.isObject () && ad["estimated_delay_sec"].isInt ())
+					? std::to_string (ad["estimated_delay_sec"].asInt ()) : "";
+    const char *src[] = { "copied_active", "active" };
+    const char *dst[] = { "copied_active_eof_lsa", "active_eof_lsa" };
+    for (size_t i = 0; i < 2; i++)
+      {
+	Json::Value lsa;
+	string s = v[src[i]].isObject () && v[src[i]]["eof_lsa"].isString () ? v[src[i]]["eof_lsa"].asString () : "";
+	size_t bar = s.find ('|');
+	lsa["pageid"] = bar == string::npos ? "" : s.substr (0, bar);
+	lsa["offset"] = bar == string::npos ? "" : s.substr (bar + 1);
+	out[dst[i]] = lsa;
+      }
+  }
+
+  /* detail=yes: every field of the run (the sections of applyinfo -v, exit_code, elapsed_ms, unparsed, the log
+     copy and apply processes, raw output when asked for); without it the result and the errors only */
+  void run_fields (Json::Value &v, Json::Value &out, bool detail)
+  {
+    if (detail)
+      {
+	Json::Value::Members keys = v.getMemberNames ();
+	for (size_t i = 0; i < keys.size (); i++)
+	  {
+	    if (keys[i] != "node" && keys[i] != "copy_log_path")	/* named remotehostname and copylogpath here */
+	      {
+		out[keys[i]] = v[keys[i]];
+	      }
+	  }
+      }
+    out["result"] = v.isMember ("result") ? v["result"] : Json::Value ("failed");
+    out["errors"] = v.isMember ("errors") ? v["errors"] : Json::Value (Json::arrayValue);
   }
 
   int fail_resp (Json::Value &response, const string &note)
@@ -1204,146 +1247,85 @@ namespace
   }
 }
 
-/* ha_applyinfo_all: dblist (optional, comma list), include_replica_peers (no), raw (yes) */
+/*
+ * gethaapplyinfo
+ * - one pair (the request and the 8 values as before; the monitor thread's): dbname, remotehostname, copylogpath.
+ *   detail=yes: the parsed applyinfo -v as well (result, errors, the sections ...; a failed run is in result and errors,
+ *   not a failed request), copylogpath may then be left out (-r only: a peer without a log copy, a replica).
+ *   raw=yes (with detail): the output of applyinfo too
+ * - all=yes: every HA database of this host (dbname: only that one) x every other node of ha_node_list
+ *   (include_replica_peers=yes: ha_replica_list too), the log copy folder from the heartbeat list or the setting;
+ *   PARALLEL at a time, ALL_PAIR_LIMIT_MS each, ALL_TOTAL_LIMIT_MS in all (pairs not started by then: not_run).
+ *   pairs[]: dbname, remotehostname, copylogpath, kind, node_state, server_state, the 8 values, result, errors
+ *   (detail=yes: every field of the run). One pair failing does not fail the request. remotehostname and copylogpath
+ *   are not used
+ */
 int
-ext_ha_applyinfo_all (Json::Value &request, Json::Value &response)
+ha_applyinfo_task (Json::Value &request, Json::Value &response)
 {
 #if defined(WINDOWS)
   return fail_resp (response, "HA is not supported on this platform");
 #else
   long long t0 = now_ms ();
-  host_view h;
-  string why;
-  if (!load_host (&h, &why))
+  bool detail = yes (request, "detail", false), raw = detail && yes (request, "raw", false);
+  if (yes (request, "all", false))
     {
-      return fail_resp (response, why);
-    }
-  vector<string> dbs = h.dbs;
-  if (request.isMember ("dblist") && request["dblist"].isString () && !trim (request["dblist"].asString ()).empty ())
-    {
-      vector<string> want = split (request["dblist"].asString (), ',');
-      dbs.clear ();
-      for (size_t i = 0; i < want.size (); i++)
+      host_view h;
+      string why;
+      if (!load_host (&h, &why))
+	{
+	  return fail_resp (response, why);
+	}
+      vector<string> dbs = h.dbs;
+      string only = request.isMember ("dbname") && request["dbname"].isString () ? trim (request["dbname"].asString ()) : "";
+      if (!only.empty ())
 	{
 	  bool ha = false;
 	  for (size_t k = 0; k < h.dbs.size (); k++)
 	    {
-	      ha = ha || h.dbs[k] == want[i];
+	      ha = ha || h.dbs[k] == only;
 	    }
-	  if (!valid_db_name (want[i]) || !ha)
+	  if (!valid_db_name (only) || !ha)
 	    {
-	      return fail_resp (response, "not an HA database of this host: " + want[i]);
+	      return fail_resp (response, "not an HA database of this host: " + only);
 	    }
-	  dbs.push_back (want[i]);
+	  dbs.assign (1, only);
 	}
-    }
-  bool reps = yes (request, "include_replica_peers", false), raw = yes (request, "raw", true);
-  vector<pair_spec> all;
-  vector<size_t> owner;
-  for (size_t i = 0; i < dbs.size (); i++)
-    {
-      vector<pair_spec> ps = pairs_of (h, dbs[i], reps, "");
-      for (size_t k = 0; k < ps.size (); k++)
+      bool reps = yes (request, "include_replica_peers", false);
+      vector<pair_spec> all;
+      for (size_t i = 0; i < dbs.size (); i++)
 	{
-	  all.push_back (ps[k]);
-	  owner.push_back (i);
+	  vector<pair_spec> ps = pairs_of (h, dbs[i], reps, "");
+	  all.insert (all.end (), ps.begin (), ps.end ());
 	}
-    }
-  response["collected_at"] = std::to_string ((long long) time (NULL));
-  vector<Json::Value> res = run_pairs (h.cubrid, all, raw);
-  Json::Value dbv (Json::arrayValue);
-  for (size_t i = 0; i < dbs.size (); i++)
-    {
-      Json::Value d;
-      d["dbname"] = dbs[i];
-      std::map<string, string>::const_iterator s = h.hb.server_state.find (dbs[i]);
-      d["server_state"] = s == h.hb.server_state.end () ? Json::Value (Json::nullValue) : Json::Value (s->second);
-      Json::Value peers (Json::arrayValue);
+      response["collected_at"] = std::to_string ((long long) time (NULL));
+      vector<Json::Value> res = run_pairs (h.cubrid, all, raw, ALL_PAIR_LIMIT_MS, ALL_TOTAL_LIMIT_MS);
+      Json::Value pairs (Json::arrayValue);
       for (size_t k = 0; k < all.size (); k++)
 	{
-	  if (owner[k] == i)
-	    {
-	      peers.append (res[k]);
-	    }
+	  Json::Value e;
+	  e["dbname"] = all[k].db;
+	  e["remotehostname"] = all[k].node;
+	  e["copylogpath"] = all[k].copy_log_path;
+	  e["kind"] = all[k].kind;
+	  e["node_state"] = all[k].node_state.empty () ? Json::Value (Json::nullValue) : Json::Value (all[k].node_state);
+	  std::map<string, string>::const_iterator s = h.hb.server_state.find (all[k].db);
+	  e["server_state"] = s == h.hb.server_state.end () ? Json::Value (Json::nullValue) : Json::Value (s->second);
+	  old_values (res[k], e);
+	  run_fields (res[k], e, detail);
+	  pairs.append (e);
 	}
-      d["peers"] = peers;
-      dbv.append (d);
+      response["host"] = host_json (h);
+      response["pairs"] = pairs;
+      response["elapsed_ms"] = (int) (now_ms () - t0);
+      return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
     }
-  response["host"] = host_json (h);
-  response["databases"] = dbv;
-  response["elapsed_ms"] = (int) (now_ms () - t0);
-  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
-#endif
-}
 
-/* ha_applyinfo: dbname, node (required), raw (yes) */
-int
-ext_ha_applyinfo (Json::Value &request, Json::Value &response)
-{
-#if defined(WINDOWS)
-  return fail_resp (response, "HA is not supported on this platform");
-#else
-  long long t0 = now_ms ();
-  string db = request.isMember ("dbname") && request["dbname"].isString () ? request["dbname"].asString () : "";
-  string node = request.isMember ("node") && request["node"].isString () ? request["node"].asString () : "";
-  if (!valid_db_name (db))
-    {
-      return fail_resp (response, "Parameter(dbname) missing or invalid in the request");
-    }
-  if (node.empty ())
-    {
-      return fail_resp (response, "Parameter(node) missing in the request");
-    }
-  host_view h;
-  string why;
-  if (!load_host (&h, &why))
-    {
-      return fail_resp (response, why);
-    }
-  bool ha = false;
-  for (size_t k = 0; k < h.dbs.size (); k++)
-    {
-      ha = ha || h.dbs[k] == db;
-    }
-  if (!ha)
-    {
-      return fail_resp (response, "not an HA database of this host: " + db);
-    }
-  vector<pair_spec> ps = pairs_of (h, db, true, node);
-  if (ps.empty ())
-    {
-      return fail_resp (response, "not another node of this host's HA lists: " + node);
-    }
-  response["collected_at"] = std::to_string ((long long) time (NULL));
-  Json::Value v = run_pair (h.cubrid, ps[0], PAIR_LIMIT_MS, yes (request, "raw", true));
-  Json::Value::Members keys = v.getMemberNames ();
-  for (size_t i = 0; i < keys.size (); i++)
-    {
-      response[keys[i]] = v[keys[i]];
-    }
-  response["dbname"] = db;
-  std::map<string, string>::const_iterator s = h.hb.server_state.find (db);
-  response["server_state"] = s == h.hb.server_state.end () ? Json::Value (Json::nullValue) : Json::Value (s->second);
-  response["host"] = host_json (h);
-  response["elapsed_ms"] = (int) (now_ms () - t0);
-  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
-#endif
-}
-
-/*
- * gethaapplyinfo: copylogpath, remotehostname, dbname -> the 8 old values (strings). The new runner and parser:
- * sections that came out are returned even when another one failed; a time limit; the engine's messages.
- */
-int
-ha_applyinfo_legacy (Json::Value &request, Json::Value &response)
-{
-#if defined(WINDOWS)
-  return fail_resp (response, "HA is not supported on this platform");
-#else
-  const char *keys[] = { "copylogpath", "remotehostname", "dbname" };
+  const char *keys[] = { "copylogpath", "remotehostname", "dbname" };	/* the order of the old checks */
   for (size_t i = 0; i < 3; i++)
     {
-      if (!request.isMember (keys[i]) || !request[keys[i]].isString ())
+      /* detail=yes: copylogpath may be left out (-r only) */
+      if ((!request.isMember (keys[i]) || !request[keys[i]].isString ()) && !(detail && i == 0))
 	{
 	  return build_server_header (response, ERR_PARAM_MISSING,
 				      (string ("Parameter(") + keys[i] + ") missing in the request").c_str ());
@@ -1351,11 +1333,11 @@ ha_applyinfo_legacy (Json::Value &request, Json::Value &response)
     }
   char err[DBMT_ERROR_MSG_SIZE] = { 0 };
   pair_spec p;
-  p.copy_log_path = request["copylogpath"].asString ();
+  p.copy_log_path = request.isMember ("copylogpath") && request["copylogpath"].isString () ? request["copylogpath"].asString () : "";
   p.node = request["remotehostname"].asString ();
   p.db = request["dbname"].asString ();
   p.kind = "node";
-  if (!is_authorized_filename (p.copy_log_path.c_str (), FOR_READ, err))
+  if ((!detail || !p.copy_log_path.empty ()) && !is_authorized_filename (p.copy_log_path.c_str (), FOR_READ, err))
     {
       return build_server_header (response, ERR_FILE_OPEN_FAIL, err);
     }
@@ -1364,9 +1346,9 @@ ha_applyinfo_legacy (Json::Value &request, Json::Value &response)
       return fail_resp (response, "invalid dbname or remotehostname");
     }
   string cubrid = env_or ("CUBRID", "");
-  Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, false);
+  Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, raw);
   string res = v["result"].asString ();
-  if (res == "timeout" || res == "failed")
+  if (!detail && (res == "timeout" || res == "failed"))
     {
       string msg = "applyinfo " + res;
       if (v["errors"].size () > 0)
@@ -1375,24 +1357,12 @@ ha_applyinfo_legacy (Json::Value &request, Json::Value &response)
 	}
       return fail_resp (response, msg);
     }
-  /* the old values: strings, "" when the section did not come out */
-  Json::Value &cd = v["copy_delay"], &ad = v["apply_delay"];
-  response["copyinglog_count"] = cd.isObject () ? cd["delayed_log_page_count"].asString () : "";
-  response["copyinglog_estimated_time"] = (cd.isObject () && cd["estimated_delay_sec"].isInt ())
-					  ? std::to_string (cd["estimated_delay_sec"].asInt ()) : "";
-  response["applyinglog_count"] = ad.isObject () ? ad["delayed_log_page_count"].asString () : "";
-  response["applyinglog_estimated_time"] = (ad.isObject () && ad["estimated_delay_sec"].isInt ())
-      ? std::to_string (ad["estimated_delay_sec"].asInt ()) : "";
-  const char *src[] = { "copied_active", "active" };
-  const char *dst[] = { "copied_active_eof_lsa", "active_eof_lsa" };
-  for (size_t i = 0; i < 2; i++)
+  old_values (v, response);
+  if (detail)
     {
-      Json::Value lsa;
-      string s = v[src[i]].isObject () && v[src[i]]["eof_lsa"].isString () ? v[src[i]]["eof_lsa"].asString () : "";
-      size_t bar = s.find ('|');
-      lsa["pageid"] = bar == string::npos ? "" : s.substr (0, bar);
-      lsa["offset"] = bar == string::npos ? "" : s.substr (bar + 1);
-      response[dst[i]] = lsa;
+      response["collected_at"] = std::to_string ((long long) time (NULL));
+      run_fields (v, response, true);
+      response["elapsed_ms"] = (int) (now_ms () - t0);
     }
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 #endif

@@ -89,8 +89,6 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"writeprivatedata", 0, ext_write_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"setautoexecquery", 0, ext_set_autoexec_query, AU_DBC | AU_DBO | AU_JOB},
   {"gethaapplyinfo", 0, ext_get_ha_apply_info, AU_ANY},
-  {"ha_applyinfo_all", 0, ext_ha_applyinfo_all, AU_ANY},
-  {"ha_applyinfo", 0, ext_ha_applyinfo, AU_ANY},
   {"adddbmtuser_new", 0, ext_add_dbmt_user_new, AU_ADMIN},
   {"updatedbmtuser_new", 0, ext_update_dbmt_user_new, AU_ADMIN},
   {"getdbmtuserinfo_new", 0, ext_get_dbmt_user_info_new, AU_DBC | AU_DBO},
@@ -2151,10 +2149,10 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
 }
 
-/* the old request and response; the runner and the parser are those of ha_applyinfo (cm_ha_applyinfo.cpp) */
+/* one pair as before, detail=yes, all=yes (cm_ha_applyinfo.cpp ha_applyinfo_task) */
 int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
 {
-  return ha_applyinfo_legacy (request, response);
+  return ha_applyinfo_task (request, response);
 }
 
 int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)

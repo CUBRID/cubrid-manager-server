@@ -24,11 +24,8 @@
 
 #include <json/json.h>
 
-/* every HA database of this host x every other node: one call, all pairs */
-int ext_ha_applyinfo_all (Json::Value &request, Json::Value &response);
-/* one database and one other node */
-int ext_ha_applyinfo (Json::Value &request, Json::Value &response);
-/* gethaapplyinfo: the old request and response, filled by the new runner and parser */
-int ha_applyinfo_legacy (Json::Value &request, Json::Value &response);
+/* gethaapplyinfo: one pair as before (the 8 values), detail=yes (the parsed applyinfo -v), all=yes (every pair of
+   this host's HA databases and other nodes, pairs[]) */
+int ha_applyinfo_task (Json::Value &request, Json::Value &response);
 
 #endif /* _CM_HA_APPLYINFO_H_ */
