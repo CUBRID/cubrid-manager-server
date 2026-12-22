@@ -252,13 +252,15 @@ namespace
     run_result r;
     long long t0 = now_ms ();
     int po[2], pe[2];
-    if (pipe (po) != 0)
+    /* close-on-exec from the start: the pairs run in threads, and a child another thread forks in between must not
+       keep a write end of this pipe (the reader would never see its end) */
+    if (pipe2 (po, O_CLOEXEC) != 0)
       {
 	r.exec_failed = true;
 	r.err = string ("pipe: ") + strerror (errno);
 	return r;
       }
-    if (pipe (pe) != 0)
+    if (pipe2 (pe, O_CLOEXEC) != 0)
       {
 	close (po[0]);
 	close (po[1]);
@@ -319,9 +321,7 @@ namespace
       }
     close (po[1]);
     close (pe[1]);
-    fcntl (po[0], F_SETFD, FD_CLOEXEC);
-    fcntl (pe[0], F_SETFD, FD_CLOEXEC);
-    bool open_o = true, open_e = true;
+    bool open_o = true, open_e = true, poll_failed = false;
     char buf[8192];
     while (open_o || open_e)
       {
@@ -348,6 +348,9 @@ namespace
 	int rc = poll (p, n, (int) (left > 1000 ? 1000 : left));
 	if (rc < 0 && errno != EINTR)
 	  {
+	    /* the output cannot be read any more: the command is ended as on the time limit, and said */
+	    poll_failed = true;
+	    r.err += string ("poll: ") + strerror (errno);
 	    break;
 	  }
 	if (rc <= 0)
@@ -379,7 +382,7 @@ namespace
 	      }
 	  }
       }
-    if (r.timed_out)
+    if (r.timed_out || poll_failed)
       {
 	kill (-pid, SIGKILL);
 	kill (pid, SIGKILL);
@@ -402,6 +405,10 @@ namespace
 	  {
 	    r.exit_code = -1;
 	  }
+      }
+    if (poll_failed)
+      {
+	r.exec_failed = true;
       }
     r.elapsed_ms = now_ms () - t0;
     return r;
