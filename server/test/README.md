@@ -510,7 +510,7 @@ task_test_case/task_result_check/11_4/<case>.result
 ```
 
 버전은 `-a` / `-fc`에 **맨 인자**로 준다. `11.4`와 `11_4` 둘 다 인식하고, 생략하면
-`DEFAULT_VERSION`(현재 `11_4`)을 쓴다. 목록 파일은 `.txt`로 끝나고 버전은 `숫자_숫자`
+`DEFAULT_VERSION`(현재 `11_5`)을 쓴다. 목록 파일은 `.txt`로 끝나고 버전은 `숫자_숫자`
 꼴이라 순서에 상관없이 구분된다. 모르는 버전은 거부한다.
 
 ```sh
@@ -520,6 +520,14 @@ task_test_case/task_result_check/11_4/<case>.result
 
 디렉터리는 `KNOWN_VERSIONS`(`10_2`, `11_0`, `11_2`, `11_4`, `11_5`)에 선언되어 있다.
 새 버전을 추가하려면 여기에 넣고 그 버전 엔진에서 `-a`를 한 번 돌리면 된다.
+
+11.5는 엔진에 release 브랜치가 아직 없으므로, `11_5/` 기준값은 CMS API test workflow가
+빌드하는 엔진 `develop` 최신 소스를 따른다. develop의 엔진 변경으로 응답이 바뀌면 기준값을
+그 응답으로 갱신하므로, 그보다 오래된 11.5 빌드에서는 맞지 않는 케이스가 생긴다. 예를 들어
+CBRD-29163은 CBRD-27508 (HA 시스템 클래스 추가) 과 CBRD-28648 (`broker_restart` 뒤 CAS
+상태) 에 맞춰 `classinfo`, `compactdb`, `userinfo` 계열과 `getdiagdata` 계열을 갱신했다.
+오래된 11.5 빌드로 `-fc`를 돌리려면 엔진을 develop 최신으로 올리거나, 그 빌드에서 `-a 11.5`로
+기준값을 다시 만들어 비교한다. 이렇게 만든 기준값은 커밋하지 않는다.
 
 버전을 나눈 이유가 되는 실제 사례가 있다. `dbmtuserlogin`은 11.4에서는 성공하지만
 11.5에서는 실패한다. CMS가 던지는 고정 SQL이 `db_user.groups`의 원소를 객체로 보고
