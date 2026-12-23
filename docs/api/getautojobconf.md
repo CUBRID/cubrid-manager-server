@@ -33,7 +33,7 @@ Reading the automation job settings needs the same authority as writing them wit
 | note | if failed, a brief description will be given here |
 | jobconf | the saved configuration of `service` as `setautojobconf` saved it; null if nothing is saved yet |
 
-* The mail password of `mail_config` is never returned, neither in plain text nor in its stored form: `jobconf` of `mail_config` (and `mail_config` in the whole configuration) has no `password`. To keep the saved password, send `mail_config` back to `setautojobconf` without `password`.
+* The mail password of `mail_config` is never returned, neither in plain text nor in its stored form: `jobconf` of `mail_config` (and `mail_config` in the whole configuration) has no `password`. To keep the saved password, send `mail_config` back to `setautojobconf` without `password` and with the same `username`.
 
 ## Response Sample
 

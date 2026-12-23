@@ -77,6 +77,7 @@ cmd_csql (char *dbname, char *uid, char *passwd, T_CUBRID_MODE mode,
   char cmd_name[CUBRID_CMD_NAME_LEN];
   const char *argv[15];
   int argc = 0;
+  int exit_status = 0;
 
   cmd_name[0] = '\0';
   cubrid_err_file[0] = '\0';
@@ -131,16 +132,36 @@ cmd_csql (char *dbname, char *uid, char *passwd, T_CUBRID_MODE mode,
   {
     const char *extra_envp[] = TRANSACTION_NO_WAIT_MODE_ENVP;
 
-    run_child_env (argv, RUN_FOREGROUND, NULL, NULL, out_file, NULL, extra_envp);    /* csql */
+    /*
+     * csql did not run: no output to read, and an empty err_msg would be
+     * taken for success. On Windows this is also how a command line longer
+     * than CreateProcess () takes is refused (CBRD-29004).
+     */
+    if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, out_file, &exit_status, extra_envp) < 0)    /* csql */
+      {
+	unlink (out_file);
+	return NULL;
+      }
   }
 
   res = new_csql_result ();
   if (res == NULL)
     {
+      unlink (out_file);
       return NULL;
     }
 
   read_error_file (out_file, res->err_msg, ERR_MSG_SIZE);
+
+  /*
+   * On Linux a child whose execv () fails (no csql, or not executable) exits
+   * with 127 and writes nothing, and run_child_env () itself succeeds. A csql
+   * that failed without a message must not be answered as success.
+   */
+  if (res->err_msg[0] == '\0' && !ut_child_exited_ok (exit_status))
+    {
+      snprintf (res->err_msg, ERR_MSG_SIZE, "%s", "csql did not complete successfully.");
+    }
 
   unlink (out_file);
   return res;
@@ -1032,15 +1053,37 @@ static bool is_valid_volume_description (char *str)
   return true;
 }
 
-static bool is_valid_file_description (char *str)
+/*
+ * is_valid_file_description () - check whether a line of the "Detailed space
+ *   description for files" section of 'cubrid spacedb -p' is a file type row
+ *   to report.
+ *   return: true if the first word of the line is a file type label
+ *   str (in): a trimmed line of the spacedb output
+ *
+ *   The labels are the ones util_cs.c prints, in SPACEDB_FILE_TYPE order.
+ *   OOS is printed from 11.5 (CBRD-27350). An engine that does not print it
+ *   has no OOS line, so the same list serves both. The "-" total row is not
+ *   a file type and is left out.
+ */
+static bool is_valid_file_description (const char *str)
 {
-  if (strncmp (str, "INDEX", 5) != 0 && strncmp (str, "HEAP", 4) != 0 &&
-      strncmp (str, "SYSTEM", 6) != 0 && strncmp (str, "TEMP", 4) != 0)
+  static const char *file_type_labels[] = { "INDEX", "HEAP", "OOS", "SYSTEM", "TEMP" };
+  char first_word[COLUMN_VALUE_MAX_SIZE];
+
+  if (sscanf (str, "%31s", first_word) != 1)
     {
       return false;
     }
 
-  return true;
+  for (size_t i = 0; i < sizeof (file_type_labels) / sizeof (file_type_labels[0]); i++)
+    {
+      if (strcmp (first_word, file_type_labels[i]) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
 }
 
 static void
@@ -1343,7 +1386,7 @@ void SpaceDbResultNewFormat::create_result (nvplist *res)
       nv_add_nvp (res, "close", "spaceinfo");
     }
 
-  for (int i = 0; i < FILES_DESCRIPTION_NUM_LINES; i++)
+  for (size_t i = 0; i < fileSpaceDescriptions.size (); i++)
     {
       nv_add_nvp (res, "open", "fileinfo");
       nv_add_nvp (res, "data_type", fileSpaceDescriptions[i].data_type);
@@ -1743,26 +1786,27 @@ void SpaceDbResultNewFormat::read_spacedb_output (FILE *fp)
 	}
     }
 
-  index = 0;
-
+  /*
+   * Each file type row the engine prints is kept, so the response has as many
+   * fileinfo items as the rows of the engine in use.
+   */
   while (fgets (str_buf, sizeof (str_buf), fp))
     {
+      FileSpaceDescription file_desc;
+
       ut_trim (str_buf);
 
       if (!is_valid_file_description (str_buf))
 	{
 	  continue;
 	}
-      if (index < FILES_DESCRIPTION_NUM_LINES)
+      if (sscanf (str_buf, "%31s %d %d %d %d %d", file_desc.data_type, &file_desc.file_count,
+		  &file_desc.used_size, &file_desc.file_table_size, &file_desc.reserved_size,
+		  &file_desc.total_size) != 6)
 	{
-	  sscanf (str_buf, "%31s %d %d %d %d %d\n", fileSpaceDescriptions[index].data_type,
-		  &fileSpaceDescriptions[index].file_count,
-		  &fileSpaceDescriptions[index].used_size,
-		  &fileSpaceDescriptions[index].file_table_size,
-		  &fileSpaceDescriptions[index].reserved_size,
-		  &fileSpaceDescriptions[index].total_size);
-	  index++;
+	  continue;
 	}
+      fileSpaceDescriptions.push_back (file_desc);
     }
 
   fclose (fp);

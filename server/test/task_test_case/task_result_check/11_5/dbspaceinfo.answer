@@ -44,6 +44,14 @@
          "used_size": "<volatile>"
       },
       {
+         "data_type": "OOS",
+         "file_count": "<volatile>",
+         "file_table_size": "<volatile>",
+         "reserved_size": "<volatile>",
+         "total_size": "<volatile>",
+         "used_size": "<volatile>"
+      },
+      {
          "data_type": "SYSTEM",
          "file_count": "<volatile>",
          "file_table_size": "<volatile>",

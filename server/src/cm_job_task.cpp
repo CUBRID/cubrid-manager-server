@@ -75,6 +75,7 @@
 #include "cm_server_autoupdate.h"
 #include "cm_ssl_cert.h"
 #include "cm_db_user_sql.h"
+#include "cm_arg_limit.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
 #endif
@@ -88,6 +89,7 @@
 #include <sstream>
 #include <vector>
 #include <set>
+#include <stdexcept>
 #include <algorithm>
 
 #include<assert.h>
@@ -245,6 +247,46 @@ typedef struct
   long long worker_start_time;
 } T_STATDUMP_STAT;
 
+/*
+ * T_STATDUMP_CANDIDATE - a statdump found running at cub_manager startup
+ * that carries STATDUMP_OWNER_ENV, i.e. one a previous cub_manager
+ * started. dbname is without "@host" (the statdump_daemon key), and the
+ * start times are in the units of _get_proc_start_time ().
+ */
+typedef struct
+{
+  string dbname;
+  int interval;
+  int dispatcher_pid;
+  long long dispatcher_start_time;
+  int worker_pid;
+  long long worker_start_time;
+  time_t started;
+} T_STATDUMP_CANDIDATE;
+
+typedef enum
+{
+  COLLECT_STATDUMP_OK,           /* candidates holds every statdump found */
+  COLLECT_STATDUMP_UNSUPPORTED,  /* not implemented on this platform */
+  COLLECT_STATDUMP_FAILED        /* the process list could not be read */
+} T_COLLECT_STATDUMP_RESULT;
+
+typedef enum
+{
+  TARGET_CLASS_FILE_NOT_GIVEN,   /* neither key: the task covers every class */
+  TARGET_CLASS_FILE_GIVEN,       /* "input-class-file": the client's own file */
+  TARGET_CLASS_FILE_CREATED,     /* "class-names" written to a temporary file the caller removes */
+  TARGET_CLASS_FILE_EMPTY,       /* "class-names" without any class name */
+  TARGET_CLASS_FILE_FAILED       /* *err_code and _dbmt_error tell why */
+} T_TARGET_CLASS_FILE;
+
+typedef enum
+{
+  STATDUMP_PROC_MATCHED,     /* a statdump a cub_manager of this CUBRID started */
+  STATDUMP_PROC_NOT_OURS,    /* any other process */
+  STATDUMP_PROC_UNREADABLE   /* gone, or its information could not be read */
+} T_STATDUMP_PROC_MATCH;
+
 typedef struct
 {
   char sql_id [128];
@@ -260,6 +302,24 @@ static map <string, T_STATDUMP_STAT> statdump_daemon;
 #define	STATD_STARTING	0
 #define	STATD_RUNNING	1
 #define	STATD_STOPPING	2
+
+/*
+ * values of the "launch" key in the start_statdump response
+ */
+#define STATDUMP_LAUNCH_NEW       "new"
+#define STATDUMP_LAUNCH_EXISTING  "existing"
+
+/*
+ * environment entry given to every statdump that start_statdump runs. The
+ * dispatcher and the worker both inherit it, so that it tells the
+ * statdump processes cub_manager started apart from the ones run by
+ * anyone else, also after cub_manager is restarted.
+ */
+#define STATDUMP_OWNER_ENV_NAME   "CMS_STATDUMP_OWNER"
+#define STATDUMP_OWNER_ENV        STATDUMP_OWNER_ENV_NAME "=1"
+
+/* digits of the longest interval taken, so that it always fits in int */
+#define MAX_STATDUMP_INTERVAL_DIGITS  9
 
 
 #if defined(WINDOWS)
@@ -367,6 +427,23 @@ static void _op_print_br_diagdata_to_res (nvplist *res,
 static int _write_conf_to_file (nvplist *req, char *conf_path, char *_dbmt_error);
 static int _get_folders_with_keyword (char *search_folder_path,
 				      const char *keyword, nvplist *res, char *_dbmt_error);
+
+#define FOLDER_KEYWORD_MAX_LEN 255
+
+typedef enum
+{
+  FOLDER_KEYWORD_VALID,
+  FOLDER_KEYWORD_EMPTY,
+  FOLDER_KEYWORD_TOO_LONG,
+  FOLDER_KEYWORD_PATH_CHAR,
+  FOLDER_KEYWORD_PARENT_DIR,
+  FOLDER_KEYWORD_INVALID_CHAR
+} FOLDER_KEYWORD_CHECK;
+
+static FOLDER_KEYWORD_CHECK check_folder_keyword (const char *keyword);
+static void format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error);
+static void add_folder_to_list (nvplist *res, const char *folder_name);
+static void add_empty_folder_list (nvplist *res);
 static int _get_block_from_log (FILE *fp, char *block_buf, int len);
 static int
 _update_nvplist_name (nvplist *ref, const char *name, const char *value);
@@ -400,7 +477,12 @@ static int schema_file_not_exist (const char *schema_list_file, char *_dbmt_erro
 static int expand_path (const char *src, char *dst, int dest_len);
 
 static int is_ha_updates_disabled (char *dbname, char *_dbmt_error);
-static int create_input_class_file (nvplist *req, nvplist *res, const char *filename, char *_dbmt_error);
+static int create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error);
+static T_TARGET_CLASS_FILE prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
+    char *tmp_class_file, size_t tmp_class_file_size,
+    const char **class_file, int *err_code, char *_dbmt_error);
+static bool has_invalid_class_name (nvplist *req, char *_dbmt_error);
+static bool has_request_key (nvplist *req, const char *key);
 
 static char *allowed_env[]=
 {
@@ -5156,24 +5238,112 @@ ts_optimizedb (nvplist *req, nvplist *res, char *_dbmt_error)
   return cm_ts_optimizedb (req, res, _dbmt_error); /* server already running (CS mode): call cm_common libs */
 }
 
+/*
+ * has_invalid_class_name () - check the "class-names" values of req before
+ *   they are written to the file handed to a utility, one class name per
+ *   line. A name with a newline or any other control character would break
+ *   the format of the file, so it is refused here.
+ *
+ *   An empty name is refused as well. json_to_nv () keeps an empty string
+ *   as a value without a buffer, which nv_get_val () answers as NULL. When
+ *   the first value of "class-names" is empty, the request would look as if
+ *   it had no "class-names", and the whole database would be the target.
+ *
+ *   req (in)   : client request.
+ *   _dbmt_error (out) : error message buffer, set when true is returned.
+ *
+ *   return : true if a value of "class-names" is empty or has a control
+ *            character, false otherwise.
+ */
+static bool
+has_invalid_class_name (nvplist *req, char *_dbmt_error)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+  const unsigned char *p;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name == NULL || strcmp (name, "class-names") != 0)
+	{
+	  continue;
+	}
+
+      if (value == NULL || value[0] == '\0')
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "A class name in 'class-names' is empty");
+	  return true;
+	}
+
+      for (p = (const unsigned char *) value; *p != '\0'; p++)
+	{
+	  if (*p < 0x20 || *p == 0x7f)
+	    {
+	      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+			"A class name in 'class-names' has a newline or a control character");
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * has_request_key () - check whether req has key, whatever its value.
+ *   nv_get_val () cannot tell a key given with an empty value from a key
+ *   not given: json_to_nv () keeps an empty string as a value without a
+ *   buffer, which nv_get_val () answers as NULL.
+ *
+ *   req (in)   : client request.
+ *   key (in)   : the key to look for.
+ *
+ *   return : true if req has key, false otherwise.
+ */
+static bool
+has_request_key (nvplist *req, const char *key)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name != NULL && strcmp (name, key) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
 int
 ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   char dbname_at_hostname[MAXHOSTNAMELEN + DB_NAME_LEN];
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char task_name[TASKNAME_LEN];
-  const char *argv[7];
+  char class_names_file[PATH_MAX];
+  const char *argv[9];
   T_DB_SERVICE_MODE db_mode;
 
   int ha_mode = 0;
   int argc = 0;
   int retval = 0;
+  int class_file_err = ERR_NO_ERROR;
+  const char *class_file = NULL;
+  T_TARGET_CLASS_FILE target_class_file = TARGET_CLASS_FILE_NOT_GIVEN;
 
   char *dbname = NULL;
   char *repair_db = NULL;
 
   dbname_at_hostname[0] = '\0';
   cmd_name[0] = '\0';
+  class_names_file[0] = '\0';
 
   if ((repair_db = nv_get_val (req, "repairdb")) == NULL)
     {
@@ -5216,6 +5386,51 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
       argv[argc++] = "--" CHECK_REPAIR_L;
     }
 
+  /*
+   * "input-class-file" is a file on the CMS host, handed to cubrid checkdb as
+   * it is. cubrid checkdb prints what it cannot take as a class name, and the
+   * response carries the output, so only a path the DB utility tasks may use
+   * is taken: under allowed_db_dirs of cm.conf (default $CUBRID_DATABASES) or
+   * a directory of the database. An empty value is refused rather than taken
+   * as no "input-class-file".
+   */
+  if (has_request_key (req, "input-class-file"))
+    {
+      const char *input_class_file = nv_get_val (req, "input-class-file");
+
+      if (input_class_file == NULL)
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "'input-class-file' is empty");
+	  return ERR_WITH_MSG;
+	}
+
+      if (!is_authorized_db_path (input_class_file, dbname, _dbmt_error))
+	{
+	  return ERR_WITH_MSG;
+	}
+    }
+
+  if (has_invalid_class_name (req, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  /* once the temporary file of "class-names" is created, it is removed at the end of this function */
+  target_class_file = prepare_target_class_file (req, "checkdb_input_class", TS_CHECKDB,
+		      class_names_file, sizeof (class_names_file),
+		      &class_file, &class_file_err, _dbmt_error);
+  if (target_class_file == TARGET_CLASS_FILE_FAILED || target_class_file == TARGET_CLASS_FILE_EMPTY)
+    {
+      /* "class-names" without any class name is refused, not taken as the whole database */
+      return class_file_err;
+    }
+
+  if (class_file != NULL)
+    {
+      argv[argc++] = "-" CHECK_INPUT_FILE_S;
+      argv[argc++] = class_file;
+    }
+
   if (ha_mode != 0)
     {
       append_host_to_dbname (dbname_at_hostname, dbname,
@@ -5231,6 +5446,11 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   strncpy (task_name, "checkdb", TASKNAME_LEN);
   retval = run_child_with_msg (argv, 1, task_name, NULL, _dbmt_error);
+
+  if (target_class_file == TARGET_CLASS_FILE_CREATED)
+    {
+      unlink (class_names_file);
+    }
 
   return retval;
 }
@@ -5408,23 +5628,31 @@ statdump_finale:
 /*
  * create_input_class_file () - write the "class-names" values of req to
  *   filename, one class name per line, so the resulting file can be
- *   handed to compactdb the same way a user supplied "input-class-file"
- *   is.
+ *   handed to a utility (checkdb, compactdb) the same way a user supplied
+ *   "input-class-file" is.
+ *
+ *   A list cut short (no space left in dbmt_tmp_dir, a quota) would make
+ *   the utility run on part of the classes and still succeed, so a failed
+ *   write, including the one fclose () flushes, fails the whole file: it is
+ *   removed and no utility is run.
  *
  *   req (in)   : client request.
- *   res (in)   : client response
  *   filename (in) : path of the temporary file to create.
  *   _dbmt_error (out) : error message buffer.
  *
- *   return : ERR_NO_ERROR on success, an ERR_ code on failure.
+ *   return : ERR_NO_ERROR on success, ERR_TMPFILE_OPEN_FAIL when the file
+ *            cannot be created, ERR_WITH_MSG when it cannot be written,
+ *            ERR_PARAM_MISSING when "class-names" has no class name. No
+ *            file is left unless ERR_NO_ERROR is returned.
  */
 static int
-create_input_class_file (nvplist *req, nvplist *res, const char *filename, char *_dbmt_error)
+create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error)
 {
   int i;
   char *name = NULL;
   char *value = NULL;
   int class_cnt = 0;
+  int write_errno = 0;
   FILE *fp;
 
   fp = fopen (filename, "w");
@@ -5439,12 +5667,33 @@ create_input_class_file (nvplist *req, nvplist *res, const char *filename, char 
       nv_lookup (req, i, &name, &value);
       if ((name != NULL) && (strcmp (name, "class-names") == 0) && (value != NULL) && (value[0] != '\0'))
 	{
-	  fprintf (fp, "%s\n", value);
+	  if (fprintf (fp, "%s\n", value) < 0)
+	    {
+	      write_errno = errno;
+	      break;
+	    }
 	  class_cnt++;
 	}
     }
 
-  fclose (fp);
+  if (write_errno == 0 && ferror (fp))
+    {
+      write_errno = (errno != 0) ? errno : EIO;
+    }
+
+  /* fclose () writes what is still buffered: a full disk is often found only here */
+  if (fclose (fp) != 0 && write_errno == 0)
+    {
+      write_errno = errno;
+    }
+
+  if (write_errno != 0)
+    {
+      unlink (filename);
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "cannot write the class names to a temporary file: %s",
+		strerror (write_errno));
+      return ERR_WITH_MSG;
+    }
 
   if (class_cnt == 0)
     {
@@ -5454,6 +5703,98 @@ create_input_class_file (nvplist *req, nvplist *res, const char *filename, char 
     }
 
   return ERR_NO_ERROR;
+}
+
+/*
+ * prepare_target_class_file () - find the file that lists the target
+ *   classes of a utility given by the "input-class-file" or the
+ *   "class-names" key of req. "class-names" is written to a temporary
+ *   file in dbmt_tmp_dir by create_input_class_file (). The two keys
+ *   cannot be given together.
+ *
+ *   req (in)   : client request.
+ *   tmp_prefix (in) : prefix of the temporary file for "class-names".
+ *   task_code (in) : task code for the name of the temporary file.
+ *   tmp_class_file (out) : path of the temporary file. it is set only when
+ *                          TARGET_CLASS_FILE_CREATED is returned, and the
+ *                          caller removes the file when the utility ends.
+ *   tmp_class_file_size (in) : size of tmp_class_file.
+ *   class_file (out) : the file to hand to the utility, set when
+ *                      TARGET_CLASS_FILE_GIVEN or TARGET_CLASS_FILE_CREATED
+ *                      is returned, otherwise NULL.
+ *   err_code (out) : ERR_ code when TARGET_CLASS_FILE_FAILED or
+ *                    TARGET_CLASS_FILE_EMPTY is returned, otherwise
+ *                    ERR_NO_ERROR.
+ *   _dbmt_error (out) : error message buffer.
+ *
+ *   return : TARGET_CLASS_FILE_NOT_GIVEN when neither key is given,
+ *            TARGET_CLASS_FILE_GIVEN for "input-class-file",
+ *            TARGET_CLASS_FILE_CREATED for "class-names",
+ *            TARGET_CLASS_FILE_EMPTY when "class-names" has no class name
+ *            (no file is left), TARGET_CLASS_FILE_FAILED on error (no file
+ *            is left).
+ */
+static T_TARGET_CLASS_FILE
+prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
+			   char *tmp_class_file, size_t tmp_class_file_size,
+			   const char **class_file, int *err_code, char *_dbmt_error)
+{
+  const char *input_class_file = nv_get_val (req, "input-class-file");
+  const char *class_names = nv_get_val (req, "class-names");
+  int retval;
+
+  *class_file = NULL;
+  *err_code = ERR_NO_ERROR;
+  tmp_class_file[0] = '\0';
+
+  if (input_class_file != NULL && class_names != NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Use only one of the two keys: 'input-class-file' or 'class-names'");
+      *err_code = ERR_WITH_MSG;
+      return TARGET_CLASS_FILE_FAILED;
+    }
+
+  if (input_class_file == NULL && class_names == NULL)
+    {
+      return TARGET_CLASS_FILE_NOT_GIVEN;
+    }
+
+  if (class_names != NULL)
+    {
+      gen_tempfile_path (tmp_class_file, sco.dbmt_tmp_dir, tmp_prefix, task_code, tmp_class_file_size);
+
+      /* create_input_class_file () leaves no file unless it succeeds */
+      retval = create_input_class_file (req, tmp_class_file, _dbmt_error);
+      if (retval == ERR_PARAM_MISSING)
+	{
+	  tmp_class_file[0] = '\0';
+	  *err_code = retval;
+	  return TARGET_CLASS_FILE_EMPTY;
+	}
+      else if (retval != ERR_NO_ERROR)
+	{
+	  tmp_class_file[0] = '\0';
+	  *err_code = retval;
+	  return TARGET_CLASS_FILE_FAILED;
+	}
+
+      input_class_file = tmp_class_file;
+    }
+
+  if (access (input_class_file, F_OK) < 0)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "input-class_file does not exists: %s", input_class_file);
+      if (class_names != NULL)
+	{
+	  unlink (tmp_class_file);
+	  tmp_class_file[0] = '\0';
+	}
+      *err_code = ERR_WITH_MSG;
+      return TARGET_CLASS_FILE_FAILED;
+    }
+
+  *class_file = input_class_file;
+  return (class_names != NULL) ? TARGET_CLASS_FILE_CREATED : TARGET_CLASS_FILE_GIVEN;
 }
 
 int
@@ -5473,8 +5814,9 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
   int argc = 0;
   int retval = ERR_NO_ERROR;
   int createtmpfile = 0;
-  char *input_class_file = NULL;
-  char *class_names = NULL;
+  int class_file_err = ERR_NO_ERROR;
+  const char *class_file = NULL;
+  T_TARGET_CLASS_FILE target_class_file = TARGET_CLASS_FILE_NOT_GIVEN;
 
   char *dbname = NULL;
   char *verbose = NULL;
@@ -5536,51 +5878,23 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-  input_class_file = nv_get_val (req, "input-class-file");
-  class_names = nv_get_val (req, "class-names");
-
-  if (input_class_file != NULL && class_names != NULL)
+  target_class_file = prepare_target_class_file (req, "compactdb_input_class", TS_COMPACTDB,
+		      class_names_file, sizeof (class_names_file),
+		      &class_file, &class_file_err, _dbmt_error);
+  if (target_class_file == TARGET_CLASS_FILE_FAILED)
     {
-      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Use only one of the two keys: 'input-class-file' or 'class-names'");
-      return ERR_WITH_MSG;
+      return class_file_err;
+    }
+  else if (target_class_file == TARGET_CLASS_FILE_EMPTY)
+    {
+      /* compactdb covers every class, and the request still answers the error */
+      retval = class_file_err;
     }
 
-
-  if (class_names != NULL)
+  if (class_file != NULL)
     {
-      gen_tempfile_path (class_names_file, sco.dbmt_tmp_dir, "compactdb_input_class", TS_COMPACTDB, PATH_MAX);
-
-      retval = create_input_class_file (req, res, class_names_file, _dbmt_error);
-      if (retval == ERR_TMPFILE_OPEN_FAIL)
-	{
-	  return retval;
-	}
-      else if (retval == ERR_NO_ERROR)
-	{
-	  input_class_file = class_names_file;
-	}
-      else
-	{
-	  unlink (class_names_file);
-	  class_names = NULL;
-	}
-
-    }
-
-  if (input_class_file)
-    {
-      if (access (input_class_file, F_OK) < 0)
-	{
-	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "input-class_file does not exists: %s", input_class_file);
-	  if (class_names != NULL)
-	    {
-	      unlink (class_names_file);
-	    }
-	  return ERR_WITH_MSG;
-	}
-
       argv[argc++] = "-" COMPACT_INPUT_CLASS_FILE_S;
-      argv[argc++] = input_class_file;
+      argv[argc++] = class_file;
     }
 
   snprintf (dbname_at_hostname, sizeof (dbname_at_hostname), "%s%s", dbname, ha_mode ? "@localhost" : "");
@@ -5633,7 +5947,7 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
 rm_tmpfile:
   unlink (out_file);
   unlink (err_file);
-  if (class_names != NULL)
+  if (target_class_file == TARGET_CLASS_FILE_CREATED)
     {
       unlink (class_names_file);
     }
@@ -10857,6 +11171,46 @@ analyzecaslog_mutex (void)
   return &h.m;
 }
 
+/*
+ * analyzecaslog_file_key () - the key two logfile values of analyzecaslog
+ *   are compared by, to find the same log file given twice.
+ *
+ *   return: the real path of the file when it can be resolved (links,
+ *           "." and "..", and on Windows the case of the name), otherwise
+ *           the value with its environment variables expanded, otherwise
+ *           the value as it is
+ *   logfile (in): a logfile value that passed is_authorized_filename ()
+ */
+static std::string
+analyzecaslog_file_key (const char *logfile)
+{
+  std::string expanded;
+  std::string real;
+
+  try
+    {
+      expanded = expand_env_path (logfile);
+    }
+  catch (const std::invalid_argument &)
+    {
+      expanded = logfile;
+    }
+
+  if (ut_get_real_path (expanded.c_str (), real))
+    {
+      return real;
+    }
+  return expanded;
+}
+
+/*
+ * ts_analyzecaslog () - analyzecaslog: run broker_log_top over the CAS logs
+ *   of logfilelist and answer its report.
+ *
+ *   logfilelist may hold at most ARG_LIMIT_ANALYZECASLOG_FILES log files, each
+ *   at most ARG_LIMIT_PATH_LEN long, and the same file only once
+ *   (CBRD-29004). argv[] is sized from that limit.
+ */
 int
 ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
 		  char *diag_error)
@@ -10868,7 +11222,11 @@ ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
   char *logfile, *option_t;
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char diag_err_file[PATH_MAX];
-  const char *argv[256];
+  /* broker_log_top, -t, the log files and the NULL at the end */
+  const int argv_size = ARG_LIMIT_ANALYZECASLOG_FILES + 3;
+  const char *argv[argv_size];
+  std::set<std::string> logfile_keys;
+  ARG_LIMIT_RESULT limit_result;
   char buf[1024], logbuf[2048];
   char qnum[16], max[32], min[32], avg[32], cnt[16], err[16];
   FILE *fdRes = NULL, *fdQ = NULL, *fdT = NULL, *fdAnalyzeResult = NULL;
@@ -10898,13 +11256,38 @@ ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
       snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "%s", "logfilelist");
       return ERR_PARAM_MISSING;
     }
+  limit_result = check_request_item_count ((size_t) sect_len, ARG_LIMIT_ANALYZECASLOG_FILES);
+  if (limit_result != ARG_LIMIT_OK)
+    {
+      format_arg_limit_error (limit_result, "logfilelist", ARG_LIMIT_ANALYZECASLOG_FILES, diag_error,
+			      DBMT_ERROR_MSG_SIZE);
+      return ERR_WITH_MSG;
+    }
   for (i = 0; i < sect_len; i++)
     {
       nv_lookup (cli_request, sect + i, NULL, &logfile);
       if (logfile)
 	{
+	  limit_result = check_request_value_length (logfile, ARG_LIMIT_PATH_LEN);
+	  if (limit_result != ARG_LIMIT_OK)
+	    {
+	      format_arg_limit_error (limit_result, "logfile", ARG_LIMIT_PATH_LEN, diag_error, DBMT_ERROR_MSG_SIZE);
+	      return ERR_WITH_MSG;
+	    }
 	  if (!is_authorized_filename (logfile, FOR_READ, diag_error))
 	    {
+	      return ERR_WITH_MSG;
+	    }
+	  if (!logfile_keys.insert (analyzecaslog_file_key (logfile)).second)
+	    {
+	      snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "%s", "logfilelist has the same log file more than once.");
+	      return ERR_WITH_MSG;
+	    }
+	  /* keep the last slot for the NULL; cannot fail after the count check above */
+	  if (arg_index >= argv_size - 1)
+	    {
+	      format_arg_limit_error (ARG_LIMIT_TOO_MANY, "logfilelist", ARG_LIMIT_ANALYZECASLOG_FILES, diag_error,
+				      DBMT_ERROR_MSG_SIZE);
 	      return ERR_WITH_MSG;
 	    }
 	  argv[arg_index++] = logfile;
@@ -12659,11 +13042,20 @@ run_db_user_sql (nvplist *req, const std::vector<std::string> &statements, int t
   return retval;
 }
 
+/*
+ * ts_user_verify () - userverify: check dbuser and dbpasswd against the
+ *   database dbname by running a query with csql.
+ *
+ *   dbuser and dbpasswd become csql arguments, so a value longer than the
+ *   engine accepts (ARG_LIMIT_DB_USER_LEN, ARG_LIMIT_DB_PASSWORD_LEN) is
+ *   refused before csql runs (CBRD-29004).
+ */
 int
 ts_user_verify (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   char *dbname, *dbuser, *dbpasswd;
   int retval = ERR_NO_ERROR;
+  ARG_LIMIT_RESULT limit_result;
 
   /* every user can access db_user table. */
   const char *sql_stat = "select 1 from db_root";
@@ -12682,6 +13074,24 @@ ts_user_verify (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", "dbuser");
       return ERR_PARAM_MISSING;
+    }
+
+  /* both become csql arguments (CBRD-29004); no password is the empty one */
+  limit_result = check_request_value_length (dbuser, ARG_LIMIT_DB_USER_LEN);
+  if (limit_result != ARG_LIMIT_OK)
+    {
+      format_arg_limit_error (limit_result, "dbuser", ARG_LIMIT_DB_USER_LEN, _dbmt_error, DBMT_ERROR_MSG_SIZE);
+      return ERR_WITH_MSG;
+    }
+  if (dbpasswd != NULL)
+    {
+      limit_result = check_request_value_length (dbpasswd, ARG_LIMIT_DB_PASSWORD_LEN);
+      if (limit_result != ARG_LIMIT_OK)
+	{
+	  format_arg_limit_error (limit_result, "dbpasswd", ARG_LIMIT_DB_PASSWORD_LEN, _dbmt_error,
+				  DBMT_ERROR_MSG_SIZE);
+	  return ERR_WITH_MSG;
+	}
     }
 
   /*
@@ -13267,21 +13677,61 @@ error_return:
   return retval;
 }
 
+/*
+ * ts_get_envvar_by_name () - returns the value of each "envvar" of the
+ *   request. Every name is checked before any value is added, so a request
+ *   with no "envvar" (ERR_PARAM_MISSING), or with a name that is empty or
+ *   not queryable (is_queryable_env_var ()), fails with no value in the
+ *   response. A queryable variable that is not set is returned as an empty
+ *   string.
+ */
 int
 ts_get_envvar_by_name (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   int i;
+  int envvar_count = 0;
   char *n, *v;
 
   for (i = 0; i < req->nvplist_leng; i++)
     {
       nv_lookup (req, i, &n, &v);
-      if ((n != NULL) && (strcmp (n, "envvar") == 0))
+      if ((n == NULL) || (strcmp (n, "envvar") != 0))
 	{
-	  char *envvar_t = getenv (v);
-
-	  nv_add_nvp (res, v, (envvar_t == NULL ? "" : envvar_t));
+	  continue;
 	}
+
+      if (v == NULL || v[0] == '\0')
+	{
+	  strcpy_limit (_dbmt_error, "envvar is empty", DBMT_ERROR_MSG_SIZE);
+	  return ERR_WITH_MSG;
+	}
+
+      if (!is_queryable_env_var (v))
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "this environment variable is not permitted: %s", v);
+	  return ERR_WITH_MSG;
+	}
+
+      envvar_count++;
+    }
+
+  if (envvar_count == 0)
+    {
+      strcpy_limit (_dbmt_error, "envvar", DBMT_ERROR_MSG_SIZE);
+      return ERR_PARAM_MISSING;
+    }
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &n, &v);
+      if ((n == NULL) || (strcmp (n, "envvar") != 0))
+	{
+	  continue;
+	}
+
+      char *envvar_t = getenv (v);
+
+      nv_add_nvp (res, v, (envvar_t == NULL ? "" : envvar_t));
     }
 
   return ERR_NO_ERROR;
@@ -13503,6 +13953,7 @@ ts_get_folders_with_keyword (nvplist *req, nvplist *res, char *_dbmt_error)
   int retval;
   char *search_folder;
   char *keyword;
+  FOLDER_KEYWORD_CHECK keyword_check;
 
   if ((search_folder = nv_get_val (req, "search_folder")) == NULL)
     {
@@ -13519,6 +13970,13 @@ ts_get_folders_with_keyword (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       strcpy_limit (_dbmt_error, "keyword", DBMT_ERROR_MSG_SIZE);
       return ERR_PARAM_MISSING;
+    }
+
+  keyword_check = check_folder_keyword (keyword);
+  if (keyword_check != FOLDER_KEYWORD_VALID)
+    {
+      format_folder_keyword_error (keyword_check, _dbmt_error);
+      return ERR_WITH_MSG;
     }
 
   retval =
@@ -16184,17 +16642,163 @@ alter_dblocation (const char *dbname, const char *new_dbpath, char *_dbmt_error)
   return retval;
 }
 
+/*
+ * check_folder_keyword () - check the keyword of getfolderswithkeyword
+ *   return: FOLDER_KEYWORD_VALID if the keyword is a pattern of a folder
+ *           name only, or the reason why it is not
+ *   keyword(in): the "keyword" of the request, not NULL
+ *
+ * The keyword is joined to the search folder as the last component of the
+ * search path, so it must not name anything outside the search folder:
+ *   - a path separator ('/', '\\') or a drive or a stream (':')
+ *   - the parent directory ("..")
+ * It must also not contain the characters that Windows does not allow in a
+ * file name ('<', '>', '"', '|' and the control characters). Windows treats
+ * '<', '>' and '"' as wildcards in FindFirstFile (), while fnmatch () on
+ * Linux treats them as plain characters, so they are refused on every
+ * platform to keep the results the same. The wildcards '*' and '?' (and '['
+ * of fnmatch ()) are allowed.
+ */
+static FOLDER_KEYWORD_CHECK
+check_folder_keyword (const char *keyword)
+{
+  size_t len;
+  const char *p;
+
+  len = strnlen (keyword, FOLDER_KEYWORD_MAX_LEN + 1);
+  if (len == 0)
+    {
+      return FOLDER_KEYWORD_EMPTY;
+    }
+  if (len > FOLDER_KEYWORD_MAX_LEN)
+    {
+      return FOLDER_KEYWORD_TOO_LONG;
+    }
+
+  for (p = keyword; *p != '\0'; p++)
+    {
+      unsigned char c = (unsigned char) *p;
+
+      if (c == '/' || c == '\\' || c == ':')
+	{
+	  return FOLDER_KEYWORD_PATH_CHAR;
+	}
+      if (c == '<' || c == '>' || c == '"' || c == '|' || c < 0x20)
+	{
+	  return FOLDER_KEYWORD_INVALID_CHAR;
+	}
+    }
+
+  if (strstr (keyword, "..") != NULL)
+    {
+      return FOLDER_KEYWORD_PARENT_DIR;
+    }
+
+  return FOLDER_KEYWORD_VALID;
+}
+
+/*
+ * format_folder_keyword_error () - write the error message of a keyword that
+ *                                  check_folder_keyword () refused
+ *   return: none
+ *   result(in): the result of check_folder_keyword (), not FOLDER_KEYWORD_VALID
+ *   _dbmt_error(out): the error message, DBMT_ERROR_MSG_SIZE bytes
+ *
+ * The keyword itself is not written, as it can be long or hold control
+ * characters.
+ */
+static void
+format_folder_keyword_error (FOLDER_KEYWORD_CHECK result, char *_dbmt_error)
+{
+  switch (result)
+    {
+    case FOLDER_KEYWORD_EMPTY:
+      strcpy_limit (_dbmt_error, "keyword is empty.", DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_TOO_LONG:
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "keyword is longer than %d bytes.",
+		FOLDER_KEYWORD_MAX_LEN);
+      break;
+    case FOLDER_KEYWORD_PATH_CHAR:
+      strcpy_limit (_dbmt_error, "keyword must not contain '/', '\\' or ':'.",
+		    DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_PARENT_DIR:
+      strcpy_limit (_dbmt_error, "keyword must not contain \"..\".", DBMT_ERROR_MSG_SIZE);
+      break;
+    case FOLDER_KEYWORD_INVALID_CHAR:
+      strcpy_limit (_dbmt_error,
+		    "keyword must not contain '<', '>', '\"', '|' or a control character.",
+		    DBMT_ERROR_MSG_SIZE);
+      break;
+    default:
+      strcpy_limit (_dbmt_error, "keyword is not valid.", DBMT_ERROR_MSG_SIZE);
+      break;
+    }
+}
+
+/*
+ * add_folder_to_list () - add a folder name to the "folders" list of the
+ *                         response
+ *   return: none
+ *   res(out): the response
+ *   folder_name(in): the name of the folder
+ *
+ * Each folder is put in an "open"/"close" pair of its own. nv_to_json ()
+ * appends every pair to the "folders" array of the JSON response, while
+ * several "foldername" in one pair would overwrite each other and leave only
+ * the last one. One folder gives "folders": [{"foldername": ...}], the same
+ * as before.
+ */
+static void
+add_folder_to_list (nvplist *res, const char *folder_name)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "foldername", folder_name);
+  nv_add_nvp (res, "close", "folders");
+}
+
+/*
+ * add_empty_folder_list () - add the "folders" list of no folder to the
+ *                            response
+ *   return: none
+ *   res(out): the response
+ *
+ * An empty "open"/"close" pair, which nv_to_json () turns into
+ * "folders": null, as before.
+ */
+static void
+add_empty_folder_list (nvplist *res)
+{
+  nv_add_nvp (res, "open", "folders");
+  nv_add_nvp (res, "close", "folders");
+}
+
 static int
 _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 			   nvplist *res, char *_dbmt_error)
 {
+  int folder_count = 0;
 #if defined(WINDOWS)
   WIN32_FIND_DATA data;
-  char find_file[512];
+  char find_file[PATH_MAX];
   HANDLE handle;
   int found;
+  int n;
 
-  sprintf (find_file, "%s/%s", search_folder_path, keyword);
+  /*
+   * snprintf () is _snprintf () on Windows, which returns -1 and leaves the
+   * buffer without NUL when the result does not fit. Do not search with a
+   * cut search path: it would be another pattern, or another folder.
+   */
+  n = snprintf (find_file, sizeof (find_file), "%s/%s", search_folder_path, keyword);
+  if (n < 0 || (size_t) n >= sizeof (find_file))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE - 1,
+		"The search path is longer than %d bytes.", PATH_MAX - 1);
+      return ERR_WITH_MSG;
+    }
+
   handle = FindFirstFile (find_file, &data);
   if (handle == INVALID_HANDLE_VALUE)
     {
@@ -16203,7 +16807,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   for (found = 1; found; found = FindNextFile (handle, &data))
     {
       if (strcmp (data.cFileName, ".") == 0
@@ -16212,12 +16815,13 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
 	  continue;
 	}
 
-      if (data.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY)
+      /* a folder can have other attributes too: read-only, hidden, ... */
+      if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 	{
-	  nv_add_nvp (res, "foldername", data.cFileName);
+	  add_folder_to_list (res, data.cFileName);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   FindClose (handle);
 #else
@@ -16233,7 +16837,6 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       return ERR_WITH_MSG;
     }
 
-  nv_add_nvp (res, "open", "folders");
   while ((dirp = readdir (dp)) != NULL)
     {
       char dir[PATH_MAX] = { 0 };
@@ -16250,13 +16853,18 @@ _get_folders_with_keyword (char *search_folder_path, const char *keyword,
       if (S_ISDIR (statbuf.st_mode) &&
 	  (fnmatch (keyword, dirp->d_name, 0) == 0))
 	{
-	  nv_add_nvp (res, "foldername", dirp->d_name);
+	  add_folder_to_list (res, dirp->d_name);
+	  folder_count++;
 	}
     }                /* end of while and for */
-  nv_add_nvp (res, "close", "folders");
 
   closedir (dp);
 #endif
+
+  if (folder_count == 0)
+    {
+      add_empty_folder_list (res);
+    }
 
   return ERR_NO_ERROR;
 }
@@ -18674,6 +19282,60 @@ _reap_dead_statdump_entries (void)
     }
 }
 
+/*
+ * _is_valid_statdump_interval () - true if interval_str is an interval
+ *   start_statdump takes: 1 to MAX_STATDUMP_INTERVAL_DIGITS digits only.
+ *
+ *   The same check decides whether a running statdump is restored after
+ *   a cub_manager restart (its "-i" argument), so every statdump
+ *   start_statdump runs can be restored. A value the engine would also
+ *   take, such as " 5", is refused here for that reason.
+ */
+static bool
+_is_valid_statdump_interval (const char *interval_str)
+{
+  size_t len = strlen (interval_str);
+
+  return len > 0 && len <= MAX_STATDUMP_INTERVAL_DIGITS && strspn (interval_str, "0123456789") == len;
+}
+
+/*
+ * _set_start_statdump_success () - fill the success response of
+ *   start_statdump; the same keys are set whether the statdump was just
+ *   launched or was already running.
+ *
+ *   note(in): kept as before for compatibility: the dbname for a new
+ *             statdump, "already running" for an existing one
+ *   dbname(in): the dbname without "@host" (the statdump_daemon key)
+ *   pid(in): the worker pid, or the dispatcher pid if the worker was not
+ *            found
+ *   interval(in): the interval the statdump is running with, which may
+ *                 differ from the requested one for an existing statdump
+ *   launch(in): STATDUMP_LAUNCH_NEW or STATDUMP_LAUNCH_EXISTING
+ */
+static void
+_set_start_statdump_success (nvplist *res, const char *note, const char *dbname, int pid, int interval,
+			     const char *launch)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "success");
+  nv_add_nvp_int (res, "pid", pid);
+  nv_add_nvp (res, "dbname", dbname);
+  nv_add_nvp_int (res, "interval", interval);
+  nv_add_nvp (res, "launch", launch);
+}
+
+/*
+ * _set_start_statdump_failure () - fill the failure response of
+ *   start_statdump with note as the reason
+ */
+static void
+_set_start_statdump_failure (nvplist *res, const char *note)
+{
+  nv_update_val (res, "note", note);
+  nv_update_val (res, "status", "failure");
+}
+
 int
 ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -18695,6 +19357,12 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!interval_str || !db_name)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "dbname or interval was not specified.");
+      return ERR_WITH_MSG;
+    }
+
+  if (!_is_valid_statdump_interval (interval_str))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "invalid interval: \"%s\" (digits only)", interval_str);
       return ERR_WITH_MSG;
     }
 
@@ -18724,13 +19392,25 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
    * since getserverstatus waits for it while holding cm_mutex.
    */
   bool too_many = false;
-  bool inserted = false;
+  bool found = false;
+  T_STATDUMP_STAT existing = T_STATDUMP_STAT ();
   {
     mutex_scope lock (*_statdumpd_mutex ());
 
     _reap_dead_statdump_entries ();
 
-    if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+    /*
+     * look for this db's entry before checking MAX_STATDUMP_PROC, so that
+     * a db that already has a statdump is answered as such even when the
+     * map is full
+     */
+    map <string, T_STATDUMP_STAT>::iterator itor = statdump_daemon.find (raw_dbname);
+    if (itor != statdump_daemon.end ())
+      {
+	found = true;
+	existing = itor->second;
+      }
+    else if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
       {
 	too_many = true;
       }
@@ -18744,19 +19424,34 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	reserved.worker_pid = -1;
 	reserved.dispatcher_start_time = -1;
 	reserved.worker_start_time = -1;
-	inserted = statdump_daemon.insert (make_pair (string (raw_dbname), reserved)).second;
+	statdump_daemon.insert (make_pair (string (raw_dbname), reserved));
       }
   }
 
-  if (too_many)
+  if (found)
     {
-      nv_update_val (res, "note", "too many concurrent statdump processes");
-      return -1;
+      if (existing.status == STATD_STARTING)
+	{
+	  /* another start_statdump of this db has not finished yet */
+	  _set_start_statdump_failure (res, "statdump is starting");
+	  return -1;
+	}
+      if (existing.status == STATD_STOPPING)
+	{
+	  /* a stop_statdump of this db is killing it right now */
+	  _set_start_statdump_failure (res, "statdump is stopping");
+	  return -1;
+	}
+
+      _set_start_statdump_success (res, "already running", raw_dbname,
+				   (existing.worker_pid > 0) ? existing.worker_pid : existing.pid,
+				   existing.interval, STATDUMP_LAUNCH_EXISTING);
+      return 0;
     }
 
-  if (!inserted)
+  if (too_many)
     {
-      nv_update_val (res, "note", "already running");
+      _set_start_statdump_failure (res, "too many concurrent statdump processes");
       return -1;
     }
 
@@ -18779,9 +19474,10 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   argv[argc++] = NULL;
 
   long long dispatcher_start_time = -1;
+  const char *statdump_envp[] = { STATDUMP_OWNER_ENV, NULL };
 
 #if defined (WINDOWS)
-  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL);
+  ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, NULL, NULL, NULL, statdump_envp);
   if (ret_val >= 0)
     {
       dispatcher_start_time = _get_proc_start_time (ret_val);
@@ -18801,7 +19497,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
      * reaped by run_child_env ()'s own background reaper thread, rather
      * than reading it here after the call returns
      */
-    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, NULL,
+    ret_val = run_child_env (argv, RUN_BACKGROUND, NULL, devnull_out, devnull_err, NULL, statdump_envp,
 			     &dispatcher_start_time);
   }
 #endif
@@ -18830,7 +19526,7 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (ret_val < 0)
     {
-      nv_update_val (res, "note", "could not execute statdump");
+      _set_start_statdump_failure (res, "could not execute statdump");
       return -1;
     }
 
@@ -18849,9 +19545,8 @@ ts_start_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-    nv_update_val (res, "note", raw_dbname);
-    nv_update_val (res, "status", "success");
-    nv_add_nvp_int (res, "pid", (worker_pid > 0) ? worker_pid : ret_val);
+    _set_start_statdump_success (res, raw_dbname, raw_dbname, (worker_pid > 0) ? worker_pid : ret_val,
+				 interval, STATDUMP_LAUNCH_NEW);
   }
 
   return 0;
@@ -18911,7 +19606,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (!found)
     {
       nv_update_val (res, "note", "no statdump running");
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return -1;
     }
 
@@ -19008,7 +19703,7 @@ ts_stop_statdump (nvplist *req, nvplist *res, char *_dbmt_error)
   if (ret_val < 0)
     {
       nv_add_nvp_int (res, "pid", pid);
-      nv_update_val (res, "status", "failed");
+      nv_update_val (res, "status", "failure");
       return ret_val;
     }
 
@@ -19068,6 +19763,962 @@ get_statdump_daemon_list (void)
     }
 
   return result;
+}
+
+#if defined (WINDOWS)
+#if defined (_WIN64)
+/*
+ * The command line and the environment of another process are read from
+ * its PEB (Process Environment Block). Windows has no documented API for
+ * the environment of another process, so the offsets below are the x64
+ * layout of PEB and RTL_USER_PROCESS_PARAMETERS, unchanged since Windows
+ * Vista: PEB.ProcessParameters, and CommandLine, Environment and
+ * EnvironmentSize of RTL_USER_PROCESS_PARAMETERS (the first two up to
+ * CommandLine are also in winternl.h). CUBRID is built for 64-bit only,
+ * and this is meant to go away with the native Windows build.
+ */
+#define PEB_PROCESS_PARAMETERS_OFFSET              0x20
+#define PROCESS_PARAMETERS_COMMAND_LINE_OFFSET     0x70
+#define PROCESS_PARAMETERS_ENVIRONMENT_OFFSET      0x80
+#define PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET 0x3F0
+
+/* an environment larger than this is not read */
+#define MAX_REMOTE_ENVIRONMENT_SIZE                (1024 * 1024)
+
+/* FILETIME of 1970-01-01 00:00:00 UTC, and its ticks (100 ns) per second */
+#define FILETIME_UNIX_EPOCH                        116444736000000000LL
+#define FILETIME_TICKS_PER_SECOND                  10000000LL
+
+typedef LONG (WINAPI *T_NT_QUERY_INFORMATION_PROCESS) (HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+/* PROCESS_BASIC_INFORMATION of NtQueryInformationProcess (ProcessBasicInformation) */
+typedef struct
+{
+  PVOID reserved1;
+  PVOID peb_base_address;
+  PVOID reserved2[2];
+  ULONG_PTR unique_process_id;
+  PVOID reserved3;
+} T_PROCESS_BASIC_INFORMATION;
+
+/* UNICODE_STRING of a 64-bit process */
+typedef struct
+{
+  USHORT length;              /* in bytes, without the terminating NUL */
+  USHORT maximum_length;
+  ULONG padding;
+  ULONGLONG buffer;
+} T_REMOTE_UNICODE_STRING;
+
+typedef struct
+{
+  int pid;
+  int ppid;
+  string exe_name;
+} T_WIN_PROC_ENTRY;
+
+/*
+ * _read_remote_memory () - read size bytes at address of the process h
+ *
+ *   return: true if all of them were read
+ */
+static bool
+_read_remote_memory (HANDLE h, ULONGLONG address, void *buf, SIZE_T size)
+{
+  SIZE_T read_size = 0;
+
+  return ReadProcessMemory (h, (LPCVOID) (ULONG_PTR) address, buf, size, &read_size) && read_size == size;
+}
+
+/*
+ * _read_remote_cmdline_and_env () - read the command line and the
+ *   environment block of the process h from its PEB
+ *
+ *   cmdline(out): the command line
+ *   env(out): the environment block, "KEY=VALUE" strings each ended by NUL
+ *
+ *   return: true if both were read
+ */
+static bool
+_read_remote_cmdline_and_env (HANDLE h, wstring &cmdline, wstring &env)
+{
+  static T_NT_QUERY_INFORMATION_PROCESS nt_query_information_process = NULL;
+  T_PROCESS_BASIC_INFORMATION pbi;
+  ULONG returned = 0;
+  ULONGLONG params = 0;
+  ULONGLONG env_address = 0;
+  ULONGLONG env_size = 0;
+  T_REMOTE_UNICODE_STRING remote_cmdline;
+
+  if (nt_query_information_process == NULL)
+    {
+      HMODULE ntdll = GetModuleHandleA ("ntdll.dll");
+
+      if (ntdll == NULL)
+	{
+	  return false;
+	}
+      nt_query_information_process =
+	      (T_NT_QUERY_INFORMATION_PROCESS) GetProcAddress (ntdll, "NtQueryInformationProcess");
+      if (nt_query_information_process == NULL)
+	{
+	  return false;
+	}
+    }
+
+  /* 0: ProcessBasicInformation */
+  if (nt_query_information_process (h, 0, &pbi, sizeof (pbi), &returned) != 0 || pbi.peb_base_address == NULL)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, (ULONGLONG) (ULONG_PTR) pbi.peb_base_address + PEB_PROCESS_PARAMETERS_OFFSET,
+			    &params, sizeof (params))
+      || params == 0)
+    {
+      return false;
+    }
+
+  if (!_read_remote_memory (h, params + PROCESS_PARAMETERS_COMMAND_LINE_OFFSET, &remote_cmdline,
+			    sizeof (remote_cmdline))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_OFFSET, &env_address,
+			       sizeof (env_address))
+      || !_read_remote_memory (h, params + PROCESS_PARAMETERS_ENVIRONMENT_SIZE_OFFSET, &env_size,
+			       sizeof (env_size)))
+    {
+      return false;
+    }
+
+  if (remote_cmdline.buffer == 0 || remote_cmdline.length == 0 || env_address == 0 || env_size == 0
+      || env_size > MAX_REMOTE_ENVIRONMENT_SIZE)
+    {
+      return false;
+    }
+
+  cmdline.assign (remote_cmdline.length / sizeof (wchar_t), L'\0');
+  env.assign ((size_t) (env_size / sizeof (wchar_t)), L'\0');
+  if (!_read_remote_memory (h, remote_cmdline.buffer, &cmdline[0], remote_cmdline.length)
+      || !_read_remote_memory (h, env_address, &env[0], (SIZE_T) (env.size () * sizeof (wchar_t))))
+    {
+      return false;
+    }
+
+  return true;
+}
+
+/*
+ * _env_block_has_entry () - true if the environment block env has entry
+ *   ("KEY=VALUE", ASCII) exactly
+ */
+static bool
+_env_block_has_entry (const wstring &env, const char *entry)
+{
+  wstring wide_entry (entry, entry + strlen (entry));
+  size_t begin = 0;
+
+  while (begin < env.size () && env[begin] != L'\0')
+    {
+      size_t end = env.find (L'\0', begin);
+
+      if (end == wstring::npos)
+	{
+	  end = env.size ();
+	}
+      if (env.compare (begin, end - begin, wide_entry) == 0)
+	{
+	  return true;
+	}
+      begin = end + 1;
+    }
+
+  return false;
+}
+
+/*
+ * _split_cmdline () - split a command line run_child_env () made into its
+ *   arguments: each argument is in double quotes, or ends at a space
+ */
+static void
+_split_cmdline (const wstring &cmdline, vector <string> &args)
+{
+  size_t pos = 0;
+
+  args.clear ();
+  while (pos < cmdline.size ())
+    {
+      wstring arg;
+      char buf[PATH_MAX];
+      int len;
+
+      while (pos < cmdline.size () && cmdline[pos] == L' ')
+	{
+	  pos++;
+	}
+      if (pos >= cmdline.size ())
+	{
+	  break;
+	}
+
+      if (cmdline[pos] == L'"')
+	{
+	  size_t end = cmdline.find (L'"', pos + 1);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos + 1, end - pos - 1);
+	  pos = end + 1;
+	}
+      else
+	{
+	  size_t end = cmdline.find (L' ', pos);
+
+	  if (end == wstring::npos)
+	    {
+	      end = cmdline.size ();
+	    }
+	  arg = cmdline.substr (pos, end - pos);
+	  pos = end;
+	}
+
+      /* the paths cub_manager compares with are in the ANSI code page */
+      len = WideCharToMultiByte (CP_ACP, 0, arg.c_str (), (int) arg.size (), buf, sizeof (buf) - 1, NULL, NULL);
+      if (len < 0)
+	{
+	  len = 0;
+	}
+      buf[len] = '\0';
+      args.push_back (buf);
+    }
+}
+
+/*
+ * _is_proc_of_current_user () - true if the process h runs as the user
+ *   cub_manager runs as
+ */
+static bool
+_is_proc_of_current_user (HANDLE h)
+{
+  HANDLE own_token = NULL;
+  HANDLE proc_token = NULL;
+  char own_buf[256];
+  char proc_buf[256];
+  DWORD size;
+  bool same = false;
+
+  if (OpenProcessToken (GetCurrentProcess (), TOKEN_QUERY, &own_token)
+      && OpenProcessToken (h, TOKEN_QUERY, &proc_token)
+      && GetTokenInformation (own_token, TokenUser, own_buf, sizeof (own_buf), &size)
+      && GetTokenInformation (proc_token, TokenUser, proc_buf, sizeof (proc_buf), &size))
+    {
+      same = EqualSid (((TOKEN_USER *) own_buf)->User.Sid, ((TOKEN_USER *) proc_buf)->User.Sid) != FALSE;
+    }
+
+  if (own_token != NULL)
+    {
+      CloseHandle (own_token);
+    }
+  if (proc_token != NULL)
+    {
+      CloseHandle (proc_token);
+    }
+
+  return same;
+}
+
+/*
+ * _get_file_identity () - the volume serial number and the file index of
+ *   path, which name the same file whatever path text points to it (case,
+ *   '/' or '\\', a trailing separator, 8.3 names, links)
+ *
+ *   return: true if the file was found
+ */
+static bool
+_get_file_identity (const char *path, BY_HANDLE_FILE_INFORMATION &info)
+{
+  HANDLE h;
+  bool found;
+
+  h = CreateFileA (path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+		   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    {
+      return false;
+    }
+
+  found = GetFileInformationByHandle (h, &info) != FALSE;
+  CloseHandle (h);
+
+  return found;
+}
+
+/*
+ * _is_proc_of_image () - true if the process h runs the executable whose
+ *   identity (_get_file_identity ()) is expected
+ */
+static bool
+_is_proc_of_image (HANDLE h, const BY_HANDLE_FILE_INFORMATION &expected)
+{
+  char image[PATH_MAX];
+  DWORD size = sizeof (image);
+  BY_HANDLE_FILE_INFORMATION info;
+
+  if (!QueryFullProcessImageNameA (h, 0, image, &size) || !_get_file_identity (image, info))
+    {
+      return false;
+    }
+
+  return info.dwVolumeSerialNumber == expected.dwVolumeSerialNumber
+	 && info.nFileIndexHigh == expected.nFileIndexHigh && info.nFileIndexLow == expected.nFileIndexLow;
+}
+
+/*
+ * _match_statdump_dispatcher () - check whether pid is the dispatcher of a
+ *   statdump a cub_manager of this CUBRID started, and fill candidate if
+ *   it is
+ *
+ *   On Windows the dispatcher (cubrid.exe) keeps its arguments
+ *   (hide_cmd_line_args () of the engine wipes them on Linux only), so the
+ *   dispatcher is matched, and its cub_admin.exe child is the worker.
+ *   argv[0] is not compared: it is the text of %CUBRID% when the statdump
+ *   was started, which may differ now for the same installation, while
+ *   the executable is checked instead.
+ *
+ *   procs(in): the processes of one snapshot, to find the worker in
+ *   cubrid_identity(in): the identity of cubrid.exe of this CUBRID
+ *
+ *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
+ *           STATDUMP_PROC_UNREADABLE
+ */
+static T_STATDUMP_PROC_MATCH
+_match_statdump_dispatcher (int pid, const vector <T_WIN_PROC_ENTRY> &procs,
+			    const BY_HANDLE_FILE_INFORMATION &cubrid_identity, T_STATDUMP_CANDIDATE &candidate)
+{
+  HANDLE h;
+  wstring cmdline;
+  wstring env;
+  vector <string> args;
+  char raw_dbname[DB_NAME_LEN];
+  long long dispatcher_start_time;
+  int worker_pid = -1;
+  long long worker_start_time = -1;
+  size_t i;
+
+  h = OpenProcess (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, (DWORD) pid);
+  if (h == NULL)
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  if (!_is_proc_of_current_user (h) || !_is_proc_of_image (h, cubrid_identity))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_read_remote_cmdline_and_env (h, cmdline, env))
+    {
+      CloseHandle (h);
+      return STATDUMP_PROC_UNREADABLE;
+    }
+  CloseHandle (h);
+
+  _split_cmdline (cmdline, args);
+
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (strip_host_from_dbname (raw_dbname, args[4].c_str (), sizeof (raw_dbname)) < 0)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_env_block_has_entry (env, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  dispatcher_start_time = _get_proc_start_time (pid);
+  if (dispatcher_start_time < 0 || !_statdump_pid_is_alive (pid, dispatcher_start_time))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  /*
+   * the worker: a cub_admin.exe child of the dispatcher. A Windows parent
+   * pid is not cleared when the parent exits, so a child created before
+   * the dispatcher is another process's.
+   */
+  for (i = 0; i < procs.size (); i++)
+    {
+      long long start_time;
+
+      if (procs[i].ppid != pid || _stricmp (procs[i].exe_name.c_str (), UTIL_ADMIN_NAME) != 0)
+	{
+	  continue;
+	}
+      start_time = _get_proc_start_time (procs[i].pid);
+      if (start_time >= dispatcher_start_time)
+	{
+	  worker_pid = procs[i].pid;
+	  worker_start_time = start_time;
+	  break;
+	}
+    }
+
+  candidate.dbname = raw_dbname;
+  candidate.interval = atoi (args[3].c_str ());
+  candidate.dispatcher_pid = pid;
+  candidate.dispatcher_start_time = dispatcher_start_time;
+  candidate.worker_pid = worker_pid;
+  candidate.worker_start_time = worker_start_time;
+  candidate.started = (time_t) ((dispatcher_start_time - FILETIME_UNIX_EPOCH) / FILETIME_TICKS_PER_SECOND);
+
+  return STATDUMP_PROC_MATCHED;
+}
+
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   Windows: take one snapshot of the processes and match every
+ *   cubrid.exe in it (see _match_statdump_dispatcher ()).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  char cubrid_path[PATH_MAX];
+  BY_HANDLE_FILE_INFORMATION cubrid_identity;
+  vector <T_WIN_PROC_ENTRY> procs;
+  HANDLE snap;
+  PROCESSENTRY32 pe32;
+  size_t i;
+
+  candidates.clear ();
+
+  cubrid_cmd_name (cubrid_path);
+  if (!_get_file_identity (cubrid_path, cubrid_identity))
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  snap = CreateToolhelp32Snapshot (TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  try
+    {
+      pe32.dwSize = sizeof (pe32);
+      if (Process32First (snap, &pe32))
+	{
+	  do
+	    {
+	      T_WIN_PROC_ENTRY proc;
+
+	      proc.pid = (int) pe32.th32ProcessID;
+	      proc.ppid = (int) pe32.th32ParentProcessID;
+	      proc.exe_name = pe32.szExeFile;
+	      procs.push_back (proc);
+	    }
+	  while (Process32Next (snap, &pe32));
+	}
+    }
+  catch (...)
+    {
+      CloseHandle (snap);
+      throw;
+    }
+  CloseHandle (snap);
+
+  for (i = 0; i < procs.size (); i++)
+    {
+      T_STATDUMP_CANDIDATE candidate;
+
+      if (_stricmp (procs[i].exe_name.c_str (), UTIL_CUBRID) != 0)
+	{
+	  continue;
+	}
+      if (_match_statdump_dispatcher (procs[i].pid, procs, cubrid_identity, candidate) == STATDUMP_PROC_MATCHED)
+	{
+	  candidates.push_back (candidate);
+	}
+    }
+
+  return COLLECT_STATDUMP_OK;
+}
+#else
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   32-bit Windows: not supported (the PEB offsets are for x64 only).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  candidates.clear ();
+
+  return COLLECT_STATDUMP_UNSUPPORTED;
+}
+#endif /* _WIN64 */
+#else
+/*
+ * _read_proc_file () - read the whole /proc/<pid>/<name> into content
+ *
+ *   return: true if the file was read, false if it could not be opened
+ *           (the process is gone or not readable)
+ */
+static bool
+_read_proc_file (int pid, const char *name, string &content)
+{
+  char path[PATH_MAX];
+  char buf[4096];
+  FILE *fp;
+  size_t n;
+
+  snprintf (path, sizeof (path), "/proc/%d/%s", pid, name);
+  fp = fopen (path, "r");
+  if (fp == NULL)
+    {
+      return false;
+    }
+
+  content.clear ();
+  while ((n = fread (buf, 1, sizeof (buf), fp)) > 0)
+    {
+      content.append (buf, n);
+    }
+  fclose (fp);
+
+  return true;
+}
+
+/*
+ * _split_nul_separated () - split the content of /proc/<pid>/cmdline or
+ *   /proc/<pid>/environ into its NUL-terminated strings
+ */
+static void
+_split_nul_separated (const string &content, vector <string> &items)
+{
+  size_t begin = 0;
+
+  items.clear ();
+  while (begin < content.size ())
+    {
+      size_t end = content.find ('\0', begin);
+
+      if (end == string::npos)
+	{
+	  end = content.size ();
+	}
+      items.push_back (content.substr (begin, end - begin));
+      begin = end + 1;
+    }
+}
+
+/*
+ * _proc_has_env_entry () - true if the environment of pid has entry
+ *   ("KEY=VALUE") exactly
+ */
+static bool
+_proc_has_env_entry (int pid, const char *entry)
+{
+  string content;
+  vector <string> env;
+
+  if (!_read_proc_file (pid, "environ", content))
+    {
+      return false;
+    }
+
+  _split_nul_separated (content, env);
+
+  return find (env.begin (), env.end (), string (entry)) != env.end ();
+}
+
+/*
+ * _read_proc_ppid () - the parent pid of pid from /proc/<pid>/stat, or -1
+ *   if it could not be read
+ */
+static int
+_read_proc_ppid (int pid)
+{
+  string content;
+  int ppid = -1;
+  size_t rparen;
+
+  if (!_read_proc_file (pid, "stat", content))
+    {
+      return -1;
+    }
+
+  /* "pid (comm) state ppid ...": comm may hold spaces and ')' */
+  rparen = content.rfind (')');
+  if (rparen == string::npos || sscanf (content.c_str () + rparen + 1, " %*c %d", &ppid) != 1)
+    {
+      return -1;
+    }
+
+  return ppid;
+}
+
+/*
+ * _is_proc_of_exe () - true if pid is run by the effective uid uid from
+ *   the executable exe_real (a path resolved by realpath ())
+ */
+static bool
+_is_proc_of_exe (int pid, uid_t uid, const char *exe_real)
+{
+  char path[PATH_MAX];
+  char exe[PATH_MAX];
+  struct stat st;
+  ssize_t len;
+
+  snprintf (path, sizeof (path), "/proc/%d", pid);
+  if (stat (path, &st) != 0 || st.st_uid != uid)
+    {
+      return false;
+    }
+
+  snprintf (path, sizeof (path), "/proc/%d/exe", pid);
+  len = readlink (path, exe, sizeof (exe) - 1);
+  if (len < 0)
+    {
+      return false;
+    }
+  exe[len] = '\0';
+
+  return strcmp (exe, exe_real) == 0;
+}
+
+/*
+ * _match_statdump_worker () - check whether pid is the worker of a
+ *   statdump a cub_manager of this CUBRID started, and fill candidate if
+ *   it is
+ *
+ *   The dispatcher (cubrid) wipes its own arguments after it forks the
+ *   worker (hide_cmd_line_args () of the engine), so only the worker
+ *   (cub_admin) still shows "statdump -i <interval> <db>". argv[0] is not
+ *   compared: it is the text of $CUBRID when the statdump was started,
+ *   which may differ now for the same installation (e.g. a trailing '/'),
+ *   while the executables of both processes are checked instead.
+ *
+ *   uid(in): the effective uid of this cub_manager
+ *   cubrid_real(in): the path of cubrid resolved by realpath ()
+ *   cub_admin_real(in): the path of cub_admin resolved by realpath ()
+ *
+ *   return: STATDUMP_PROC_MATCHED, STATDUMP_PROC_NOT_OURS or
+ *           STATDUMP_PROC_UNREADABLE
+ */
+static T_STATDUMP_PROC_MATCH
+_match_statdump_worker (int pid, uid_t uid, const char *cubrid_real, const char *cub_admin_real,
+			T_STATDUMP_CANDIDATE &candidate)
+{
+  string content;
+  vector <string> args;
+  char raw_dbname[DB_NAME_LEN];
+  int dispatcher_pid;
+  long long worker_start_time;
+  long long dispatcher_start_time;
+
+  if (!_is_proc_of_exe (pid, uid, cub_admin_real))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  if (!_read_proc_file (pid, "cmdline", content))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+  _split_nul_separated (content, args);
+
+  /* what ts_start_statdump () runs: <cubrid> statdump -i <n> <db> */
+  if (args.size () != 5 || args[1] != "statdump" || args[2] != "-i"
+      || !_is_valid_statdump_interval (args[3].c_str ()))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (strip_host_from_dbname (raw_dbname, args[4].c_str (), sizeof (raw_dbname)) < 0)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  if (!_proc_has_env_entry (pid, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  /*
+   * the dispatcher waits for the worker, so it is the parent. A worker
+   * whose dispatcher is gone is not restored: it was reparented and
+   * nothing of the statdump start_statdump ran is left but the worker.
+   */
+  dispatcher_pid = _read_proc_ppid (pid);
+  if (dispatcher_pid <= 1)
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+  if (!_is_proc_of_exe (dispatcher_pid, uid, cubrid_real)
+      || !_proc_has_env_entry (dispatcher_pid, STATDUMP_OWNER_ENV))
+    {
+      return STATDUMP_PROC_NOT_OURS;
+    }
+
+  worker_start_time = _get_proc_start_time (pid);
+  dispatcher_start_time = _get_proc_start_time (dispatcher_pid);
+  if (worker_start_time < 0 || dispatcher_start_time < 0
+      || !_statdump_pid_is_alive (pid, worker_start_time)
+      || !_statdump_pid_is_alive (dispatcher_pid, dispatcher_start_time))
+    {
+      return STATDUMP_PROC_UNREADABLE;
+    }
+
+  candidate.dbname = raw_dbname;
+  candidate.interval = atoi (args[3].c_str ());
+  candidate.dispatcher_pid = dispatcher_pid;
+  candidate.dispatcher_start_time = dispatcher_start_time;
+  candidate.worker_pid = pid;
+  candidate.worker_start_time = worker_start_time;
+  candidate.started = 0;
+
+  return STATDUMP_PROC_MATCHED;
+}
+
+/*
+ * _read_boot_time () - the boot time of the system ("btime" of /proc/stat)
+ *
+ *   return: true if it was read
+ */
+static bool
+_read_boot_time (time_t &boot_time)
+{
+  FILE *fp;
+  char line[256];
+  long long btime;
+  bool found = false;
+
+  fp = fopen ("/proc/stat", "r");
+  if (fp == NULL)
+    {
+      return false;
+    }
+
+  while (fgets (line, sizeof (line), fp) != NULL)
+    {
+      if (sscanf (line, "btime %lld", &btime) == 1)
+	{
+	  boot_time = (time_t) btime;
+	  found = true;
+	  break;
+	}
+    }
+  fclose (fp);
+
+  return found;
+}
+
+/*
+ * _collect_cms_statdump_procs () - find the running statdump processes
+ *   that carry STATDUMP_OWNER_ENV and fill candidates with one entry per
+ *   process found; more than one entry may have the same dbname.
+ *
+ *   Linux: scan /proc for the statdump workers (see
+ *   _match_statdump_worker ()).
+ *
+ *   return: COLLECT_STATDUMP_OK, COLLECT_STATDUMP_UNSUPPORTED or
+ *           COLLECT_STATDUMP_FAILED
+ */
+static T_COLLECT_STATDUMP_RESULT
+_collect_cms_statdump_procs (vector <T_STATDUMP_CANDIDATE> &candidates)
+{
+  char cubrid_path[PATH_MAX];
+  char cub_admin_path[PATH_MAX];
+  char cubrid_real[PATH_MAX];
+  char cub_admin_real[PATH_MAX];
+  uid_t uid = geteuid ();
+  time_t boot_time = 0;
+  long clock_ticks = sysconf (_SC_CLK_TCK);
+  bool have_boot_time;
+  DIR *dp;
+  struct dirent *entry;
+
+  candidates.clear ();
+
+  cubrid_cmd_name (cubrid_path);
+  cub_admin_cmd_name (cub_admin_path, sizeof (cub_admin_path));
+  if (realpath (cubrid_path, cubrid_real) == NULL || realpath (cub_admin_path, cub_admin_real) == NULL)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  have_boot_time = _read_boot_time (boot_time) && clock_ticks > 0;
+
+  dp = opendir ("/proc");
+  if (dp == NULL)
+    {
+      return COLLECT_STATDUMP_FAILED;
+    }
+
+  try
+    {
+      while ((entry = readdir (dp)) != NULL)
+	{
+	  T_STATDUMP_CANDIDATE candidate;
+	  int pid;
+
+	  if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+	    {
+	      continue;
+	    }
+	  pid = atoi (entry->d_name);
+	  if (pid <= 0)
+	    {
+	      continue;
+	    }
+
+	  if (_match_statdump_worker (pid, uid, cubrid_real, cub_admin_real, candidate) != STATDUMP_PROC_MATCHED)
+	    {
+	      continue;
+	    }
+
+	  /*
+	   * "started" of the statdump_daemon entry is when start_statdump ran
+	   * the dispatcher; the start time of /proc is in clock ticks since
+	   * boot
+	   */
+	  candidate.started = have_boot_time
+			      ? boot_time + (time_t) (candidate.dispatcher_start_time / clock_ticks)
+			      : time (NULL);
+	  candidates.push_back (candidate);
+	}
+    }
+  catch (...)
+    {
+      closedir (dp);
+      throw;
+    }
+
+  closedir (dp);
+
+  return COLLECT_STATDUMP_OK;
+}
+#endif
+
+/*
+ * _log_unrestored_statdump () - record a statdump that is left running
+ *   but is not put in statdump_daemon, with the reason. It is not killed:
+ *   it may still be collecting statistics for someone.
+ */
+static void
+_log_unrestored_statdump (const T_STATDUMP_CANDIDATE &candidate, const char *reason)
+{
+  LOG_WARN ("statdump of %s (pid %d, dispatcher pid %d) is left running but not restored: %s",
+	    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, reason);
+}
+
+/*
+ * restore_statdump_entries () - put the statdump processes a previous
+ *   cub_manager started back in statdump_daemon, so that start_statdump
+ *   answers them as "existing", stop_statdump can stop them and
+ *   getserverstatus lists them.
+ *
+ *   Called once from main () at startup, before any request is served.
+ *   Only a statdump that carries STATDUMP_OWNER_ENV is restored; one run
+ *   from a terminal, with nohup or by another CUBRID installation is not.
+ *   If a db has more than one, the most recently started is restored. No
+ *   more than MAX_STATDUMP_PROC are restored. A statdump that is not
+ *   restored is left running and logged.
+ */
+void
+restore_statdump_entries (void)
+{
+  try
+    {
+      vector <T_STATDUMP_CANDIDATE> candidates;
+      map <string, T_STATDUMP_CANDIDATE> newest;
+      T_COLLECT_STATDUMP_RESULT result;
+      size_t i;
+
+      result = _collect_cms_statdump_procs (candidates);
+      if (result == COLLECT_STATDUMP_UNSUPPORTED)
+	{
+	  LOG_INFO ("restoring the statdump processes of a previous cub_manager is not supported on this platform");
+	  return;
+	}
+      if (result == COLLECT_STATDUMP_FAILED)
+	{
+	  LOG_WARN ("could not look for the statdump processes of a previous cub_manager");
+	  return;
+	}
+
+      /* one statdump per db: the most recently started one */
+      for (i = 0; i < candidates.size (); i++)
+	{
+	  map <string, T_STATDUMP_CANDIDATE>::iterator itor = newest.find (candidates[i].dbname);
+
+	  if (itor == newest.end ())
+	    {
+	      newest.insert (make_pair (candidates[i].dbname, candidates[i]));
+	    }
+	  else if (candidates[i].dispatcher_start_time > itor->second.dispatcher_start_time)
+	    {
+	      _log_unrestored_statdump (itor->second, "a more recently started statdump of the same db is restored");
+	      itor->second = candidates[i];
+	    }
+	  else
+	    {
+	      _log_unrestored_statdump (candidates[i], "a more recently started statdump of the same db is restored");
+	    }
+	}
+
+      mutex_scope lock (*_statdumpd_mutex ());
+
+      for (map <string, T_STATDUMP_CANDIDATE>::const_iterator itor = newest.begin (); itor != newest.end (); ++itor)
+	{
+	  const T_STATDUMP_CANDIDATE &candidate = itor->second;
+
+	  if (statdump_daemon.find (candidate.dbname) != statdump_daemon.end ())
+	    {
+	      _log_unrestored_statdump (candidate, "the db already has a statdump entry");
+	      continue;
+	    }
+	  if (statdump_daemon.size () >= MAX_STATDUMP_PROC)
+	    {
+	      _log_unrestored_statdump (candidate, "too many concurrent statdump processes");
+	      continue;
+	    }
+
+	  T_STATDUMP_STAT entry;
+	  entry.status = STATD_RUNNING;
+	  entry.pid = candidate.dispatcher_pid;
+	  entry.interval = candidate.interval;
+	  entry.started = candidate.started;
+	  entry.worker_pid = candidate.worker_pid;
+	  entry.dispatcher_start_time = candidate.dispatcher_start_time;
+	  entry.worker_start_time = candidate.worker_start_time;
+	  statdump_daemon.insert (make_pair (candidate.dbname, entry));
+
+	  LOG_INFO ("restored the statdump of %s (pid %d, dispatcher pid %d, interval %d)",
+		    candidate.dbname.c_str (), candidate.worker_pid, candidate.dispatcher_pid, candidate.interval);
+	}
+    }
+  catch (std::bad_alloc &)
+    {
+      /* cub_manager still starts; only the restore is given up */
+      LOG_ERROR ("out of memory while restoring the statdump processes of a previous cub_manager");
+    }
 }
 
 static int

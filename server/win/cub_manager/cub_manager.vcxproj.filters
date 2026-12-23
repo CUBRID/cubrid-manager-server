@@ -42,6 +42,9 @@
     <ClCompile Include="..\..\src\cm_mon_stat.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\cm_ha_applyinfo.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\cm_server_autoupdate.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -67,6 +70,12 @@
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="..\..\src\cm_db_user_sql.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\cm_arg_limit.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\cm_win_command_line.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
     <ClCompile Include="..\..\src\cm_log_name.cpp">

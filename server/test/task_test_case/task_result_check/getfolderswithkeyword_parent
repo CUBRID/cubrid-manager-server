@@ -1,0 +1,5 @@
+{"task":"getfolderswithkeyword",
+"token":"",
+"search_folder":"$CUBRID/tmp",
+"keyword":"*..*",
+"test_note":"keyword must not contain \"..\"."}

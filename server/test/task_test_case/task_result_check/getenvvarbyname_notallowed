@@ -1,0 +1,4 @@
+{"task":"getenvvarbyname",
+"token":"",
+"envvar":"PATH",
+"test_note":"this environment variable is not permitted: PATH"}

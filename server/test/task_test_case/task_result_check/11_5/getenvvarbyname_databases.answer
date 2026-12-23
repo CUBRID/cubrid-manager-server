@@ -1,0 +1,6 @@
+{
+   "CUBRID_DATABASES": "$CUBRID_DATABASES",
+   "note": "none",
+   "status": "success",
+   "task": "getenvvarbyname"
+}

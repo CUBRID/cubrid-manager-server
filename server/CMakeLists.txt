@@ -178,6 +178,8 @@ set(CM_ADMIN_SOURCES
   ${CMS_SRC_DIR}/cm_cmd_task.cpp
   ${CMS_SRC_DIR}/cm_server_status.cpp
   ${CMS_SRC_DIR}/cm_task_file.cpp
+  ${CMS_SRC_DIR}/cm_arg_limit.cpp
+  ${CMS_SRC_DIR}/cm_win_command_line.cpp
   )
 
 set(CUB_MANAGER_SOURCES
@@ -206,6 +208,8 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_task_file.cpp
   ${CMS_SRC_DIR}/cm_smtp_client.cpp
   ${CMS_SRC_DIR}/cm_db_user_sql.cpp
+  ${CMS_SRC_DIR}/cm_arg_limit.cpp
+  ${CMS_SRC_DIR}/cm_win_command_line.cpp
   )
 
 add_executable(cm_admin ${CM_ADMIN_SOURCES})

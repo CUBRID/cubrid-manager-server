@@ -84,7 +84,7 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
 #if !defined (NDEBUG)
   {"sendmail", 0, ext_send_mail, AU_DBC | AU_DBO | AU_MON},
 #endif
-  {"automail", 0, ext_exec_auto_mail, AU_DBC | AU_DBO | AU_MON},
+  {"automail", 0, ext_exec_auto_mail, AU_DBC | AU_DBO | AU_JOB},
   {"readprivatedata", 0, ext_read_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"writeprivatedata", 0, ext_write_private_data, AU_DBC | AU_DBO | AU_BRK},
   {"setautoexecquery", 0, ext_set_autoexec_query, AU_DBC | AU_DBO | AU_JOB},
@@ -521,15 +521,22 @@ ext_get_autojob_conf (Json::Value &request, Json::Value &response)
       return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
     }
 
+  /*
+   * The password is never returned. smtp_server of mail_config, which an
+   * older autojobs.conf can still have, is not used (automail sends through
+   * smtp_server of cm.conf), so it is not returned either.
+   */
   if (key == EXT_JOBS_MAIL_CONF && root_jobs.isObject ())
     {
       root_jobs.removeMember ("password");
+      root_jobs.removeMember ("smtp_server");
     }
   else if (key.empty () && root_jobs.isObject () && root_jobs.isMember (EXT_JOBS_MAIL_CONF)
 	   && root_jobs[EXT_JOBS_MAIL_CONF].isObject ())
     {
       /* no service: the whole autojobs.conf, mail_config included */
       root_jobs[EXT_JOBS_MAIL_CONF].removeMember ("password");
+      root_jobs[EXT_JOBS_MAIL_CONF].removeMember ("smtp_server");
     }
 
   response["jobconf"] = root_jobs;
@@ -538,38 +545,69 @@ ext_get_autojob_conf (Json::Value &request, Json::Value &response)
 }
 
 /*
- * mail_config_server_error () - what automail cannot use in smtp_server of
- *   mail_config, or "" if nothing: setautojobconf refuses such a value, and
- *   automail fails the mails of a run with one (a value written into
- *   autojobs.conf by other means).
- *
- *   smtp_server is host[:port] like smtp_server of cm.conf, 25 without a
- *   port. Release builds take no port but 25: whoever may set mail_config
- *   could otherwise point automail at any port of any host the CMS host
- *   reaches and tell from the answer whether it is open. Debug builds take
- *   any port, so that the tests can use a fake SMTP server.
- *
- *   return: "" when the value can be used, otherwise why not
- *   smtp_server(in): the value
- *   host(out), port(out): the server, when the value can be used
+ * mail_conf_string () - a string member of a mail configuration; "" if it
+ *   is missing or not a string.
  */
 static string
-mail_config_server_error (const string &smtp_server, string &host, unsigned short &port)
+mail_conf_string (const Json::Value &mail_conf, const char *key)
 {
-  T_SMTP_ADDRESS_PARSE address_result;
+  if (!mail_conf.isObject () || !mail_conf.isMember (key) || !mail_conf[key].isString ())
+    {
+      return "";
+    }
+  return mail_conf[key].asString ();
+}
 
-  address_result = smtp_parse_server_address (smtp_server, host, port);
-  if (address_result != SMTP_ADDRESS_OK)
+/* what setautojobconf stores as the password of mail_config */
+typedef enum
+{
+  MAIL_PASSWORD_STORE_NEW,	/* the password of the request, encrypted */
+  MAIL_PASSWORD_KEEP_STORED,	/* the stored one, as it is */
+  MAIL_PASSWORD_STORE_EMPTY,	/* "": no password */
+  MAIL_PASSWORD_REQUIRED	/* none: the request is refused */
+} T_MAIL_PASSWORD_DECISION;
+
+/*
+ * decide_mail_password_to_store () - which password setautojobconf stores
+ *   with a new mail_config.
+ *
+ *   getautojobconf does not return the password, so a client saving the
+ *   rest of mail_config has none to send back: a missing or empty password
+ *   keeps the stored one. That holds only while username stays the same.
+ *   With another username the stored password would be tried for that
+ *   account on the SMTP server, and the automail answer would tell whether
+ *   it fits; so it is kept only when there is none to keep, and otherwise a
+ *   password is required. An empty username means no authentication, so
+ *   nothing is kept.
+ *
+ *   return: T_MAIL_PASSWORD_DECISION
+ *   jobconf (in): mail_config of the request; username, if any, is a string
+ *   stored (in): mail_config in autojobs.conf; null if there is none
+ */
+static T_MAIL_PASSWORD_DECISION
+decide_mail_password_to_store (const Json::Value &jobconf, const Json::Value &stored)
+{
+  string username, stored_username, stored_password;
+
+  if (jobconf.isMember ("password") && jobconf["password"].isString ()
+      && !jobconf["password"].asString ().empty ())
     {
-      return smtp_address_parse_name (address_result);
+      return MAIL_PASSWORD_STORE_NEW;
     }
-#if defined (NDEBUG)
-  if (port != SMTP_DEFAULT_PORT)
+
+  username = mail_conf_string (jobconf, "username");
+  stored_username = mail_conf_string (stored, "username");
+  stored_password = mail_conf_string (stored, "password");
+
+  if (username.empty () || stored_password.empty ())
     {
-      return "a port other than 25 is taken only by debug builds";
+      return MAIL_PASSWORD_STORE_EMPTY;
     }
-#endif
-  return "";
+  if (username == stored_username)
+    {
+      return MAIL_PASSWORD_KEEP_STORED;
+    }
+  return MAIL_PASSWORD_REQUIRED;
 }
 
 int
@@ -589,31 +627,21 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     }
 
   /*
-   * smtp_server of mail_config is checked here as automail checks it
-   * (mail_config_server_error ()), so that a value automail could not use is
-   * refused when it is set rather than found in the log after the next run.
-   * An empty value, mail_config without a mail server, is taken as before.
+   * automail connects only to smtp_server of cm.conf, which only an admin
+   * can set. smtp_server of mail_config is not stored: whoever may save
+   * mail_config could otherwise point automail, with the saved password,
+   * at a host of their own.
    */
   if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("smtp_server"))
     {
-      const Json::Value &smtp_server_value = request["jobconf"]["smtp_server"];
-      string smtp_host, server_error;
-      unsigned short smtp_port = SMTP_DEFAULT_PORT;
+      request["jobconf"].removeMember ("smtp_server");
+    }
 
-      if (!smtp_server_value.isString ())
-	{
-	  return build_server_header (response, ERR_WITH_MSG, "smtp_server of mail_config must be a string");
-	}
-      if (!smtp_server_value.asString ().empty ())
-	{
-	  server_error = mail_config_server_error (smtp_server_value.asString (), smtp_host, smtp_port);
-	  if (!server_error.empty ())
-	    {
-	      string note = "invalid smtp_server of mail_config: " + server_error;
-
-	      return build_server_header (response, ERR_WITH_MSG, note.c_str ());
-	    }
-	}
+  /* decide_mail_password_to_store () compares it with the stored one */
+  if (keyvalue == EXT_JOBS_MAIL_CONF && request["jobconf"].isMember ("username")
+      && !request["jobconf"]["username"].isString ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "username of mail_config must be a string");
     }
 
   /*
@@ -648,27 +676,23 @@ ext_set_autojob_conf (Json::Value &request, Json::Value &response)
     {
       Json::Value &jobconf = request["jobconf"];
 
-      /*
-       * getautojobconf does not return the mail password, so a client saving
-       * the rest of mail_config has none to send back. A missing or empty
-       * password keeps the stored one (root_jobs, read above under the same
-       * lock); a new one is stored encrypted.
-       */
-      if (jobconf.isMember ("password") && jobconf["password"].isString ()
-	  && !jobconf["password"].asString ().empty ())
+      /* root_jobs: the stored mail_config, read above under the same lock */
+      switch (decide_mail_password_to_store (jobconf, root_jobs))
 	{
+	case MAIL_PASSWORD_STORE_NEW:
 	  password = jobconf["password"].asString ();
 	  uEncrypt (PASSWD_LENGTH, password.c_str (), encrypted);
 	  jobconf["password"] = encrypted;
-	}
-      else if (root_jobs.isObject () && root_jobs.isMember ("password")
-	       && root_jobs["password"].isString ())
-	{
-	  jobconf["password"] = root_jobs["password"].asString ();
-	}
-      else
-	{
+	  break;
+	case MAIL_PASSWORD_KEEP_STORED:
+	  jobconf["password"] = mail_conf_string (root_jobs, "password");
+	  break;
+	case MAIL_PASSWORD_REQUIRED:
+	  return build_server_header (response, ERR_WITH_MSG, "password must be provided when changing username");
+	case MAIL_PASSWORD_STORE_EMPTY:
+	default:
 	  jobconf["password"] = "";
+	  break;
 	}
     }
 
@@ -890,6 +914,20 @@ string format_time (string str_time)
   return str_time;
 }
 
+/*
+ * build_report_log () - the HTML body of the mail report of automail.
+ *
+ *   Every value put into the body is HTML escaped (smtp_html_escape ()):
+ *   the log lines and the log file name come from the logs, and
+ *   start_time (prev_exec) and url_prefix from mail_report, which
+ *   setautojobconf stores as it is sent. url_prefix is a link only when it
+ *   is an http or https URL (smtp_is_http_url ()); otherwise the link is
+ *   left out, and that is logged.
+ *
+ *   return: the body
+ *   report (in): start_time, end_time, url_prefix, dbname, log_type, and
+ *                the logs in "db" or "broker"
+ */
 string build_report_log (Json::Value &report)
 {
   unsigned int i, j;
@@ -906,8 +944,8 @@ string build_report_log (Json::Value &report)
 
   report_log = "<br>Hi, This is timed log report.";
   report_log += "<br>";
-  report_log += "<br>start time : " + start_time;
-  report_log += "<br> end time : " + end_time;
+  report_log += "<br>start time : " + smtp_html_escape (start_time);
+  report_log += "<br> end time : " + smtp_html_escape (end_time);
   report_log += "<br>";
   switch (log_type)
     {
@@ -924,10 +962,10 @@ string build_report_log (Json::Value &report)
 		  tmp_str = "<tr><td>";
 		  for (j = 0; j < logdata["result"][i]["logs"].size(); j++)
 		    {
-		      tmp_str += "<br>" + logdata["result"][i]["logs"][j].asString();
+		      tmp_str += "<br>" + smtp_html_escape (logdata["result"][i]["logs"][j].asString());
 		      if (tmp_str.size() > 256)
 			{
-			  tmp_str += "<br>more logs in " + logdata["result"][i]["file"].asString();
+			  tmp_str += "<br>more logs in " + smtp_html_escape (logdata["result"][i]["file"].asString());
 			  break;
 			}
 		    }
@@ -960,7 +998,7 @@ string build_report_log (Json::Value &report)
 	      report_log += "<table><tr bgcolor=rgb(227,227,227)><th>Broker Log Description</th></tr>";
 	      for (i = 0; i < logdata["log"].size(); i++)
 		{
-		  report_log += "<tr><td>" + logdata["log"][i].asString() + "</td></tr>";
+		  report_log += "<tr><td>" + smtp_html_escape (logdata["log"][i].asString()) + "</td></tr>";
 		}
 	      report_log += "</table>";
 	    }
@@ -977,7 +1015,15 @@ string build_report_log (Json::Value &report)
     default:
       break;
     }
-  report_log += "<br>See More Detail Log: <a href=\"" + url_prefix + "\">CUBRID Web Manager</a>";
+  if (smtp_is_http_url (url_prefix))
+    {
+      report_log += "<br>See More Detail Log: <a href=\"" + smtp_html_escape (url_prefix) + "\">CUBRID Web Manager</a>";
+    }
+  else if (!url_prefix.empty ())
+    {
+      LOG_WARN ("automail: url_prefix of the mail report of %s is not an http or https URL (%s); the link is left out",
+		smtp_printable (db_name).c_str (), smtp_printable (url_prefix).c_str ());
+    }
   return report_log;
 }
 
@@ -1011,18 +1057,17 @@ mail_report_compute_next_exec (unsigned int period_type, time_t cur_time, char *
   time_to_str (next_time, "%4d/%02d/%02d %02d:%02d:%02d", next_exec_time, TIME_STR_FMT_DATE_TIME);
 }
 
-#if !defined (NDEBUG)
 /* smtp_server of cm.conf, set by ext_load_smtp_server_conf (); empty host: not set or invalid */
 static string smtp_server_host;
 static unsigned short smtp_server_port = 0;
 
 /*
  * ext_load_smtp_server_conf () - check smtp_server of cm.conf, the SMTP
- *   server of the sendmail task, once at startup.
+ *   server of automail (and of sendmail in debug builds), once at startup.
  *
  *   A value that is not host[:port] or [IPv6 address][:port] with a port
- *   from 1 to 65535 is logged and taken as not set: sendmail then fails, and
- *   CMS still starts.
+ *   from 1 to 65535 is logged and taken as not set: automail and sendmail
+ *   then fail without connecting, and CMS still starts.
  */
 void
 ext_load_smtp_server_conf (void)
@@ -1041,19 +1086,19 @@ ext_load_smtp_server_conf (void)
     }
   if (result != SMTP_ADDRESS_OK)
     {
-      LOG_ERROR ("invalid smtp_server in cm.conf (%s): %s; it is taken as not set, so sendmail fails",
+      LOG_ERROR ("invalid smtp_server in cm.conf (%s): %s; it is taken as not set, so no mail is sent",
 		 smtp_printable (sco.szSmtpServer).c_str (), smtp_address_parse_name (result));
       return;
     }
 
   smtp_server_host = host;
   smtp_server_port = port;
-  LOG_INFO ("smtp_server of sendmail: %s, port %u", smtp_server_host.c_str (), (unsigned int) smtp_server_port);
+  LOG_INFO ("smtp_server of cm.conf: %s, port %u", smtp_server_host.c_str (), (unsigned int) smtp_server_port);
 }
 
 /*
- * ext_get_smtp_server_conf () - the SMTP server of the sendmail task, from
- *   smtp_server of cm.conf.
+ * ext_get_smtp_server_conf () - the SMTP server of automail and sendmail,
+ *   from smtp_server of cm.conf.
  *
  *   return: true if smtp_server is set and valid; false otherwise, with host
  *           and port unchanged
@@ -1070,35 +1115,6 @@ ext_get_smtp_server_conf (string &host, unsigned short &port)
   host = smtp_server_host;
   port = smtp_server_port;
   return true;
-}
-#else
-/*
- * ext_load_smtp_server_conf () - release builds: sendmail, the only user of
- *   smtp_server of cm.conf, is built only in debug builds. A value is
- *   ignored, and the log says so.
- */
-void
-ext_load_smtp_server_conf (void)
-{
-  if (sco.szSmtpServer[0] != '\0')
-    {
-      LOG_INFO ("smtp_server in cm.conf is ignored: sendmail is built only in debug builds");
-    }
-}
-#endif
-
-/*
- * mail_conf_string () - a string member of a mail configuration; "" if it
- *   is missing or not a string.
- */
-static string
-mail_conf_string (const Json::Value &mail_conf, const char *key)
-{
-  if (!mail_conf.isObject () || !mail_conf.isMember (key) || !mail_conf[key].isString ())
-    {
-      return "";
-    }
-  return mail_conf[key].asString ();
 }
 
 /*
@@ -1156,6 +1172,36 @@ send_mail_by_conf (const string &host, unsigned short port, const Json::Value &m
   return smtp_send_mail (server, mail, detail);
 }
 
+/*
+ * log_ignored_mail_config_server () - log, once per cub_manager process,
+ *   that smtp_server of mail_config is ignored, when autojobs.conf still
+ *   has one (setautojobconf of an older version stored it).
+ *
+ *   Called only from ext_exec_mail_report (), whose runs auto_mail_mutex ()
+ *   serializes, so the flag needs no lock of its own.
+ *
+ *   mail_conf (in): mail_config of autojobs.conf
+ */
+static void
+log_ignored_mail_config_server (const Json::Value &mail_conf)
+{
+  static bool logged = false;
+  string smtp_server;
+
+  if (logged)
+    {
+      return;
+    }
+  smtp_server = mail_conf_string (mail_conf, "smtp_server");
+  if (smtp_server.empty ())
+    {
+      return;
+    }
+  LOG_WARN ("automail: smtp_server of mail_config in autojobs.conf (%s) is ignored; "
+	    "the SMTP server is smtp_server of cm.conf", smtp_printable (smtp_server).c_str ());
+  logged = true;
+}
+
 int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
 {
   unsigned int i, period_type, save_flag = 0;
@@ -1168,8 +1214,9 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   time_t cur_time;
   char format_time[PATH_MAX], next_exec_time[PATH_MAX];
   string next_exec, prev_exec, mailhead, mailbody, userpasswd, receiver, detail;
-  string smtp_host, smtp_server, address_error;
+  string smtp_host;
   unsigned short smtp_port = SMTP_DEFAULT_PORT;
+  bool smtp_server_set;
   char decrypted[PASSWD_LENGTH + 1];
   T_SMTP_SEND_RESULT send_result;
 
@@ -1202,12 +1249,13 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
   mail_conf["password"] = decrypted;
 
   /*
-   * setautojobconf refuses a smtp_server automail cannot use, but a value
-   * written into autojobs.conf by other means is checked again here: one
-   * that cannot be used fails every mail of this run without connecting.
+   * The SMTP server is smtp_server of cm.conf only. Without it every mail of
+   * this run fails without connecting, and each is logged with the reason;
+   * smtp_server of mail_config, which an older autojobs.conf can still
+   * have, is never used.
    */
-  smtp_server = mail_conf_string (mail_conf, "smtp_server");
-  address_error = mail_config_server_error (smtp_server, smtp_host, smtp_port);
+  log_ignored_mail_config_server (mail_conf);
+  smtp_server_set = ext_get_smtp_server_conf (smtp_host, smtp_port);
 
   cur_time = time (NULL);
   time_to_str (cur_time, "%4d/%02d/%02d %02d:%02d:%02d", format_time, TIME_STR_FMT_DATE_TIME);
@@ -1259,7 +1307,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       mailbody += build_report_log (log_response);
 
       receiver = mailreport[i]["receiver"].isString () ? mailreport[i]["receiver"].asString () : "";
-      if (address_error.empty ())
+      if (smtp_server_set)
 	{
 	  send_result = send_mail_by_conf (smtp_host, smtp_port, mail_conf, receiver, mailhead, mailbody,
 					   SMTP_BODY_HTML, detail);
@@ -1267,7 +1315,7 @@ int ext_exec_mail_report (Json::Value &mailreport,  Json::Value &response)
       else
 	{
 	  send_result = SMTP_SEND_INVALID_ARGUMENT;
-	  detail = "smtp_server of mail_config (" + smtp_printable (smtp_server) + "): " + address_error;
+	  detail = "smtp_server of cm.conf is not set or is invalid";
 	}
       if (send_result != SMTP_SEND_OK)
 	{
@@ -2149,10 +2197,196 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
 }
 
-/* one pair as before, detail=yes, all=yes (cm_ha_applyinfo.cpp ha_applyinfo_task) */
+static int _read_apply_info_cmd_output (const string &stdout_file, const string &stderr_file, string (& str_result)[8])
+{
+  ifstream in_file;
+  string line_buf;
+  unsigned found;
+
+  in_file.open (stderr_file.c_str(), ios::in);
+
+  if (getline (in_file, line_buf))
+    {
+      in_file.close();
+      return ERR_GENERAL_ERROR;
+    }
+
+  in_file.close();
+
+  in_file.open (stdout_file.c_str(), ios::in);
+
+  int i = 0;
+  int j = 4;
+  while (getline (in_file, line_buf))
+    {
+      if (line_buf.find ("Delay in Applying Copied Log") != string::npos)
+	{
+	  i = 2;
+	  continue;
+	}
+
+      if (line_buf.find ("Delayed log page count") != string::npos)
+	{
+	  found = (unsigned int) line_buf.find (":");
+
+	  str_result[i++] = line_buf.substr (found+2);
+	  continue;
+	}
+
+      if (line_buf.find ("Estimated Delay") != string::npos)
+	{
+
+	  unsigned int tmp_pos = (unsigned int) line_buf.find ("second(s)");
+	  found = (unsigned int) line_buf.find (":");
+
+	  str_result[i++] = line_buf.substr (found+2, tmp_pos-found-3);
+	  if (str_result[i-1] == "-")
+	    {
+	      str_result[i-1] = "";
+	    }
+	  continue;
+	}
+
+      if (line_buf.find ("*** Active") != string::npos)
+	{
+	  j = 6;
+	  continue;
+	}
+
+      if (line_buf.find ("EOF LSA") != string::npos)
+	{
+	  found = (unsigned int) line_buf.find (":");
+	  str_result[j] = line_buf.substr (found+2);
+	  found = (unsigned int) str_result [j].find (" ");
+	  str_result [j++].erase (found);
+
+	  found = (unsigned int) line_buf.find ("|");
+	  str_result[j++] = line_buf.substr (found+2);
+	}
+    }
+
+  return ERR_NO_ERROR;
+}
+
+/*
+ * gethaapplyinfo: all=yes or detail=yes go to ha_applyinfo_task (cm_ha_applyinfo.cpp); any other request
+ * is the one pair as before (the monitor thread's as well): the code below, unchanged
+ */
+static int ext_get_ha_apply_info_one (Json::Value &request, Json::Value &response);
+
 int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
 {
-  return ha_applyinfo_task (request, response);
+  if (ha_applyinfo_new_request (request))
+    {
+      return ha_applyinfo_task (request, response);
+    }
+  return ext_get_ha_apply_info_one (request, response);
+}
+
+static int ext_get_ha_apply_info_one (Json::Value &request, Json::Value &response)
+{
+  string opt_applyinfo = "applyinfo";
+  string opt_L = "-L";
+  string opt_r = "-r";
+  string opt_a = "-a";
+  string copy_log_path;
+  string remote_host_name;
+  string dbname;
+  string str_result[8];
+
+  char cmd_name[CUBRID_CMD_NAME_LEN];
+  const char *argv[9];
+  char stdout_log_file[PATH_MAX];
+  char stderr_log_file[PATH_MAX];
+  char _dbmt_error[DBMT_ERROR_MSG_SIZE];
+
+  int retval;
+  int exit_status = 0;
+
+  Json::Value copied_active_eof_lsa, active_eof_lsa;
+
+  JSON_FIND_V (request, "copylogpath",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(copylogpath) missing in the request"));
+  JSON_FIND_V (request, "remotehostname",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
+  JSON_FIND_V (request, "dbname",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(remotehostname) missing in the request"));
+
+  gen_tempfile_path (stdout_log_file, sco.dbmt_tmp_dir, "cmhastop_out", TS_HA_STOP, PATH_MAX);
+  gen_tempfile_path (stderr_log_file, sco.dbmt_tmp_dir, "cmhastop_err", TS_HA_STOP, PATH_MAX);
+
+  copy_log_path = request["copylogpath"].asString();
+  if (!is_authorized_filename (copy_log_path.c_str (), FOR_READ, _dbmt_error))
+    {
+      return build_server_header (response, ERR_FILE_OPEN_FAIL, _dbmt_error);
+    }
+
+  remote_host_name = request["remotehostname"].asString();
+  dbname = request["dbname"].asString();
+
+  cubrid_cmd_name (cmd_name);
+
+  argv[0] = cmd_name;
+  argv[1] = opt_applyinfo.c_str();
+  argv[2] = opt_L.c_str();
+  argv[3] = copy_log_path.c_str();
+  argv[4] = opt_r.c_str();
+  argv[5] = remote_host_name.c_str();
+  argv[6] = opt_a.c_str();
+  argv[7] = dbname.c_str();
+  argv[8] = NULL;
+
+  /*
+   * applyinfo did not run: its output files are missing and would be read
+   * as an empty result. On Windows this is also how a command line longer
+   * than CreateProcess () takes is refused (CBRD-29004).
+   */
+  if (run_child_env (argv, RUN_FOREGROUND, NULL, stdout_log_file, stderr_log_file, &exit_status) < 0)
+    {
+      unlink (stdout_log_file);
+      unlink (stderr_log_file);
+      return build_server_header (response, ERR_SYSTEM_CALL, "cannot run cubrid applyinfo");
+    }
+
+  if ((retval=_read_apply_info_cmd_output (stdout_log_file, stderr_log_file, str_result)) != ERR_NO_ERROR)
+    {
+      unlink (stdout_log_file);
+      unlink (stderr_log_file);
+      return build_server_header (response, retval, "Invalid options or command format!");
+    }
+
+  /*
+   * On Linux a child whose execv () fails exits with 127 and writes nothing,
+   * which reads as an empty result above; any other unsuccessful exit
+   * without a message is not a result either.
+   */
+  if (!ut_child_exited_ok (exit_status))
+    {
+      unlink (stdout_log_file);
+      unlink (stderr_log_file);
+      return build_server_header (response, ERR_SYSTEM_CALL, "cubrid applyinfo did not complete");
+    }
+
+  response["copyinglog_count"] = str_result[0];
+  response["copyinglog_estimated_time"] = str_result[1];
+  response["applyinglog_count"] = str_result[2];
+  response["applyinglog_estimated_time"] = str_result[3];
+
+  copied_active_eof_lsa.clear ();
+  active_eof_lsa.clear ();
+
+  copied_active_eof_lsa ["pageid"] = str_result[4];
+  copied_active_eof_lsa ["offset"] = str_result[5];
+  active_eof_lsa ["pageid"] = str_result[6];
+  active_eof_lsa ["offset"] = str_result[7];
+
+  response["copied_active_eof_lsa"] = copied_active_eof_lsa;
+  response["active_eof_lsa"] = active_eof_lsa;
+
+  unlink (stdout_log_file);
+  unlink (stderr_log_file);
+
+  return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
 int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)

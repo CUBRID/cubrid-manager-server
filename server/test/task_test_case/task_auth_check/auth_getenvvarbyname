@@ -1,0 +1,58 @@
+[
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_envvar",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_envvar",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "yes",
+   "dbo": "yes",
+   "brk": "yes",
+   "mon": "yes",
+   "job": "yes",
+   "var": "yes"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_envvar",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "getenvvarbyname",
+  "token": "$CASE_LOGIN_TOKEN",
+  "envvar": "CUBRID",
+  "test_expect": "denied",
+  "test_no_key": "CUBRID"
+ },
+ {
+  "task": "getenvvarbyname",
+  "token": "",
+  "envvar": "CUBRID",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_envvar"
+ }
+]

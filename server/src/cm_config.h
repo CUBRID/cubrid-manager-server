@@ -242,6 +242,8 @@
 #define CHECK_CS_MODE_L                         "CS-mode"
 #define CHECK_REPAIR_S                          'r'
 #define CHECK_REPAIR_L                          "repair"
+#define CHECK_INPUT_FILE_S                      "i"
+#define CHECK_INPUT_FILE_L                      "input-file"
 
 /* renamedb option list */
 #define RENAME_EXTENTED_VOLUME_PATH_S           'E'
@@ -611,7 +613,7 @@ typedef struct
   char szSSLCertificate[PATH_MAX];
   int iSSLCertAutoGenerate;	/* ssl_cert_auto_generate: TRUE (YES) or FALSE (NO) */
   char szSSLCertSan[1024];	/* ssl_cert_san: extra subject alternative names, "" for none */
-  char szSmtpServer[300];	/* smtp_server: SMTP server of sendmail as written, "" if not set */
+  char szSmtpServer[300];	/* smtp_server: SMTP server of automail and sendmail as written, "" if not set */
   int iAutoJobTimeout;
   int iCMS_port;
   int iSupportMonStat;

@@ -1254,6 +1254,12 @@ namespace
   }
 }
 
+bool
+ha_applyinfo_new_request (const Json::Value &request)
+{
+  return yes (request, "all", false) || yes (request, "detail", false);
+}
+
 /*
  * gethaapplyinfo
  * - one pair (the request and the 8 values as before; the monitor thread's): dbname, remotehostname, copylogpath.

@@ -62,6 +62,12 @@
     <ClCompile Include="..\..\src\cm_task_file.cpp">
       <Filter>cmserver</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\cm_arg_limit.cpp">
+      <Filter>cmserver</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\src\cm_win_command_line.cpp">
+      <Filter>cmserver</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\cm_text_encryption.cpp">
       <Filter>cmserver</Filter>
     </ClCompile>

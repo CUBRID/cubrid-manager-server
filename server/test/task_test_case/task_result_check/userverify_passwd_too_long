@@ -1,0 +1,7 @@
+{"task":"userverify",
+"token":"",
+"dbname":"demodb",
+"dbuser":"dba",
+"dbpasswd":"ppppppppppppppppppppppppppppppppp",
+"test_note":"dbpasswd is longer than 32 bytes.",
+"test_no_text":"ppppppppppppppppppppppppppppppppp"}
