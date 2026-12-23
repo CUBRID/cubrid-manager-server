@@ -275,6 +275,7 @@ sleep <초>          # 다음 케이스 전까지 대기 (예: sleep 10, sleep 2
 cm_conf <key>=<value>  # cm.conf 변경 후 manager 재시작
 cm_restart          # cm.conf를 바꾸지 않고 manager만 재시작
 statdump_procs <db> <개수>  # 이 호스트의 <db> statdump 프로세스 수 검사
+no_tmp_file <prefix>  # $CUBRID/tmp 에 <prefix> 로 시작하는 파일이 없는지 검사
 autojobs_conf <service>.<key>=<value>  # autojobs.conf 를 API를 거치지 않고 직접 변경
                     # 빈 줄은 무시 (가독성용 구분)
 // ...              # '/'로 시작하면 주석/구분 헤더 (실행 안 함)
@@ -415,6 +416,24 @@ getdbsize_async,sync
   상태를 만드는 케이스가 그것을 쓰는 케이스보다 먼저 와야 한다.
 - 두 세트(`task_status_check`, `task_result_check`)는 같은 목록으로 시작한다.
   판정 방식만 다르다(4.5 참고).
+
+### `no_tmp_file <prefix>` — 임시 파일 잔존 검사
+
+manager가 임시 파일을 쓰는 `$CUBRID/tmp` 에 `<prefix>` 로 시작하는 파일이 하나도 없는지 검사하고,
+케이스 하나처럼 성공/실패로 기록한다. 남은 파일이 있으면 그 이름을 note에 적는다.
+
+- `class-names` 를 임시 파일에 쓰는 task (checkdb의 `checkdb_input_class`, compactdb의
+  `compactdb_input_class`) 의 케이스 뒤에 두어, 성공, 실패, `async` 어느 경로로 끝나도 파일이
+  지워지는지 확인한다.
+- 응답이 작업보다 먼저 오는 서버에서는 `sleep` 뒤에 둔다.
+- `cm_conf`와 마찬가지로 manager가 이 호스트에 있어야 한다.
+
+```
+checkdb_classnames,success
+no_tmp_file checkdb_input_class
+checkdb_classnames_noclass,failure
+no_tmp_file checkdb_input_class
+```
 
 ### 4.5 판정 방식 — status 검사와 결과 파일 검사
 

@@ -100,6 +100,12 @@ restoredb
 // compactdb runs against a database of its own: create it, compact it, drop it.
 createdb_for_compactdb
 compactdb
+// target classes given by "class-names" or "input-class-file". The two keys
+// cannot be given together, and an input-class-file that does not exist fails.
+compactdb_classnames,success
+no_tmp_file compactdb_input_class
+compactdb_both_keys,failure
+compactdb_inputclassfile_nofile,failure
 deletedb_for_compactdb
 
 copydb
@@ -192,6 +198,29 @@ executecasrunner_optional
 /* db api related tasks */
 class
 classinfo
+// checkdb of the given tables only, on demodb, which has them. A system class
+// is given with the owner dba. The temporary file of "class-names" must be
+// gone after the request, whether it succeeds or fails.
+checkdb_classnames,success
+no_tmp_file checkdb_input_class
+checkdb_classnames_system,success
+// input-class-file under $CUBRID_DATABASES, in allowed_db_dirs by default
+checkdb_inputclassfile,success
+checkdb_classnames_noclass,failure
+no_tmp_file checkdb_input_class
+// refused before cubrid checkdb runs: input-class-file outside allowed_db_dirs
+// though the file is there ($CUBRID/tmp, cm.conf), one that does not exist, an
+// empty one, both keys, an empty class name (alone, or first in the list,
+// which used to be taken as no "class-names"), a newline in a class name
+checkdb_inputclassfile_tmp,failure
+checkdb_inputclassfile_conf,failure
+checkdb_inputclassfile_nofile,failure
+checkdb_inputclassfile_empty,failure
+checkdb_both_keys,failure
+checkdb_classnames_empty,failure
+checkdb_classnames_emptyfirst,failure
+checkdb_classnames_newline,failure
+no_tmp_file checkdb_input_class
 // gettriggerinfo moved up next to addtrigger, see above
 // optimizedb  # removed: duplicate of the earlier optimizedb; alatestdb is already deleted here
 updateattribute

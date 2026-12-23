@@ -1,0 +1,6 @@
+{"task":"checkdb",
+"token":"",
+"dbname":"demodb",
+"repairdb":"n",
+"class-names":["public.athlete", "public.event"],
+"async":"yes"}

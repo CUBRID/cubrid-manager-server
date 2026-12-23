@@ -273,6 +273,15 @@ typedef enum
 
 typedef enum
 {
+  TARGET_CLASS_FILE_NOT_GIVEN,   /* neither key: the task covers every class */
+  TARGET_CLASS_FILE_GIVEN,       /* "input-class-file": the client's own file */
+  TARGET_CLASS_FILE_CREATED,     /* "class-names" written to a temporary file the caller removes */
+  TARGET_CLASS_FILE_EMPTY,       /* "class-names" without any class name */
+  TARGET_CLASS_FILE_FAILED       /* *err_code and _dbmt_error tell why */
+} T_TARGET_CLASS_FILE;
+
+typedef enum
+{
   STATDUMP_PROC_MATCHED,     /* a statdump a cub_manager of this CUBRID started */
   STATDUMP_PROC_NOT_OURS,    /* any other process */
   STATDUMP_PROC_UNREADABLE   /* gone, or its information could not be read */
@@ -468,7 +477,12 @@ static int schema_file_not_exist (const char *schema_list_file, char *_dbmt_erro
 static int expand_path (const char *src, char *dst, int dest_len);
 
 static int is_ha_updates_disabled (char *dbname, char *_dbmt_error);
-static int create_input_class_file (nvplist *req, nvplist *res, const char *filename, char *_dbmt_error);
+static int create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error);
+static T_TARGET_CLASS_FILE prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
+    char *tmp_class_file, size_t tmp_class_file_size,
+    const char **class_file, int *err_code, char *_dbmt_error);
+static bool has_invalid_class_name (nvplist *req, char *_dbmt_error);
+static bool has_request_key (nvplist *req, const char *key);
 
 static char *allowed_env[]=
 {
@@ -5224,24 +5238,112 @@ ts_optimizedb (nvplist *req, nvplist *res, char *_dbmt_error)
   return cm_ts_optimizedb (req, res, _dbmt_error); /* server already running (CS mode): call cm_common libs */
 }
 
+/*
+ * has_invalid_class_name () - check the "class-names" values of req before
+ *   they are written to the file handed to a utility, one class name per
+ *   line. A name with a newline or any other control character would break
+ *   the format of the file, so it is refused here.
+ *
+ *   An empty name is refused as well. json_to_nv () keeps an empty string
+ *   as a value without a buffer, which nv_get_val () answers as NULL. When
+ *   the first value of "class-names" is empty, the request would look as if
+ *   it had no "class-names", and the whole database would be the target.
+ *
+ *   req (in)   : client request.
+ *   _dbmt_error (out) : error message buffer, set when true is returned.
+ *
+ *   return : true if a value of "class-names" is empty or has a control
+ *            character, false otherwise.
+ */
+static bool
+has_invalid_class_name (nvplist *req, char *_dbmt_error)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+  const unsigned char *p;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name == NULL || strcmp (name, "class-names") != 0)
+	{
+	  continue;
+	}
+
+      if (value == NULL || value[0] == '\0')
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "A class name in 'class-names' is empty");
+	  return true;
+	}
+
+      for (p = (const unsigned char *) value; *p != '\0'; p++)
+	{
+	  if (*p < 0x20 || *p == 0x7f)
+	    {
+	      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+			"A class name in 'class-names' has a newline or a control character");
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
+ * has_request_key () - check whether req has key, whatever its value.
+ *   nv_get_val () cannot tell a key given with an empty value from a key
+ *   not given: json_to_nv () keeps an empty string as a value without a
+ *   buffer, which nv_get_val () answers as NULL.
+ *
+ *   req (in)   : client request.
+ *   key (in)   : the key to look for.
+ *
+ *   return : true if req has key, false otherwise.
+ */
+static bool
+has_request_key (nvplist *req, const char *key)
+{
+  int i;
+  char *name = NULL;
+  char *value = NULL;
+
+  for (i = 0; i < req->nvplist_leng; i++)
+    {
+      nv_lookup (req, i, &name, &value);
+      if (name != NULL && strcmp (name, key) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
 int
 ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 {
   char dbname_at_hostname[MAXHOSTNAMELEN + DB_NAME_LEN];
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char task_name[TASKNAME_LEN];
-  const char *argv[7];
+  char class_names_file[PATH_MAX];
+  const char *argv[9];
   T_DB_SERVICE_MODE db_mode;
 
   int ha_mode = 0;
   int argc = 0;
   int retval = 0;
+  int class_file_err = ERR_NO_ERROR;
+  const char *class_file = NULL;
+  T_TARGET_CLASS_FILE target_class_file = TARGET_CLASS_FILE_NOT_GIVEN;
 
   char *dbname = NULL;
   char *repair_db = NULL;
 
   dbname_at_hostname[0] = '\0';
   cmd_name[0] = '\0';
+  class_names_file[0] = '\0';
 
   if ((repair_db = nv_get_val (req, "repairdb")) == NULL)
     {
@@ -5284,6 +5386,51 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
       argv[argc++] = "--" CHECK_REPAIR_L;
     }
 
+  /*
+   * "input-class-file" is a file on the CMS host, handed to cubrid checkdb as
+   * it is. cubrid checkdb prints what it cannot take as a class name, and the
+   * response carries the output, so only a path the DB utility tasks may use
+   * is taken: under allowed_db_dirs of cm.conf (default $CUBRID_DATABASES) or
+   * a directory of the database. An empty value is refused rather than taken
+   * as no "input-class-file".
+   */
+  if (has_request_key (req, "input-class-file"))
+    {
+      const char *input_class_file = nv_get_val (req, "input-class-file");
+
+      if (input_class_file == NULL)
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "'input-class-file' is empty");
+	  return ERR_WITH_MSG;
+	}
+
+      if (!is_authorized_db_path (input_class_file, dbname, _dbmt_error))
+	{
+	  return ERR_WITH_MSG;
+	}
+    }
+
+  if (has_invalid_class_name (req, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  /* once the temporary file of "class-names" is created, it is removed at the end of this function */
+  target_class_file = prepare_target_class_file (req, "checkdb_input_class", TS_CHECKDB,
+		      class_names_file, sizeof (class_names_file),
+		      &class_file, &class_file_err, _dbmt_error);
+  if (target_class_file == TARGET_CLASS_FILE_FAILED || target_class_file == TARGET_CLASS_FILE_EMPTY)
+    {
+      /* "class-names" without any class name is refused, not taken as the whole database */
+      return class_file_err;
+    }
+
+  if (class_file != NULL)
+    {
+      argv[argc++] = "-" CHECK_INPUT_FILE_S;
+      argv[argc++] = class_file;
+    }
+
   if (ha_mode != 0)
     {
       append_host_to_dbname (dbname_at_hostname, dbname,
@@ -5299,6 +5446,11 @@ ts_checkdb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   strncpy (task_name, "checkdb", TASKNAME_LEN);
   retval = run_child_with_msg (argv, 1, task_name, NULL, _dbmt_error);
+
+  if (target_class_file == TARGET_CLASS_FILE_CREATED)
+    {
+      unlink (class_names_file);
+    }
 
   return retval;
 }
@@ -5476,23 +5628,31 @@ statdump_finale:
 /*
  * create_input_class_file () - write the "class-names" values of req to
  *   filename, one class name per line, so the resulting file can be
- *   handed to compactdb the same way a user supplied "input-class-file"
- *   is.
+ *   handed to a utility (checkdb, compactdb) the same way a user supplied
+ *   "input-class-file" is.
+ *
+ *   A list cut short (no space left in dbmt_tmp_dir, a quota) would make
+ *   the utility run on part of the classes and still succeed, so a failed
+ *   write, including the one fclose () flushes, fails the whole file: it is
+ *   removed and no utility is run.
  *
  *   req (in)   : client request.
- *   res (in)   : client response
  *   filename (in) : path of the temporary file to create.
  *   _dbmt_error (out) : error message buffer.
  *
- *   return : ERR_NO_ERROR on success, an ERR_ code on failure.
+ *   return : ERR_NO_ERROR on success, ERR_TMPFILE_OPEN_FAIL when the file
+ *            cannot be created, ERR_WITH_MSG when it cannot be written,
+ *            ERR_PARAM_MISSING when "class-names" has no class name. No
+ *            file is left unless ERR_NO_ERROR is returned.
  */
 static int
-create_input_class_file (nvplist *req, nvplist *res, const char *filename, char *_dbmt_error)
+create_input_class_file (nvplist *req, const char *filename, char *_dbmt_error)
 {
   int i;
   char *name = NULL;
   char *value = NULL;
   int class_cnt = 0;
+  int write_errno = 0;
   FILE *fp;
 
   fp = fopen (filename, "w");
@@ -5507,12 +5667,33 @@ create_input_class_file (nvplist *req, nvplist *res, const char *filename, char 
       nv_lookup (req, i, &name, &value);
       if ((name != NULL) && (strcmp (name, "class-names") == 0) && (value != NULL) && (value[0] != '\0'))
 	{
-	  fprintf (fp, "%s\n", value);
+	  if (fprintf (fp, "%s\n", value) < 0)
+	    {
+	      write_errno = errno;
+	      break;
+	    }
 	  class_cnt++;
 	}
     }
 
-  fclose (fp);
+  if (write_errno == 0 && ferror (fp))
+    {
+      write_errno = (errno != 0) ? errno : EIO;
+    }
+
+  /* fclose () writes what is still buffered: a full disk is often found only here */
+  if (fclose (fp) != 0 && write_errno == 0)
+    {
+      write_errno = errno;
+    }
+
+  if (write_errno != 0)
+    {
+      unlink (filename);
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "cannot write the class names to a temporary file: %s",
+		strerror (write_errno));
+      return ERR_WITH_MSG;
+    }
 
   if (class_cnt == 0)
     {
@@ -5522,6 +5703,98 @@ create_input_class_file (nvplist *req, nvplist *res, const char *filename, char 
     }
 
   return ERR_NO_ERROR;
+}
+
+/*
+ * prepare_target_class_file () - find the file that lists the target
+ *   classes of a utility given by the "input-class-file" or the
+ *   "class-names" key of req. "class-names" is written to a temporary
+ *   file in dbmt_tmp_dir by create_input_class_file (). The two keys
+ *   cannot be given together.
+ *
+ *   req (in)   : client request.
+ *   tmp_prefix (in) : prefix of the temporary file for "class-names".
+ *   task_code (in) : task code for the name of the temporary file.
+ *   tmp_class_file (out) : path of the temporary file. it is set only when
+ *                          TARGET_CLASS_FILE_CREATED is returned, and the
+ *                          caller removes the file when the utility ends.
+ *   tmp_class_file_size (in) : size of tmp_class_file.
+ *   class_file (out) : the file to hand to the utility, set when
+ *                      TARGET_CLASS_FILE_GIVEN or TARGET_CLASS_FILE_CREATED
+ *                      is returned, otherwise NULL.
+ *   err_code (out) : ERR_ code when TARGET_CLASS_FILE_FAILED or
+ *                    TARGET_CLASS_FILE_EMPTY is returned, otherwise
+ *                    ERR_NO_ERROR.
+ *   _dbmt_error (out) : error message buffer.
+ *
+ *   return : TARGET_CLASS_FILE_NOT_GIVEN when neither key is given,
+ *            TARGET_CLASS_FILE_GIVEN for "input-class-file",
+ *            TARGET_CLASS_FILE_CREATED for "class-names",
+ *            TARGET_CLASS_FILE_EMPTY when "class-names" has no class name
+ *            (no file is left), TARGET_CLASS_FILE_FAILED on error (no file
+ *            is left).
+ */
+static T_TARGET_CLASS_FILE
+prepare_target_class_file (nvplist *req, const char *tmp_prefix, int task_code,
+			   char *tmp_class_file, size_t tmp_class_file_size,
+			   const char **class_file, int *err_code, char *_dbmt_error)
+{
+  const char *input_class_file = nv_get_val (req, "input-class-file");
+  const char *class_names = nv_get_val (req, "class-names");
+  int retval;
+
+  *class_file = NULL;
+  *err_code = ERR_NO_ERROR;
+  tmp_class_file[0] = '\0';
+
+  if (input_class_file != NULL && class_names != NULL)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Use only one of the two keys: 'input-class-file' or 'class-names'");
+      *err_code = ERR_WITH_MSG;
+      return TARGET_CLASS_FILE_FAILED;
+    }
+
+  if (input_class_file == NULL && class_names == NULL)
+    {
+      return TARGET_CLASS_FILE_NOT_GIVEN;
+    }
+
+  if (class_names != NULL)
+    {
+      gen_tempfile_path (tmp_class_file, sco.dbmt_tmp_dir, tmp_prefix, task_code, tmp_class_file_size);
+
+      /* create_input_class_file () leaves no file unless it succeeds */
+      retval = create_input_class_file (req, tmp_class_file, _dbmt_error);
+      if (retval == ERR_PARAM_MISSING)
+	{
+	  tmp_class_file[0] = '\0';
+	  *err_code = retval;
+	  return TARGET_CLASS_FILE_EMPTY;
+	}
+      else if (retval != ERR_NO_ERROR)
+	{
+	  tmp_class_file[0] = '\0';
+	  *err_code = retval;
+	  return TARGET_CLASS_FILE_FAILED;
+	}
+
+      input_class_file = tmp_class_file;
+    }
+
+  if (access (input_class_file, F_OK) < 0)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "input-class_file does not exists: %s", input_class_file);
+      if (class_names != NULL)
+	{
+	  unlink (tmp_class_file);
+	  tmp_class_file[0] = '\0';
+	}
+      *err_code = ERR_WITH_MSG;
+      return TARGET_CLASS_FILE_FAILED;
+    }
+
+  *class_file = input_class_file;
+  return (class_names != NULL) ? TARGET_CLASS_FILE_CREATED : TARGET_CLASS_FILE_GIVEN;
 }
 
 int
@@ -5541,8 +5814,9 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
   int argc = 0;
   int retval = ERR_NO_ERROR;
   int createtmpfile = 0;
-  char *input_class_file = NULL;
-  char *class_names = NULL;
+  int class_file_err = ERR_NO_ERROR;
+  const char *class_file = NULL;
+  T_TARGET_CLASS_FILE target_class_file = TARGET_CLASS_FILE_NOT_GIVEN;
 
   char *dbname = NULL;
   char *verbose = NULL;
@@ -5604,51 +5878,23 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
     }
 
-  input_class_file = nv_get_val (req, "input-class-file");
-  class_names = nv_get_val (req, "class-names");
-
-  if (input_class_file != NULL && class_names != NULL)
+  target_class_file = prepare_target_class_file (req, "compactdb_input_class", TS_COMPACTDB,
+		      class_names_file, sizeof (class_names_file),
+		      &class_file, &class_file_err, _dbmt_error);
+  if (target_class_file == TARGET_CLASS_FILE_FAILED)
     {
-      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "Use only one of the two keys: 'input-class-file' or 'class-names'");
-      return ERR_WITH_MSG;
+      return class_file_err;
+    }
+  else if (target_class_file == TARGET_CLASS_FILE_EMPTY)
+    {
+      /* compactdb covers every class, and the request still answers the error */
+      retval = class_file_err;
     }
 
-
-  if (class_names != NULL)
+  if (class_file != NULL)
     {
-      gen_tempfile_path (class_names_file, sco.dbmt_tmp_dir, "compactdb_input_class", TS_COMPACTDB, PATH_MAX);
-
-      retval = create_input_class_file (req, res, class_names_file, _dbmt_error);
-      if (retval == ERR_TMPFILE_OPEN_FAIL)
-	{
-	  return retval;
-	}
-      else if (retval == ERR_NO_ERROR)
-	{
-	  input_class_file = class_names_file;
-	}
-      else
-	{
-	  unlink (class_names_file);
-	  class_names = NULL;
-	}
-
-    }
-
-  if (input_class_file)
-    {
-      if (access (input_class_file, F_OK) < 0)
-	{
-	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "input-class_file does not exists: %s", input_class_file);
-	  if (class_names != NULL)
-	    {
-	      unlink (class_names_file);
-	    }
-	  return ERR_WITH_MSG;
-	}
-
       argv[argc++] = "-" COMPACT_INPUT_CLASS_FILE_S;
-      argv[argc++] = input_class_file;
+      argv[argc++] = class_file;
     }
 
   snprintf (dbname_at_hostname, sizeof (dbname_at_hostname), "%s%s", dbname, ha_mode ? "@localhost" : "");
@@ -5701,7 +5947,7 @@ ts_compactdb (nvplist *req, nvplist *res, char *_dbmt_error)
 rm_tmpfile:
   unlink (out_file);
   unlink (err_file);
-  if (class_names != NULL)
+  if (target_class_file == TARGET_CLASS_FILE_CREATED)
     {
       unlink (class_names_file);
     }

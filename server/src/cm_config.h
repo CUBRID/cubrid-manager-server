@@ -242,6 +242,8 @@
 #define CHECK_CS_MODE_L                         "CS-mode"
 #define CHECK_REPAIR_S                          'r'
 #define CHECK_REPAIR_L                          "repair"
+#define CHECK_INPUT_FILE_S                      "i"
+#define CHECK_INPUT_FILE_L                      "input-file"
 
 /* renamedb option list */
 #define RENAME_EXTENTED_VOLUME_PATH_S           'E'
