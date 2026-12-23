@@ -2542,6 +2542,12 @@ tsDeleteDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
   /* The user is gone: drop every session of it, so its tokens stop working. */
   dbmt_user_delete_all_sessions_of_user (dbmt_id);
 
+  /*
+   * After the sessions, so that no request of the user writes its entries
+   * again. A new user of the same id must not reuse their stored passwords.
+   */
+  auto_conf_execquery_delete_by_owner (dbmt_id);
+
   /* add dblist */
   retval = ut_get_dblist (res, 0);
   if (retval != ERR_NO_ERROR)

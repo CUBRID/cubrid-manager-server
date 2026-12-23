@@ -666,5 +666,6 @@ extern int auto_conf_execquery_update_dbuser (const char *src_db_uid,
     const char *dest_db_uid,
     const char *dest_db_passwd);
 extern int auto_conf_execquery_delete_by_dbuser (const char *db_uid);
+extern int auto_conf_execquery_delete_by_owner (const char *owner);
 
 #endif                /* _CM_CONFIG_H_ */

@@ -5,6 +5,7 @@ The deletedbmtuser interface deletes a specified manager user.
 Permissions required to run this task: ADMIN
 
 * All sessions of the deleted user are closed: its tokens stop working at once.
+* The auto execution queries that the deleted user registered (setautoexecquery) are deleted, after its sessions are closed. They stop running, and a new user created later with the same id cannot reuse their stored DB passwords.
 
 ## Request JSON Syntax
 
