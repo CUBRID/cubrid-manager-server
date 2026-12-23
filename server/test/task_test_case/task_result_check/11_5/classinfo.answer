@@ -51,7 +51,22 @@
                "virtual": "normal"
             },
             {
+               "classname": "_db_ha_applied_tx_marker",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
                "classname": "_db_ha_apply_info",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_ha_apply_stat",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_ha_apply_worker_stat",
                "owner": "DBA",
                "virtual": "normal"
             },

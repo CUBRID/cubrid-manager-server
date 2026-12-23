@@ -36,6 +36,8 @@
                "_db_data_type": "1",
                "_db_domain": "1",
                "_db_ha_apply_info": "1",
+               "_db_ha_apply_stat": "1",
+               "_db_ha_apply_worker_stat": "1",
                "_db_index": "1",
                "_db_index_key": "1",
                "_db_meth_arg": "1",

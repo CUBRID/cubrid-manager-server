@@ -1,0 +1,5 @@
+{"task":"compactdb",
+"token":"",
+"dbname":"compactdbtest",
+"verbose":"n",
+"input-class-file":"/nonexistent_dir/compactdb_class_file"}
