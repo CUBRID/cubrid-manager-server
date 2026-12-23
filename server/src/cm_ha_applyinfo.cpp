@@ -64,8 +64,7 @@ using std::vector;
 
 namespace
 {
-  const int PAIR_LIMIT_MS = 15000;	/* one applyinfo run of a one-pair request (the monitor thread's too) */
-  const int ALL_PAIR_LIMIT_MS = 60000;	/* one applyinfo run of all=yes */
+  const int PAIR_LIMIT_MS = 60000;	/* one applyinfo run: the one pair of detail=yes, each pair of all=yes */
   const int ALL_TOTAL_LIMIT_MS = 300000;	/* an all=yes request (within the manager's 360 s) */
   const int PARALLEL = 4;
   const unsigned MAX_DB_NAMES = 256;	/* db_names of an all=yes request (a host has far fewer HA databases) */
@@ -1273,7 +1272,7 @@ ha_applyinfo_new_request (const Json::Value &request)
  *   of them that are HA databases of this host (ha_db_list; the others are in skipped[] with the reason, and do not
  *   fail the request) x every other node of ha_node_list
  *   (include_replica_peers=yes: ha_replica_list too), the log copy folder from the heartbeat list or the setting;
- *   PARALLEL at a time, ALL_PAIR_LIMIT_MS each, ALL_TOTAL_LIMIT_MS in all (pairs not started by then: not_run).
+ *   PARALLEL at a time, PAIR_LIMIT_MS each, ALL_TOTAL_LIMIT_MS in all (pairs not started by then: not_run).
  *   pairs[]: dbname, remotehostname, copylogpath, kind, node_state, server_state, the 8 values, result, errors
  *   (detail=yes: every field of the run). One pair failing does not fail the request. remotehostname and copylogpath
  *   are not used
@@ -1360,7 +1359,7 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
 	  all.insert (all.end (), ps.begin (), ps.end ());
 	}
       response["collected_at"] = std::to_string ((long long) time (NULL));
-      vector<Json::Value> res = run_pairs (h.cubrid, all, raw, ALL_PAIR_LIMIT_MS, ALL_TOTAL_LIMIT_MS);
+      vector<Json::Value> res = run_pairs (h.cubrid, all, raw, PAIR_LIMIT_MS, ALL_TOTAL_LIMIT_MS);
       Json::Value pairs (Json::arrayValue);
       for (size_t k = 0; k < all.size (); k++)
 	{
