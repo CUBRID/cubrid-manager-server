@@ -2269,7 +2269,7 @@ static int _read_apply_info_cmd_output (const string &stdout_file, const string 
 }
 
 /*
- * gethaapplyinfo: all=yes or detail=yes go to ha_applyinfo_task (cm_ha_applyinfo.cpp); any other request
+ * gethaapplyinfo: all=yes, detail=yes or db_names go to ha_applyinfo_task (cm_ha_applyinfo.cpp); any other request
  * is the one pair as before (the monitor thread's as well): the code below, unchanged
  */
 static int ext_get_ha_apply_info_one (Json::Value &request, Json::Value &response);

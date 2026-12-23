@@ -31,6 +31,7 @@
 #include "cm_server_extend_interface.h"
 #include "cm_ha_applyinfo.h"
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -67,6 +68,7 @@ namespace
   const int ALL_PAIR_LIMIT_MS = 60000;	/* one applyinfo run of all=yes */
   const int ALL_TOTAL_LIMIT_MS = 300000;	/* an all=yes request (within the manager's 360 s) */
   const int PARALLEL = 4;
+  const unsigned MAX_DB_NAMES = 256;	/* db_names of an all=yes request (a host has far fewer HA databases) */
   const size_t RAW_MAX = 64 * 1024;
 
   /* ------------------------------------------------------------------ small helpers */
@@ -1257,16 +1259,19 @@ namespace
 bool
 ha_applyinfo_new_request (const Json::Value &request)
 {
-  return yes (request, "all", false) || yes (request, "detail", false);
+  return yes (request, "all", false) || yes (request, "detail", false) || request.isMember ("db_names");
 }
 
 /*
  * gethaapplyinfo
- * - one pair (the request and the 8 values as before; the monitor thread's): dbname, remotehostname, copylogpath.
- *   detail=yes: the parsed applyinfo -v as well (result, errors, the sections ...; a failed run is in result and errors,
- *   not a failed request), copylogpath may then be left out (-r only: a peer without a log copy, a replica).
- *   raw=yes (with detail): the output of applyinfo too
- * - all=yes: every HA database of this host (dbname: only that one) x every other node of ha_node_list
+ * Only for the requests with all=yes, detail=yes or db_names (ha_applyinfo_new_request); any other request is the one
+ * pair as before (ext_get_ha_apply_info_one in cm_server_extend_interface.cpp, the monitor thread's too).
+ * - one pair with detail=yes: dbname, remotehostname, copylogpath, the 8 values as before and the parsed applyinfo -v
+ *   (result, errors, the sections ...; a failed run is in result and errors, not a failed request), copylogpath may be
+ *   left out (-r only: a peer without a log copy, a replica). raw=yes: the output of applyinfo too
+ * - all=yes with db_names (a list of database names, required and not empty; dbname is refused with all=yes): those
+ *   of them that are HA databases of this host (ha_db_list; the others are in skipped[] with the reason, and do not
+ *   fail the request) x every other node of ha_node_list
  *   (include_replica_peers=yes: ha_replica_list too), the log copy folder from the heartbeat list or the setting;
  *   PARALLEL at a time, ALL_PAIR_LIMIT_MS each, ALL_TOTAL_LIMIT_MS in all (pairs not started by then: not_run).
  *   pairs[]: dbname, remotehostname, copylogpath, kind, node_state, server_state, the 8 values, result, errors
@@ -1281,28 +1286,71 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
 #else
   long long t0 = now_ms ();
   bool detail = yes (request, "detail", false), raw = detail && yes (request, "raw", false);
-  if (yes (request, "all", false))
+  bool all = yes (request, "all", false);
+  if (request.isMember ("db_names") && !all)
     {
+      return fail_resp (response, "db_names is only for all=yes");
+    }
+  if (all)
+    {
+      /* the databases come from the caller (the ones it may look at); a request without them is refused */
+      if (!request.isMember ("db_names"))
+	{
+	  return build_server_header (response, ERR_PARAM_MISSING, "Parameter(db_names) missing in the request");
+	}
+      const Json::Value &names = request["db_names"];
+      if (!names.isArray () || names.size () == 0)
+	{
+	  return fail_resp (response, "db_names must be a list of database names, not empty");
+	}
+      if (names.size () > MAX_DB_NAMES)
+	{
+	  return fail_resp (response, "db_names has more than " + std::to_string (MAX_DB_NAMES) + " names");
+	}
+      for (Json::Value::ArrayIndex k = 0; k < names.size (); k++)
+	{
+	  if (!names[k].isString () || !valid_db_name (trim (names[k].asString ())))
+	    {
+	      return fail_resp (response, "db_names: not a database name: " + (names[k].isString () ? names[k].asString () : string ("(not text)")));
+	    }
+	}
+      if (request.isMember ("dbname"))
+	{
+	  return fail_resp (response, "dbname is not used with all=yes: give the databases in db_names");
+	}
       host_view h;
       string why;
       if (!load_host (&h, &why))
 	{
 	  return fail_resp (response, why);
 	}
-      vector<string> dbs = h.dbs;
-      string only = request.isMember ("dbname") && request["dbname"].isString () ? trim (request["dbname"].asString ()) : "";
-      if (!only.empty ())
+      vector<string> dbs;
+      Json::Value skipped (Json::arrayValue);
+      for (Json::Value::ArrayIndex k = 0; k < names.size (); k++)
 	{
-	  bool ha = false;
-	  for (size_t k = 0; k < h.dbs.size (); k++)
+	  string n = trim (names[k].asString ());
+	  if (std::find (dbs.begin (), dbs.end (), n) != dbs.end ())
 	    {
-	      ha = ha || h.dbs[k] == only;
+	      continue;
 	    }
-	  if (!valid_db_name (only) || !ha)
+	  if (std::find (h.dbs.begin (), h.dbs.end (), n) == h.dbs.end ())
 	    {
-	      return fail_resp (response, "not an HA database of this host: " + only);
+	      bool seen = false;
+	      for (Json::Value::ArrayIndex q = 0; q < skipped.size (); q++)
+		{
+		  seen = seen || skipped[q]["dbname"].asString () == n;
+		}
+	      if (!seen)
+		{
+		  Json::Value e;
+		  e["dbname"] = n;
+		  e["reason"] = "not_ha_db";
+		  e["message"] = "not an HA database of this host (not in ha_db_list of cubrid_ha.conf)";
+		  skipped.append (e);
+		}
+	      continue;
 	    }
-	  dbs.assign (1, only);
+	  dbs.push_back (n);
 	}
       bool reps = yes (request, "include_replica_peers", false);
       vector<pair_spec> all;
@@ -1330,6 +1378,7 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
 	}
       response["host"] = host_json (h);
       response["pairs"] = pairs;
+      response["skipped"] = skipped;
       response["elapsed_ms"] = (int) (now_ms () - t0);
       return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
     }
@@ -1360,23 +1409,10 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
     }
   string cubrid = env_or ("CUBRID", "");
   Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, raw);
-  string res = v["result"].asString ();
-  if (!detail && (res == "timeout" || res == "failed"))
-    {
-      string msg = "applyinfo " + res;
-      if (v["errors"].size () > 0)
-	{
-	  msg += ": " + v["errors"][0u]["message"].asString ();
-	}
-      return fail_resp (response, msg);
-    }
   old_values (v, response);
-  if (detail)
-    {
-      response["collected_at"] = std::to_string ((long long) time (NULL));
-      run_fields (v, response, true);
-      response["elapsed_ms"] = (int) (now_ms () - t0);
-    }
+  response["collected_at"] = std::to_string ((long long) time (NULL));
+  run_fields (v, response, true);
+  response["elapsed_ms"] = (int) (now_ms () - t0);
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 #endif
 }

@@ -27,7 +27,7 @@
 /* gethaapplyinfo: one pair as before (the 8 values), detail=yes (the parsed applyinfo -v), all=yes (every pair of
    this host's HA databases and other nodes, pairs[]) */
 int ha_applyinfo_task (Json::Value &request, Json::Value &response);
-/* all=yes or detail=yes: the request is for ha_applyinfo_task, not the one pair as before */
+/* all=yes, detail=yes or db_names: the request is for ha_applyinfo_task, not the one pair as before */
 bool ha_applyinfo_new_request (const Json::Value &request);
 
 #endif /* _CM_HA_APPLYINFO_H_ */
