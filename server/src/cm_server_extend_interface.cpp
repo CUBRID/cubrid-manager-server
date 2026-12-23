@@ -41,6 +41,7 @@
 #if defined (WINDOWS)
 #include <winsock2.h>		/* gethostname (); it came with cm_mailer.h before */
 #endif
+#include "cm_ha_applyinfo.h"
 #include "cm_mon_stat.h"
 #include "cm_user.h"
 #include "cm_session_ip.h"
@@ -2267,9 +2268,23 @@ static int _read_apply_info_cmd_output (const string &stdout_file, const string 
   return ERR_NO_ERROR;
 }
 
+/*
+ * gethaapplyinfo: all=yes, detail=yes or db_names go to ha_applyinfo_task (cm_ha_applyinfo.cpp); any other request
+ * is the one pair as before (the monitor thread's as well): the code below, unchanged
+ */
+static int ext_get_ha_apply_info_one (Json::Value &request, Json::Value &response);
+
 int ext_get_ha_apply_info (Json::Value &request, Json::Value &response)
 {
+  if (ha_applyinfo_new_request (request))
+    {
+      return ha_applyinfo_task (request, response);
+    }
+  return ext_get_ha_apply_info_one (request, response);
+}
 
+static int ext_get_ha_apply_info_one (Json::Value &request, Json::Value &response)
+{
   string opt_applyinfo = "applyinfo";
   string opt_L = "-L";
   string opt_r = "-r";

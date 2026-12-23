@@ -42,6 +42,9 @@
     <ClCompile Include="..\..\src\cm_mon_stat.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\src\cm_ha_applyinfo.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\src\cm_server_autoupdate.cpp">
       <Filter>源文件</Filter>
     </ClCompile>

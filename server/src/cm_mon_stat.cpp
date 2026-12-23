@@ -1429,7 +1429,7 @@ void cm_mon_stat::gather_daily_dbs_mon (time_t gather_time)
 				gather_time, req["dbname"].asString().c_str());
 		      break;
 		    }
-		  db_data[11] = JSON_ATOI (res["copyinglog_coun"]);
+		  db_data[11] = JSON_ATOI (res["copyinglog_count"]);
 		  db_data[12] = JSON_ATOI (res["copyinglog_estimated_time"]);
 		  db_data[13] = JSON_ATOI (res["applyinglog_count"]);
 		  db_data[14] = JSON_ATOI (res["applyinglog_estimated_time"]);
