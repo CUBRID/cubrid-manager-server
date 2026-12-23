@@ -134,7 +134,8 @@ typedef struct autoexecquery_t
   T_EXECQUERY_PERIOD_TYPE period;
   query_period_details *detail1;
   char detail2[16];
-  char query_string[MAX_AUTOQUERY_SCRIPT_SIZE];
+  /* setautoexecquery accepts up to MAX_AUTOQUERY_SCRIPT_SIZE bytes */
+  char query_string[MAX_AUTOQUERY_SCRIPT_SIZE + 1];
   int db_mode;
   int line_num;
   int log_cnt;
@@ -1103,7 +1104,7 @@ aj_load_execquery_conf (ajob *p_aj)
       set_query_period_details (& (c->detail1), conf_item[6]);
 
       snprintf (c->detail2, sizeof (c->detail2) - 1, "%s", conf_item[7]);
-      snprintf (c->query_string, sizeof (c->query_string) - 1, "%s",
+      snprintf (c->query_string, sizeof (c->query_string), "%s",
 		conf_item[8]);
       c->db_mode = 2;
       c->line_num = line_num;
