@@ -2309,6 +2309,18 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 	}
 
     }
+  if (!conf_file.eof () || conf_file.bad ())
+    {
+      /*
+       * a line longer than line_buf (written before this check existed, or
+       * edited by hand) or a read error stopped the loop: the temp file has
+       * only the lines before it, so it must not replace the conf file
+       */
+      LOG_ERROR ("setautoexecquery: %s has a line that is too long or cannot be read; it is not changed",
+		 autoexecquery_conf_file);
+      return build_server_header (response, ERR_WITH_MSG,
+				  "autoexecquery.conf has a line that is too long or cannot be read; it is not changed");
+    }
   conf_file.close();
   tmp_file.close();
   if (tmp_file.fail())
