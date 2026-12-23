@@ -154,11 +154,13 @@ done
 # built before and after that change has both, and the installed copy is the stale one.
 openssl_include_dir="$cubrid_build/3rdparty/headers"
 openssl_lib_dir="$cubrid_build/3rdparty/Build/libopenssl"
-if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ]; then
+if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ] ||
+   [ ! -f "$openssl_lib_dir/libcrypto.a" ]; then
   openssl_include_dir="$cubrid_build/3rdparty/include"
   openssl_lib_dir="$cubrid_build/3rdparty/lib"
 fi
-if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ]; then
+if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ] ||
+   [ ! -f "$openssl_lib_dir/libcrypto.a" ]; then
   echo "$progname: no OpenSSL under $cubrid_build/3rdparty - build CUBRID first." >&2
   exit 1
 fi
