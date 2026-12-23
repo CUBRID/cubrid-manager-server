@@ -46,13 +46,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 
-#if !defined(WINDOWS)
+#if defined(WINDOWS)
+#include <winsock2.h>		/* struct timeval, gethostname (); gettimeofday () is in cm_server_util */
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
