@@ -1,0 +1,13 @@
+{
+ "task": "setautoexecquery",
+ "token": "",
+ "dbname": "alatestdb",
+ "planlist": [
+  {
+   "queryplan": [
+    1
+   ]
+  }
+ ],
+ "test_note": "An element of queryplan must be an object"
+}

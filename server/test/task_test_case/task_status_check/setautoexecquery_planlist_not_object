@@ -1,0 +1,9 @@
+{
+ "task": "setautoexecquery",
+ "token": "",
+ "dbname": "alatestdb",
+ "planlist": [
+  "x"
+ ],
+ "test_note": "An element of planlist must be an object"
+}

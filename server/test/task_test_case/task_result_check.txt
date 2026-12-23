@@ -87,6 +87,8 @@ setautoexecquery_hash_db,failure
 setautoexecquery_long_user,failure
 setautoexecquery_bad_period,failure
 setautoexecquery_not_string,failure
+setautoexecquery_plan_not_object,failure
+setautoexecquery_planlist_not_object,failure
 setautoexecquery_planlist_object,failure
 setautoexecquery_long_line,failure
 getautobackupdberrlog

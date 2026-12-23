@@ -635,7 +635,9 @@ python3 test_tasks.py --dump <name> [<name> ...]
 - `setautoexecquery`는 `autoexecquery.conf`의 한 줄을 깨뜨리는 값을 거부한다 (CBRD-29003).
   `dbname`·`query_id`·`username`의 공백, 탭, 제어 문자, 62바이트 초과, `#`로 시작하는 `dbname`,
   `detail`·`query_string`의 CR/LF 등 제어 문자, 정해지지 않은 `period`, 문자열이 아닌 값,
-  배열이 아닌 `planlist`, `MAX_JOB_CONFIG_FILE_LINE_LENGTH`를 넘는 줄이다. 케이스는 `setautoexecquery_*,failure`이고,
+  배열이 아닌 `planlist`, 객체가 아닌 `planlist`·`queryplan` 원소, `MAX_JOB_CONFIG_FILE_LINE_LENGTH`를 넘는 줄이다.
+  원소 케이스 (`_planlist_not_object`, `_plan_not_object`)는 회귀하면 jsoncpp의 `assert ()`로 매니저가 종료되므로,
+  그 뒤 케이스가 모두 실패한다. 케이스는 `setautoexecquery_*,failure`이고,
   `test_note`로 거부 이유까지 확인한다. 거부되면 파일이 바뀌지 않으므로 앞의 `setautoexecquery_clear` 뒤에 둔다.
 
 남아 있는 `null` 두 가지는 데이터 성격상 정상이라 그대로 둔다.
