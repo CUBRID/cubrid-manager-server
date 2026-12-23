@@ -38,6 +38,8 @@ file_auto_conf,success
 auth_autojobconf,success
 // getenvvarbyname needs ADMIN (CBRD-29005)
 auth_getenvvarbyname,success
+// setautoexecquery reuses a stored password only for the same entry and owner (CBRD-29003)
+auth_autoexecquery_password,success
 // automail needs DBC, DBO or JOB, like the settings it runs on (CBRD-28492)
 auth_automail,success
 // DB utility task paths: allowed_db_dirs (CBRD-27832)

@@ -1,0 +1,20 @@
+{
+ "task": "setautoexecquery",
+ "token": "",
+ "dbname": "alatestdb",
+ "planlist": [
+  {
+   "queryplan": [
+    {
+     "query_id": "bbaa",
+     "username": "dba",
+     "userpass": "none",
+     "period": "ONE",
+     "detail": "2099/12/31 23:59",
+     "query_string": "select 1;\nselect 2;"
+    }
+   ]
+  }
+ ],
+ "test_note": "Invalid query_string: contains a line break or a control character"
+}

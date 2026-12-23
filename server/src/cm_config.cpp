@@ -977,15 +977,51 @@ auto_conf_execquery_update_dbuser (const char *src_db_uid,
   return 0;
 }
 
-int
-auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
+/* 1-based field numbers of an autoexecquery.conf line, as setautoexecquery writes it */
+enum AUTOEXECQUERY_CONF_FIELD
+{
+  AUTOEXECQUERY_CONF_FIELD_DB_UID = 3,
+  AUTOEXECQUERY_CONF_FIELD_OWNER = 5
+};
+
+/*
+ * delete_execquery_entries_by_field () - rewrite autoexecquery.conf without
+ *   the entries whose field_no-th field is target
+ *
+ *   A line that has fewer fields than field_no is not an entry
+ *   aj_load_execquery_conf () runs, and is dropped too. If the file cannot
+ *   be read to the end or the temp file cannot be written, the conf file is
+ *   left as it is.
+ *
+ *   return: 0 on success, -1 on failure
+ *   field_no (in): AUTOEXECQUERY_CONF_FIELD_DB_UID or AUTOEXECQUERY_CONF_FIELD_OWNER
+ *   target (in): the value of the entries to delete
+ *   caller (in): the name of the caller, for the log
+ *   task_code (in): the task code for the temp file name
+ */
+static int
+delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD field_no, const char *target, const char *caller,
+				   int task_code)
 {
   char conf_file_path[PATH_MAX], tmpfile_path[PATH_MAX];
-  char db_uid[64];
+  char field[64];
+  const char *scan_format;
   char *strbuf;
   int buf_len, get_len;
   FILE *conf_file, *tmpfile;
   int fileio_failed = 0;
+
+  switch (field_no)
+    {
+    case AUTOEXECQUERY_CONF_FIELD_DB_UID:
+      scan_format = "%*s %*s %63s";
+      break;
+    case AUTOEXECQUERY_CONF_FIELD_OWNER:
+      scan_format = "%*s %*s %*s %*s %63s";
+      break;
+    default:
+      return -1;
+    }
 
   file_resource_guard guard (*cm_auto_conf_mutex (), FID_LOCK_AUTO_CONF);
   if (!guard.ok ())
@@ -998,7 +1034,7 @@ auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
     {
       return -1;
     }
-  gen_tempfile_path (tmpfile_path, sco.dbmt_tmp_dir, "DBMT_task_ac_del_user", TS_DELETEDBMTUSER, PATH_MAX);
+  gen_tempfile_path (tmpfile_path, sco.dbmt_tmp_dir, "DBMT_task_ac_del_user", task_code, PATH_MAX);
   if ((tmpfile = fopen (tmpfile_path, "w")) == NULL)
     {
       fclose (conf_file);
@@ -1009,12 +1045,12 @@ auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
   buf_len = get_len = 0;
   while ((get_len = ut_getline (&strbuf, &buf_len, conf_file)) != -1)
     {
-      if (sscanf (strbuf, "%*s %*s %63s", db_uid) < 1)
+      if (sscanf (strbuf, scan_format, field) < 1)
 	{
 	  continue;
 	}
 
-      if (uStringEqual (db_uid, target_db_uid))
+      if (uStringEqual (field, target))
 	{
 	  continue;
 	}
@@ -1046,9 +1082,9 @@ auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
 
   if (fileio_failed)
     {
-      LOG_ERROR ("auto_conf_execquery_delete_by_dbuser (): failed writing '%s' while "
+      LOG_ERROR ("%s (): failed writing '%s' while "
 		 "rewriting '%s'; leaving '%s' untouched",
-		 tmpfile_path, conf_file_path, conf_file_path);
+		 caller, tmpfile_path, conf_file_path, conf_file_path);
       unlink (tmpfile_path);
       return -1;
     }
@@ -1059,6 +1095,39 @@ auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
     }
 
   return 0;
+}
+
+/*
+ * auto_conf_execquery_delete_by_dbuser () - delete the auto execution
+ *   queries run as a DB user, after deleteuser drops the user
+ *
+ *   return: 0 on success, -1 on failure
+ *   target_db_uid (in): the DB user name
+ */
+int
+auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
+{
+  return delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD_DB_UID, target_db_uid,
+	 "auto_conf_execquery_delete_by_dbuser", TS_DELETEUSER);
+}
+
+/*
+ * auto_conf_execquery_delete_by_owner () - delete the auto execution queries
+ *   that a CMS user registered, after deletedbmtuser deletes the user
+ *
+ *   setautoexecquery reuses a stored password only for an entry of the same
+ *   owner, so an entry left behind would let a new CMS user of the same id
+ *   run its own query with the password of the deleted one. It would also
+ *   keep running, and no other user can see it with getautoexecquery.
+ *
+ *   return: 0 on success, -1 on failure
+ *   owner (in): the CMS user id
+ */
+int
+auto_conf_execquery_delete_by_owner (const char *owner)
+{
+  return delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD_OWNER, owner,
+	 "auto_conf_execquery_delete_by_owner", TS_DELETEDBMTUSER);
 }
 
 /*
