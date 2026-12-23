@@ -2231,6 +2231,16 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
     }
   planlist = request["planlist"];
 
+  /*
+   * jsoncpp checks the type of an element with assert (), which ends the
+   * process instead of throwing, so check it before reading a key of it.
+   * isObject () is true for null too: an empty planlist keeps its error
+   * of JSON_FIND_V below.
+   */
+  if (!planlist[index].isObject ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "An element of planlist must be an object");
+    }
   JSON_FIND_V (planlist[index], "queryplan",
 	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(planquery) missing in the request"));
   if (!planlist[index]["queryplan"].isArray ())
@@ -2308,6 +2318,10 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
   for (index = 0; index < queryplan.size(); ++index)
     {
+      if (!queryplan[index].isObject ())
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "An element of queryplan must be an object");
+	}
 
       JSON_FIND_V (queryplan[index], "username",
 		   build_server_header (response, ERR_PARAM_MISSING, "Parameter(username) missing in the request"));
