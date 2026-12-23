@@ -148,8 +148,16 @@ done
 
 # From the build tree only - never the CCI submodule's bundled copy or the system one,
 # either of which could be a different version than the server's.
-openssl_include_dir="$cubrid_build/3rdparty/include"
-openssl_lib_dir="$cubrid_build/3rdparty/lib"
+#
+# CUBRID links OpenSSL from where it was built and copies the headers to 3rdparty/headers.
+# Before CBRD-28850 it installed both into 3rdparty/include and 3rdparty/lib. A directory
+# built before and after that change has both, and the installed copy is the stale one.
+openssl_include_dir="$cubrid_build/3rdparty/headers"
+openssl_lib_dir="$cubrid_build/3rdparty/Build/libopenssl"
+if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ]; then
+  openssl_include_dir="$cubrid_build/3rdparty/include"
+  openssl_lib_dir="$cubrid_build/3rdparty/lib"
+fi
 if [ ! -f "$openssl_include_dir/openssl/evp.h" ] || [ ! -f "$openssl_lib_dir/libssl.a" ]; then
   echo "$progname: no OpenSSL under $cubrid_build/3rdparty - build CUBRID first." >&2
   exit 1
