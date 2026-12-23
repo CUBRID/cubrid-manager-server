@@ -14,9 +14,19 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 #
-# ha_add_nodes.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
+# ha_task.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
 #
-#   ha_add_nodes.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
+# One file, four modes (chosen before anything else runs; each mode runs only its own part and ends):
+#   ha_task.sh <plan|run|rollback|cleanup> ...   the job (options below), on the server the manager is on
+#   ha_task.sh --node                             one action on a node, the call on stdin (node mode, below)
+#   ha_task.sh --watch --ssh-config <file> --cp-dir <folder> -- <job arguments...>
+#                                                 runs the job and, however it ends, logs out of the nodes (watch mode)
+#   HA_TASK_MODE=askpass ha_task.sh <prompt>      SSH_ASKPASS for the manager's ssh logins (askpass mode)
+#
+#   ha_task.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
+#     --mode <add|restart>            add (default): the node adding job; restart: every node of the running HA group
+#                                     stops and starts again from the master (no file is changed, no node is added;
+#                                     the nodes are this server and --existing; run needs --confirm-full-restart)
 #     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
 #                                     master of its heartbeat list); when given it has to be that node
 #     --db <db>                       (single server only) a database to put into HA; repeat for more
@@ -45,8 +55,6 @@
 #                                     (heartbeat stop, databases, broker, gateway, cub_master; the manager keeps running) and starts again from the old master
 #     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
 #                                     (refused when an existing node gets new host names: restart_needed_for_names)
-#     --master-active-idle-sec <n>    full restart: the old master counts as stuck when it is not active and nothing
-#                                     in its heartbeat status changed for <n> seconds (default 60)
 #     --repl-verify-sec <n>           each new node has to apply the master's log up to where it was when the check
 #                                     started within <n> seconds (default 300, 30 or more)
 #     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
@@ -65,11 +73,1554 @@
 # passwords (only to remove old_records) come once through a pipe on descriptor 5, "<db>NUL<password>NUL" pairs, and
 # stay in this shell's memory until the removal ends; csql gets each at its own prompt (tty_csql).
 #
-# Work on a node runs the installed node script: "ssh <node> <$CUBRID>/share/cms/ha_node.sh" with the call on stdin;
-# this server runs its own ha_node.sh the same way. --node-script-sha256 is the manager's reference hash of it.
+# Work on a node runs the installed copy of this file in node mode: "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node"
+# with the call on stdin; this server runs its own copy the same way. --node-script-sha256 is the manager's reference
+# hash of this file (the same file on every node).
 
+# build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
+SCRIPT_VERSION=5.0.0-20261223.1
+
+# =========================================================================== node mode
+# The node side of the job: one action per call on an HA node (or on this server), started by
+# "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node" with the call on stdin (see node_main).
+# Each call prints its result between "@@BEGIN" and "@@END <status>", so text from login files does not mix in.
+if [ "${1:-}" = --node ]; then
+shift
 {
-PROG=ha_add_nodes.sh
+# the commands whose output is read here run with English messages: the engine takes its message language from
+# CUBRID_MSG_LANG only (en_US is its default); a login file that sets ko_KR would turn changemode's and applyinfo's
+# lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
+EN=(env CUBRID_MSG_LANG=en_US LANG=C LC_ALL=C)
+HERE_FILE=$(readlink -f "$0")
+HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
+JOB=""
+
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; }
+valid_path() { [[ $1 =~ ^/[A-Za-z0-9._/-]*$ && $1 != *..* && ${#1} -gt 1 ]]; }
+one_line() { local s=${1//$'\t'/ }; s=${s//$'\r'/}; printf '%s' "${s//$'\n'/ | }"; }
+epoch() { date +%s; }
+
+# start time of a process (field 22 of /proc/<pid>/stat)
+proc_start() {
+  local s
+  s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }
+  set -- $s
+  printf '%s' "${20}"
+}
+
+# --------------------------------------------------------------------------- node actions
+
+# CUBRID environment for a login shell that is not bash (csh/tcsh keep it in .cshrc)
+# The CUBRID environment of the account's login shell (ssh runs a command without the login files: bash keeps the
+# environment in .bash_profile, csh/tcsh in .cshrc). $CUBRID must be the installation this file belongs to.
+node_env_bootstrap() {
+  local sh_ line q='echo "CUBRID=$CUBRID"; echo "CUBRID_DATABASES=$CUBRID_DATABASES"; echo "PATH=$PATH"; echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"'
+  if [ -z "${CUBRID:-}" ] || [ -z "${CUBRID_DATABASES:-}" ]; then
+    sh_=$(getent passwd "$(id -un)" | cut -d: -f7)
+    while IFS= read -r line; do
+      case $line in
+        CUBRID=?*|CUBRID_DATABASES=?*|PATH=?*|LD_LIBRARY_PATH=*) export "${line?}" ;;
+      esac
+    done < <(case $sh_ in */csh|*/tcsh) "$sh_" -c "$q" ;; *) bash -l -c "$q" ;; esac </dev/null 2>/dev/null)
+  fi
+  [ -n "${CUBRID:-}" ] || { echo "CUBRID is not set for this account"; return 1; }
+  [ "$(readlink -f "$CUBRID")" = "$HERE_CUBRID" ] || { echo "CUBRID=$CUBRID is not the installation of this script ($HERE_CUBRID)"; return 1; }
+  # not set for the account: the engine's HA then takes "." (the folder heartbeat start runs in) as the log copy base
+  # when ha_copy_log_base is not set either (util_common.c); this script keeps $CUBRID/databases for its own paths
+  CUBRID_DATABASES_GIVEN=yes; [ -n "${CUBRID_DATABASES:-}" ] || CUBRID_DATABASES_GIVEN=no
+  CUBRID_DATABASES=${CUBRID_DATABASES:-$CUBRID/databases}
+  export CUBRID CUBRID_DATABASES
+}
+
+own_server_running() {   # own_server_running <db>: this account's cub_server of that database runs
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *"cub_server $1 "*|*"cub_server $1") return 0 ;; esac
+  done
+  return 1
+}
+own_proc_running() {   # own_proc_running <program>: a process of this account runs it
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in
+      " $1 "*|*"/$1 "*) return 0 ;;
+    esac
+    # copylogdb and applylogdb run as "cub_admin copylogdb ..." (argv0 is cub_admin; under an emulator a path
+    # comes first): matched by that pair, not by the bare word (a shell whose command line names it is no process of it)
+    case $1 in copylogdb|applylogdb)
+      local a=()
+      read -ra a <<< "$c"
+      # argv0 cub_admin then the name, or the same after one leading program (an emulator such as rosetta)
+      { [ "${a[0]##*/}" = cub_admin ] && [ "${a[1]:-}" = "$1" ]; } && return 0
+      { [ "${a[1]:-}" != "" ] && [ "${a[1]##*/}" = cub_admin ] && { [ "${a[2]:-}" = "$1" ] || { [ "${a[2]:-}" = cub_admin ] && [ "${a[3]:-}" = "$1" ]; }; }; } && return 0 ;;
+    esac
+  done
+  return 1
+}
+cub_master_running() { own_proc_running cub_master; }
+
+# key=value of one [section] (last value wins)
+conf_get() {
+  awk -v sec="$2" -v key="$3" '
+    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { cur=t; next }
+    t ~ /^#/ || t == "" { next }
+    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k);
+                 if (k == key) { v=substr(t, i+1); gsub(/^[ \t]+/, "", v); val=v } } }
+    END { printf "%s", val }' "$1" 2>/dev/null
+}
+
+# all key=value pairs of one section, "key<TAB>value" lines
+conf_pairs() {
+  awk -v sec="$2" '
+    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { cur=t; next }
+    t ~ /^#/ || t == "" { next }
+    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1);
+                 gsub(/^[ \t]+/, "", v); if (!(k in seen)) order[++n]=k; seen[k]=v } }
+    END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
+}
+
+# keep path.bak.<tag> (or an empty path.new.<tag> marker when there was no file), then write the new content.
+# The undo looks at which of the two exists.
+backup_once() {
+  local path=$1 tag=$2
+  if [ -e "$path.bak.$tag" ] || [ -e "$path.new.$tag" ]; then return 0; fi
+  if [ -e "$path" ]; then cp -p "$path" "$path.bak.$tag" || return 1
+  else : > "$path.new.$tag" || return 1
+  fi
+}
+
+replace_file() {   # replace_file <path> <tmp> : atomic, keeps the mode of the old file
+  [ -e "$1" ] && chmod --reference="$1" "$2" 2>/dev/null
+  mv -f "$2" "$1"
+}
+
+# node conf_edit <file> <tag> <section> <key> <value> [<section> <key> <value> ...]
+node_conf_edit() {
+  local file=$1 tag=$2 edits="" tmp
+  shift 2
+  while [ $# -ge 3 ]; do edits+="$1"$'\t'"$2"$'\t'"$3"$'\n'; shift 3; done
+  backup_once "$file" "$tag" || { echo "cannot keep a copy of $file"; return 1; }
+  tmp="$file.tmp.$tag"
+  [ -e "$file" ] || : > "$file"
+  EDITS=$edits awk '
+    BEGIN { n=split(ENVIRON["EDITS"], E, "\n"); m=0
+            for (i=1; i<=n; i++) { if (E[i] == "") continue; split(E[i], f, "\t"); m++; sec[m]=f[1]; key[m]=f[2]; val[m]=f[3] } }
+    function flush(s,   i) { for (i=1; i<=m; i++) if (sec[i] == s && !done[i]) { print key[i] "=" val[i]; done[i]=1 } }
+    { line=$0; t=line; gsub(/^[ \t]+|[ \t]+$/, "", t) }
+    t ~ /^\[/ { if (cur != "") flush(cur); cur=t; seen[t]=1; print line; next }
+    t !~ /^#/ && index(t, "=") > 0 {
+      k=substr(t, 1, index(t, "=")-1); gsub(/[ \t]+$/, "", k); hit=0
+      for (i=1; i<=m; i++) if (sec[i] == cur && key[i] == k) { if (!done[i]) { print k "=" val[i]; done[i]=1 }; hit=1 }
+      if (hit) next
+    }
+    { print line }
+    END { if (cur != "") flush(cur)
+          for (i=1; i<=m; i++) if (!done[i]) { if (!(sec[i] in seen)) { print ""; print sec[i]; seen[sec[i]]=1 } flush(sec[i]) } }
+  ' "$file" > "$tmp" && replace_file "$file" "$tmp"
+}
+
+# node dbtxt_put <tag> <db> <vol> <hosts> <log> [<lob>] : the databases.txt line of <db>
+node_dbtxt_put() {
+  local tag=$1 db=$2 line file="$CUBRID_DATABASES/databases.txt" tmp
+  line="$2 $3 $4 $5${6:+ $6}"
+  backup_once "$file" "$tag" || return 1
+  tmp="$file.tmp.$tag"
+  [ -e "$file" ] || : > "$file"
+  awk -v db="$db" -v line="$line" '
+    { split($0, f, /[ \t]+/); t=$0; sub(/^[ \t]+/, "", t); split(t, g, /[ \t]+/) }
+    g[1] == db && t !~ /^#/ { if (!done) print line; done=1; next }
+    { print }
+    END { if (!done) print line }' "$file" > "$tmp" && replace_file "$file" "$tmp"
+}
+
+# node dbtxt_add_hosts <tag> <host,host> <db> [<db> ...] : add hosts to the db-host field (end of the list)
+node_dbtxt_add_hosts() {
+  local tag=$1 hosts=$2 file="$CUBRID_DATABASES/databases.txt" tmp dbs
+  shift 2
+  dbs=" $* "
+  backup_once "$file" "$tag" || return 1
+  tmp="$file.tmp.$tag"
+  awk -v dbs="$dbs" -v add="$hosts" '
+    { t=$0; sub(/^[ \t]+/, "", t); n=split(t, g, /[ \t]+/) }
+    t !~ /^#/ && n >= 4 && index(dbs, " " g[1] " ") > 0 {
+      split(g[3], h, ":"); for (k in h) have[h[k]]=1; out=g[3]
+      na=split(add, a, ","); for (k=1; k<=na; k++) if (!(a[k] in have)) out=out ":" a[k]
+      delete have; g[3]=out; s=g[1]; for (k=2; k<=n; k++) s=s " " g[k]; print s; next }
+    { print }' "$file" > "$tmp" && replace_file "$file" "$tmp"
+}
+
+# node undo_file <path> <tag> [<keep tag>] : the copy back, or the file removed when there was none. With a keep tag
+# the file as it is now is kept first as <path>.changed.<keep tag> ("KEPT <that path>"): it was changed after the job
+node_undo_file() {
+  local path=$1 tag=$2 keep=${3:-}
+  if [ -n "$keep" ] && [ -e "$path" ] && { [ -e "$path.bak.$tag" ] || [ -e "$path.new.$tag" ]; }; then
+    cp -p "$path" "$path.changed.$keep" || { echo "cannot keep $path as $path.changed.$keep"; return 1; }
+    echo "KEPT $path.changed.$keep"
+  fi
+  if [ -e "$path.bak.$tag" ]; then mv -f "$path.bak.$tag" "$path" && echo "restored $path"
+  elif [ -e "$path.new.$tag" ]; then rm -f "$path" "$path.new.$tag" && echo "removed $path (it did not exist)"
+  else echo "nothing to undo for $path"
+  fi
+}
+
+# ---- U07: the HA ports between the nodes, tried before the job changes anything
+# a python found on the node (the listener); empty when none
+py_tool() { local c; for c in python3 /usr/libexec/platform-python python python2; do command -v "$c" >/dev/null 2>&1 && { command -v "$c"; return 0; }; done; return 1; }
+port_files() { printf '%s/tmp/ha_port_listen.%s' "$CUBRID" "$1"; }
+# node port_listen <tag> <tcp port|-> <udp port> <seconds>: a listener in the background for at most <seconds>: accepts
+# TCP connections on the port (unless something listens there already: "TCP_BUSY", then that one answers) and keeps
+# each UDP datagram's text. "LISTEN <pid>", or "LISTEN_NONE <why>" (no python, or the UDP port is taken)
+node_port_listen() {
+  local tag=$1 tp=$2 up=$3 secs=$4 py f st
+  f=$(port_files "$tag")
+  py=$(py_tool) || { echo "LISTEN_NONE no python on this node"; return 0; }
+  rm -f "$f.out" "$f.pid"
+  setsid "$py" -c '
+import socket, select, sys, time
+tp, up, secs, out = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+f = open(out, "a")
+def w(s):
+    f.write(s + "\n"); f.flush()
+ss = []
+if tp != "-":
+    try:
+        t = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind(("", int(tp))); t.listen(16); ss.append(t)
+    except Exception as e:
+        w("TCP_BUSY %s" % e)
+try:
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("", up)); ss.append(u)
+except Exception as e:
+    w("UDP_BUSY %s" % e)
+w("READY")
+end = time.time() + secs
+while ss and time.time() < end:
+    for s in select.select(ss, [], [], 0.5)[0]:
+        if s.type == socket.SOCK_STREAM:
+            c, a = s.accept(); c.close()
+        else:
+            d, a = s.recvfrom(256); w("GOT %s" % d.decode("ascii", "replace").strip())
+w("END")
+' "$tp" "$up" "$secs" "$f.out" </dev/null >/dev/null 2>&1 &
+  echo $! > "$f.pid"
+  for st in 1 2 3 4 5 6 7 8 9 10; do grep -q '^READY' "$f.out" 2>/dev/null && break; sleep 0.3; done
+  grep '_BUSY' "$f.out" 2>/dev/null
+  if grep -q '^UDP_BUSY' "$f.out" 2>/dev/null || ! grep -q '^READY' "$f.out" 2>/dev/null; then
+    echo "LISTEN_NONE the UDP port $up cannot be listened on"; node_port_listen_end "$tag" >/dev/null; return 0
+  fi
+  echo "LISTEN $(cat "$f.pid")"
+}
+# node port_listen_end <tag>: stops the listener: the datagrams it got ("GOT <text>"), then "STOPPED yes|no"
+node_port_listen_end() {
+  local f pid
+  f=$(port_files "$1")
+  pid=$(cat "$f.pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null; sleep 0.3; kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null; sleep 0.2; fi
+  grep '^GOT ' "$f.out" 2>/dev/null
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "STOPPED no (pid $pid)"; return 1; fi
+  rm -f "$f.out" "$f.pid"
+  echo "STOPPED yes"
+}
+# node port_probe <host> <tcp port|-> <udp port|-> <text>: "TCP ok" or "TCP fail <why>" (a connection in 5 s); the
+# UDP datagram <text> sent 3 times ("UDP sent": no answer comes back, the listener there says whether it came)
+node_port_probe() {
+  local h=$1 tp=$2 up=$3 txt=$4 out i
+  if [ "$tp" != - ]; then
+    # the shell's error text ("Connection refused") in English (LC_ALL=C)
+    if out=$(LC_ALL=C LANG=C timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$tp" 2>&1); then echo "TCP ok"
+    else echo "TCP fail ${out:-no connection in 5 s}" | tr '\n' ' '; echo; fi
+  fi
+  if [ "$up" != - ]; then
+    for i in 1 2 3; do timeout 3 bash -c 'printf "%s\n" "$2" > "/dev/udp/$0/$1"' "$h" "$up" "$txt" 2>/dev/null; sleep 0.2; done
+    echo "UDP sent"
+  fi
+}
+
+# node sa_utils <db>... (M11): this account's utilities in stand-alone mode (-S, --SA-mode, restoredb) on one of those
+# databases: "SA <db> <pid> <command line>"
+node_sa_utils() {
+  local f c db tok sa want=" $* "
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    case ${f#/proc/} in "$$"|"$PPID"|"$BASHPID") continue ;; esac
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *" cub_admin "*|*"/cub_admin "*|" cubrid "*|*"/cubrid "*|" csql "*|*"/csql "*|*"/cub_admin"|*" cub_admin") ;; *) continue ;; esac
+    sa=0
+    case " $c " in *" -S "*|*" --SA-mode "*|*" restoredb "*) sa=1 ;; esac
+    [ $sa = 1 ] || continue
+    for tok in $c; do
+      db=${tok%%@*}
+      [[ $want == *" $db "* ]] && { echo "SA $db ${f#/proc/} $(printf '%s' "$c" | cut -c1-200)"; break; }
+    done
+  done
+  return 0
+}
+
+# node sha_files <path>... : "SHA <sha256> <path>", or "SHA - <path>" when it is not there
+node_sha_files() {
+  local p
+  for p in "$@"; do
+    if [ -f "$p" ]; then echo "SHA $(sha256sum "$p" | cut -d' ' -f1) $p"; else echo "SHA - $p"; fi
+  done
+}
+
+# node undo_sha <path> <tag> [<path> <tag>]... : "SHA <sha256 or -> <yes|no: a copy to put back> <path>"
+node_undo_sha() {
+  local sum b
+  while [ $# -ge 2 ]; do
+    if [ -f "$1" ]; then sum=$(sha256sum "$1" | cut -d' ' -f1); else sum=-; fi
+    if [ -e "$1.bak.$2" ] || [ -e "$1.new.$2" ]; then b=yes; else b=no; fi
+    echo "SHA $sum $b $1"
+    shift 2
+  done
+}
+
+node_drop_backups() {   # node drop_backups <tag> <path>... : after success, remove the kept copies
+  local tag=$1 p
+  shift
+  for p in "$@"; do rm -f "$p.bak.$tag" "$p.new.$tag"; done
+  rm -f "$(journal_file)"
+}
+
+node_info() {
+  local sh_ rel
+  sh_=$(getent passwd "$(id -un)" | cut -d: -f7)
+  echo "HOSTNAME=$(uname -n)"
+  echo "LOGIN_SHELL=$sh_"
+  echo "CUBRID=${CUBRID:-}"
+  echo "CUBRID_DATABASES=${CUBRID_DATABASES:-}"
+  echo "CUBRID_DATABASES_GIVEN=${CUBRID_DATABASES_GIVEN:-yes}"
+  echo "ACCOUNT=$(id -un)"
+  echo "HOME_DIR=${HOME:-}"
+  rel=$("$CUBRID/bin/cubrid_rel" 2>/dev/null </dev/null | grep -m1 CUBRID)
+  echo "REL=$rel"
+  echo "VERSION=$(printf '%s' "$rel" | sed -n 's/.*(\([0-9][0-9.]*\)[-)].*/\1/p')"
+  echo "HA_MODE=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)"
+  local f="$CUBRID/conf/cubrid_ha.conf"
+  echo "HA_NODE_LIST=$(conf_get "$f" "[common]" ha_node_list)"
+  echo "HA_REPLICA_LIST=$(conf_get "$f" "[common]" ha_replica_list)"
+  echo "HA_DB_LIST=$(conf_get "$f" "[common]" ha_db_list)"
+  echo "HA_SYNC=$(conf_get "$f" "[common]" ha_copy_sync_mode)"
+  echo "HA_COPY_LOG_BASE=$(conf_get "$f" "[common]" ha_copy_log_base)"
+  if cub_master_running; then echo "CUB_MASTER=yes"; else echo "CUB_MASTER=no"; fi
+  if own_proc_running cub_broker; then echo "BROKER=yes"; else echo "BROKER=no"; fi
+  if own_proc_running cub_manager; then echo "MANAGER=yes"; else echo "MANAGER=no"; fi
+  if own_proc_running cub_gateway; then echo "GATEWAY=yes"; else echo "GATEWAY=no"; fi
+  echo "SERVICE=$(conf_get "$CUBRID/conf/cubrid.conf" "[service]" service)"
+  # M12: a status that fails is not "no server runs" (cub_master down is: it says so)
+  local ss ssrc
+  ss=$("${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  echo "SERVERS=$(printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' ')"
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then echo "SERVERS_ERROR=exit $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; fi
+  echo "DBTXT=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
+  # name:volume:log of every registered database (S2 refuses paths that overlap another database's)
+  echo "DBPATHS=$(awk '$1 !~ /^#/ && NF >= 4 { print $1 ":" $2 ":" $4 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null | tr '\n' ' ')"
+  hb_on; case $? in 0) echo "HEARTBEAT=yes" ;; 2) echo "HEARTBEAT=unknown" ;; *) echo "HEARTBEAT=no" ;; esac
+  echo "CUBRID_PORT_ID=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" cubrid_port_id)"
+  # the login shell's environment: the CUBRID processes started from that shell run with it (compared between
+  # nodes, the manual asks them to be the same); env, not echo, so an unset variable is no error in csh
+  local e
+  while IFS= read -r e; do
+    case $e in PATH=*|LD_LIBRARY_PATH=*|CUBRID_TMP=*|TMPDIR=*) echo "ENV_$e" ;; esac
+  done < <(case $sh_ in */csh|*/tcsh) "$sh_" -c env ;; *) bash -l -c env ;; esac </dev/null 2>/dev/null)
+  # every [common] value of cubrid_ha.conf (compared between the existing nodes)
+  local k v
+  while IFS=$'\t' read -r k v; do [ -n "$k" ] && echo "HA_PARAM=$k=$v"; done < <(conf_pairs "$f" "[common]")
+  # name resolution: use_user_hosts of cubrid.conf [common], the lines of cubrid_hosts.conf, and the names this
+  # node's CUBRID looks up besides the HA nodes (databases.txt hosts, brokers' PREFERRED_HOSTS, ha_tcp_ping_hosts)
+  echo "USE_USER_HOSTS=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" use_user_hosts)"
+  if [ -f "$CUBRID/conf/cubrid_hosts.conf" ]; then
+    echo "HOSTS_FILE=yes"
+    sed 's/#.*//' "$CUBRID/conf/cubrid_hosts.conf" | awk 'NF >= 2 { print "HOSTS_LINE=" $1 " " $2 }'
+  else
+    echo "HOSTS_FILE=no"
+  fi
+  awk '$1 !~ /^#/ && NF >= 4 { print "DBHOST=" $1 ":" $3 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null
+  echo "PREFERRED=$(sed 's/#.*//' "$CUBRID/conf/cubrid_broker.conf" 2>/dev/null | awk -F= 'toupper($1) ~ /^[ \t]*PREFERRED_HOSTS[ \t]*$/ { v = $2; gsub(/[ \t]/, "", v); gsub(/[:,]/, " ", v); print v }' | tr '\n' ' ')"
+  echo "TCP_PING=$(conf_get "$f" "[common]" ha_tcp_ping_hosts | tr ':,' '  ')"
+}
+
+# getent_ips <name>... : "IP <name> <first IPv4 the OS gives, or ->" (cubrid_hosts.conf takes IPv4 only)
+node_getent_ips() {
+  local n ip
+  for n in "$@"; do
+    ip=$(getent ahostsv4 "$n" 2>/dev/null | awk '{ print $1; exit }')
+    echo "IP $n ${ip:--}"
+  done
+}
+
+# hosts_check <file>: the rules the engine checks a cubrid_hosts.conf by when use_user_hosts=yes (host_lookup.c
+# handle_uhost_conf): after '#' nothing counts; each other line is an IPv4 address and one host name (letters,
+# digits, '-' and '.', labels up to 63, up to 255, not an address); a line over 511 characters is cut by the
+# reader; at least one line; up to 256 entries are kept; a name or an address already given is ignored (the first
+# wins), so two names on one address or two addresses for one name are refused here. localhost and, given as the
+# second argument, this server's own host name have to be there (`cubrid broker start` fails without its own name;
+# the cubrid commands reach cub_master through localhost). Prints what is wrong.
+hosts_check() {
+  awk -v self="${2:-}" '
+    function ipv4(s,   p, n, i) { n = split(s, p, "."); if (n != 4) return 0
+      for (i = 1; i <= 4; i++) if (p[i] !~ /^[0-9]+$/ || p[i] + 0 > 255 || length(p[i]) > 3) return 0; return 1 }
+    function fqdn(s,   l, n, i) { if (s == "" || length(s) > 255 || ipv4(s)) return 0
+      n = split(s, l, "."); for (i = 1; i <= n; i++) if (l[i] !~ /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/ || length(l[i]) > 63) return 0
+      return 1 }
+    { if (length($0) > 511) { print "line " NR " is longer than 511 characters"; bad = 1; next }
+      t = $0; sub(/#.*/, "", t); gsub(/^[ \t]+|[ \t]+$/, "", t); if (t == "") next
+      n = split(t, f, /[ \t]+/); cnt++
+      if (n != 2) { print "line " NR ": one address and one name"; bad = 1; next }
+      if (!ipv4(f[1])) { print "line " NR ": " f[1] " is not an IPv4 address"; bad = 1; next }
+      if (!fqdn(f[2])) { print "line " NR ": " f[2] " is not a host name"; bad = 1; next }
+      u = toupper(f[2])
+      if (u in name) { print "line " NR ": " f[2] " is given twice"; bad = 1; next }
+      if (f[1] in addr) { print "line " NR ": " f[1] " is already " addr[f[1]]; bad = 1; next }
+      name[u] = f[1]; addr[f[1]] = f[2] }
+    END { if (cnt == 0) { print "no entry"; bad = 1 } if (cnt > 256) { print cnt " entries, more than 256"; bad = 1 }
+          if (!("LOCALHOST" in name)) { print "no localhost entry"; bad = 1 }
+          if (self != "" && !(toupper(self) in name)) { print "no entry for this server'"'"'s own name " self; bad = 1 }
+          exit bad }' "$1"
+}
+
+# hosts_write <tag> <peer or -> <name=ip>... : add the entries to cubrid_hosts.conf (the lines there stay; a name
+# already there with another address, or an address of another name, is refused), check it by the engine's rules,
+# then set use_user_hosts=yes in cubrid.conf [common] last. Both files are kept (.bak.<tag>) first. Then a new
+# CUBRID process must read them: `cubrid heartbeat status` (the settings and localhost) and, with a peer,
+# `cubrid heartbeat status -h <peer>` (the peer's name; the peer's cub_master has to run). If that fails, both files
+# go back to what they were before this call (other changes of the same step stay; the step's undo takes them).
+# "ADDED <names>", "WAS <use_user_hosts before>", "MASTER <yes|no>" (a cub_master runs on the old content),
+# "BROKER <yes|no>" (a broker runs: its CAS keep the old lookups). The test: `heartbeat status` catches a bad file and
+# a missing localhost; only `status -h <peer>` catches a missing peer name.
+node_hosts_write() {
+  local tag=$1 peer=$2 f="$CUBRID/conf/cubrid_hosts.conf" c="$CUBRID/conf/cubrid.conf" e n ip tmp cur added="" out was had=0
+  shift 2
+  was=$(conf_get "$c" "[common]" use_user_hosts)
+  backup_once "$f" "$tag" && backup_once "$c" "$tag" || { echo "cannot keep copies of $f and $c"; return 1; }
+  if [ -f "$f" ]; then cp -p "$f" "$f.pre.$tag" || return 1; had=1; fi
+  cp -p "$c" "$c.pre.$tag" || return 1
+  tmp="$f.tmp.$tag"
+  if [ -f "$f" ]; then cat "$f" > "$tmp" || return 1; else : > "$tmp" || return 1; fi
+  for e in "$@"; do
+    n=${e%%=*} ip=${e#*=}
+    cur=$(sed 's/#.*//' "$tmp" | awk -v n="$n" 'NF >= 2 && toupper($2) == toupper(n) { print $1; exit }')
+    if [ -n "$cur" ]; then
+      [ "$cur" = "$ip" ] && continue
+      echo "CONFLICT $n is $cur in $f, the job has $ip"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 5
+    fi
+    cur=$(sed 's/#.*//' "$tmp" | awk -v a="$ip" 'NF >= 2 && $1 == a { print $2; exit }')
+    [ -z "$cur" ] || { echo "CONFLICT $ip is $cur in $f, the job gives it to $n too"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 5; }
+    printf '%s\t%s\n' "$ip" "$n" >> "$tmp" || { rm -f "$tmp"; return 1; }
+    added+="$n,"
+  done
+  out=$(hosts_check "$tmp" "$(uname -n)") || { echo "INVALID $(one_line "$out")"; rm -f "$tmp" "$f.pre.$tag" "$c.pre.$tag"; return 6; }
+  replace_file "$f" "$tmp" || return 1
+  node_conf_edit "$c" "$tag" "[common]" use_user_hosts yes >/dev/null || { echo "cannot set use_user_hosts in $c"; return 1; }
+  echo "ADDED ${added%,}"
+  echo "WAS ${was:-no}"
+  if cub_master_running; then echo "MASTER yes"; else echo "MASTER no"; fi
+  # a broker keeps its CAS's lookups until `cubrid broker restart` (reset is not enough; a new CAS reads the new file)
+  if own_proc_running cub_broker; then echo "BROKER yes"; else echo "BROKER no"; fi
+  # a new process reads both now: it has to start, find localhost and (with a peer) the peer
+  local hrc prc why=""
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null); hrc=$?
+  if [[ $out == *"Could not load"* || $out == *"Invalid IP or Hostname"* ]]; then why="settings: $(one_line "$out" | cut -c1-200)"
+  elif cub_master_running && [[ $out == *"master is not running"* ]]; then why="localhost does not reach this server's cub_master"
+  # the exit status too: a failure worded otherwise (another version, a timeout) is a failure (cub_master down here is
+  # no failure of the files: nothing answers then)
+  elif [ $hrc -ne 0 ] && cub_master_running && [[ $out != *"not configured for HA"* ]]; then why="heartbeat status ended with $hrc: $(one_line "$out" | cut -c1-200)"
+  elif [[ $out == *"not configured for HA"* ]]; then
+    # the settings loaded, but heartbeat answers nothing more without ha_mode: the peer is not tried
+    rm -f "$f.pre.$tag" "$c.pre.$tag"
+    echo "PRETEST settings_only (ha_mode is not on here)"
+    return 0
+  elif [ "$peer" != - ]; then
+    out=$(timeout 30 "${EN[@]}" cubrid heartbeat status -h "$peer" 2>&1 </dev/null); prc=$?
+    [[ $out == *"Could not connect"* || $out == *"Could not load"* ]] && why="$peer: $(one_line "$out" | cut -c1-200)"
+    [ -z "$why" ] && [ $prc -ne 0 ] && why="$peer: heartbeat status -h ended with $prc: $(one_line "$out" | cut -c1-200)"
+  fi
+  if [ -n "$why" ]; then
+    if [ $had = 1 ]; then mv -f "$f.pre.$tag" "$f"; else rm -f "$f"; fi
+    mv -f "$c.pre.$tag" "$c"
+    echo "PRETEST_FAILED $why (both files put back)"
+    return 7
+  fi
+  rm -f "$f.pre.$tag" "$c.pre.$tag"
+  echo "PRETEST ok"
+}
+
+# archive_info <db>... : per database (on the master) the archive removal settings the server runs with ([@db]
+# over [common]; defaults: log_max_archives INT_MAX = none removed, force_remove_log_archives yes) and its archive
+# files <db>_lgar<n> in the log folder: "ARV <db> <force> <max> <count> <first n> <last n> <per hour>" (per hour:
+# archives made per hour over the newest ten, empty with fewer than two)
+node_archive_info() {
+  local db c force max logd n first last files=() t0 t1 per
+  c="$CUBRID/conf/cubrid.conf"
+  for db in "$@"; do
+    force=$(conf_get "$c" "[@$db]" force_remove_log_archives); [ -n "$force" ] || force=$(conf_get "$c" "[common]" force_remove_log_archives)
+    max=$(conf_get "$c" "[@$db]" log_max_archives); [ -n "$max" ] || max=$(conf_get "$c" "[common]" log_max_archives)
+    case ${force:-yes} in no|NO|n|N|false|FALSE|0|off|OFF) force=no ;; *) force=yes ;; esac
+    [[ ${max:-} =~ ^[0-9]+$ ]] || max=2147483647
+    logd=$(db_field "$db" 4)
+    files=()
+    if [ -n "$logd" ]; then
+      for n in "$logd/${db}_lgar"[0-9]*; do [ -f "$n" ] && files+=("$n"); done
+    fi
+    first="" last="" per=""
+    if [ ${#files[@]} -gt 0 ]; then
+      first=$(printf '%s\n' "${files[@]}" | sed "s|.*_lgar||" | sort -n | head -1)
+      last=$(printf '%s\n' "${files[@]}" | sed "s|.*_lgar||" | sort -n | tail -1)
+      if [ ${#files[@]} -ge 2 ]; then
+        read -r t0 t1 n <<< "$(stat -c %Y "${files[@]}" | sort -n | tail -10 | awk 'NR == 1 { a = $1 } { b = $1; k++ } END { print a, b, k }')"
+        [ "$t1" -gt "$t0" ] && per=$(( (n - 1) * 3600 / (t1 - t0) ))
+      fi
+    fi
+    echo "ARV $db $force $max ${#files[@]} ${first:--} ${last:--} ${per:--}"
+  done
+}
+
+# used_bytes <db>... : "USED <db> <bytes>" of the permanent data pages in use (cubrid spacedb, client mode; "-" when
+# it cannot be read, e.g. the database does not run). A backup holds these pages at most; often fewer.
+node_used_bytes() {
+  local db out ps pages
+  for db in "$@"; do
+    out=$(timeout 60 "${EN[@]}" cubrid spacedb -s --size-unit=PAGE "$db@localhost" 2>/dev/null </dev/null)
+    ps=$(printf '%s\n' "$out" | sed -n 's/.*with pagesize \([0-9.]*\)K.*/\1/p' | head -1)
+    pages=$(printf '%s\n' "$out" | awk '$1 == "PERMANENT" && $2 == "PERMANENT" && $3 == "DATA" { print $5; exit }')
+    if [[ $ps =~ ^[0-9]+(\.[0-9]+)?$ && $pages =~ ^[0-9]+$ ]]; then
+      echo "USED $db $(awk -v p="$pages" -v s="$ps" 'BEGIN { printf "%.0f", p * s * 1024 }')"
+    else
+      echo "USED $db -"
+    fi
+  done
+}
+
+# the nearest folder of a path that exists (the path itself when it exists)
+existing_ancestor() { local p=$1; while [ ! -e "$p" ] && [ "$p" != / ]; do p=$(dirname "$p"); done; printf '%s' "$p"; }
+
+node_writable() {   # node writable <path>... : "OK <path> <free bytes> <its filesystem's mount point>" or "NO <path> <folder that is not writable>"
+  local p a
+  for p in "$@"; do
+    a=$(existing_ancestor "$p")
+    if [ -d "$a" ] && [ -w "$a" ]; then echo "OK $p $(df -Pk "$a" 2>/dev/null | awk 'NR == 2 { print $4 * 1024, $6 }')"
+    else echo "NO $p $a"
+    fi
+  done
+}
+
+node_resolve() {   # node resolve <name>... : prints the names that do not resolve
+  local n bad=""
+  for n in "$@"; do getent hosts "$n" >/dev/null 2>&1 || bad+=" $n"; done
+  echo "UNRESOLVED=${bad# }"
+}
+
+node_free_bytes() { df -Pk "$(existing_ancestor "$1")" 2>/dev/null | awk 'NR == 2 { print $4 * 1024 }'; }
+
+node_mode() {   # node mode <db>... : "<db> <active|standby|...>"
+  local db out t0
+  for db in "$@"; do
+    t0=$SECONDS
+    # a server that is busy can keep changemode waiting; the caller asks again
+    out=$(timeout 20 "${EN[@]}" cubrid changemode "$db@localhost" 2>&1 </dev/null)
+    [ $(( SECONDS - t0 )) -ge 5 ] && echo "# changemode $db took $(( SECONDS - t0 )) s"
+    case $out in
+      *"is active"*) echo "$db active" ;;
+      *"is standby"*) echo "$db standby" ;;
+      *"to-be-active"*) echo "$db to-be-active" ;;
+      *"to-be-standby"*) echo "$db to-be-standby" ;;
+      *"not configured for HA"*) echo "$db not_ha" ;;
+      *) echo "$db unknown $(one_line "$out")" ;;
+    esac
+  done
+}
+
+# long-lived processes are started detached from everything this script holds open
+# close_fds: closes every descriptor above 2 of the calling shell. sshd on some hosts gives the session a copy of its
+# stderr as descriptor 6 (Rocky Linux 8 hosts here; not the test containers): a daemon that keeps it holds the ssh
+# session open, and the call never returns although its command ended (N24: heartbeat start on an existing node,
+# no answer after 600 s)
+close_fds() {
+  local f n
+  for f in /proc/$BASHPID/fd/*; do
+    n=${f##*/}
+    [[ $n =~ ^[0-9]+$ ]] && [ "$n" -gt 2 ] && eval "exec $n>&-" 2>/dev/null
+  done
+  return 0
+}
+
+node_detached() {   # node detached <command...>
+  local out rc
+  out=$(mktemp) || return 1
+  # its own session, no descriptor of this call left to the daemons it starts (see close_fds)
+  ( close_fds; exec setsid "$@" ) </dev/null >"$out" 2>&1
+  rc=$?
+  cat "$out"
+  rm -f "$out"
+  return $rc
+}
+
+
+node_server_start() { local db rc=0; for db in "$@"; do node_detached cubrid server start "$db" || rc=1; done; return $rc; }
+# running_servers: the databases whose server runs here (cubrid server status, in English); a status that fails is not
+# "nothing runs" (cub_master down is, and says so): then the reason and 1
+running_servers() {
+  local ss ssrc
+  ss=$(timeout 30 "${EN[@]}" cubrid server status 2>&1 </dev/null); ssrc=$?
+  if [ $ssrc -ne 0 ] && [[ $ss != *"is not running"* ]]; then
+    echo "cubrid server status ended with $ssrc: $(printf '%s\n' "$ss" | grep -v '^@' | tail -1 | cut -c1-200)"; return 1
+  fi
+  printf '%s\n' "$ss" | awk '$1 == "Server" || $1 == "HA-Server" { print $2 }' | tr '\n' ' '
+}
+node_server_ensure() {   # node server_ensure <db>... : start only the ones that do not run (an undo may find them running)
+  local db rc=0 up
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
+  for db in "$@"; do
+    if [[ $up == *" $db "* ]]; then echo "already running: $db"; else node_detached cubrid server start "$db" || rc=1; fi
+  done
+  return $rc
+}
+node_server_stop() { local db rc=0 out; for db in "$@"; do out=$(cubrid server stop "$db" 2>&1 </dev/null) || rc=1; echo "$out"; [[ $out == *": fail"* ]] && rc=1; done; return $rc; }
+
+node_master_down() {   # cub_master down (`cubrid master stop` is cub_commdb -A); the manager keeps running
+  local i
+  cub_master_running || { echo "no cub_master"; return 0; }
+  cub_commdb -A </dev/null 2>&1
+  for i in $(seq 1 30); do cub_master_running || { echo "cub_master stopped"; return 0; }; sleep 1; done
+  echo "cub_master did not stop"
+  return 1
+}
+
+node_ha_start() {   # heartbeat start for the whole node (every database of ha_db_list)
+  local out rc
+  out=$(node_detached cubrid heartbeat start)
+  rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] && [[ $out != *": fail"* ]]
+}
+
+node_ha_stop() {   # M16: the HA servers and log copies of this node must be gone after it, not only cub_master
+  local out db left=""
+  out=$(node_detached cubrid heartbeat stop)
+  echo "$out"
+  node_master_down || return 1
+  for db in $(ha_dbs); do own_server_running "$db" && left+=" cub_server $db"; done
+  own_proc_running copylogdb && left+=" copylogdb"
+  own_proc_running applylogdb && left+=" applylogdb"
+  [ -z "$left" ] || { echo "still running after the HA stop:$left"; return 1; }
+}
+
+node_master_start() { node_detached cub_master; sleep 2; cub_master_running; }
+
+# ---- the full restart of an HA group (ha_task.sh): every node stops, then they start from the old master
+
+# down [<db>...] : heartbeat stop (when HA runs), the given databases (running without HA) stop, the broker and the
+# gateway stop (when they run), then cub_master (cub_commdb -A). Not cubrid service stop: the manager keeps running
+# on every node (the screen keeps its answers during the restart; it is no part of HA).
+# hb_on: 0 heartbeat runs, 1 it does not, 2 unknown (heartbeat status did not answer in 30 s: not "stopped")
+hb_on() {
+  local out rc
+  cub_master_running || return 1
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>/dev/null); rc=$?
+  [ $rc -eq 124 ] && return 2
+  [[ $out == *"HA-Node Info"* ]]
+}
+node_down() {
+  local on
+  hb_on; on=$?
+  [ $on = 2 ] && echo "heartbeat status did not answer in 30 s: heartbeat stop is tried anyway"
+  # unknown: the stop is tried (it only fails when nothing runs); what is left is checked at the end
+  [ $on != 1 ] && node_detached cubrid heartbeat stop
+  [ $# -gt 0 ] && node_server_stop_ensure "$@"
+  own_proc_running cub_broker && node_detached cubrid broker stop
+  own_proc_running cub_gateway && node_detached cubrid gateway stop
+  cub_master_running && node_master_down
+  local p left=""
+  for p in cub_master cub_broker cub_gateway cub_server copylogdb applylogdb; do own_proc_running "$p" && left+=" $p"; done
+  [ -z "$left" ] && { echo "DOWN"; return 0; }
+  echo "STILL_RUNNING$left"
+  return 1
+}
+
+# ha_start_bg <tag> : cubrid heartbeat start in the background (the caller goes on at once: the old master alone
+# stays to-be-active until a node it has no log copy of starts, although its heartbeat start itself ends after its
+# process check, about 14 s on 11.4.5); ha_start_result <tag> reads its end: "RUNNING", or the output and "RC <status>".
+# The same background run as bg_run (D21), under the tag hb.<tag>: bg_kill hb.<tag> ends it
+node_ha_start_bg() { node_bg_run "hb.$1" ha_start; }
+node_ha_start_result() { node_bg_result "hb.$1"; }
+
+# ---- D21: starts the job waits for without a time limit. The job starts the command in the background through this
+# script (bg_run), reads its end with short calls (bg_result) and, in between, how the databases it starts boot
+# (boot_progress). A cancel ends the command with every process it started that is still its descendant (bg_kill);
+# what left it (a daemon: cub_master, a server that detached) is listed and may go on booting.
+bg_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes_bg.$1"; }
+# bg_run <tag> <action> [args...]: a start action of this script (ha_start, server_start, server_ensure, up_rest) in
+# the background, run by this script itself (the same checks), its own session; "STARTED <pid>"
+node_bg_run() {
+  local tag=$1 f
+  shift
+  f=$(bg_file "$tag")
+  mkdir -p "$CUBRID/tmp" || return 1
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
+  # M08: its end is read from these files: they must be writable before anything starts
+  { : > "$f.out" && : > "$f.rc" && rm -f "$f.rc"; } 2>/dev/null || { echo "cannot write $f.out and $f.rc"; rm -f "$f.out" "$f.rc"; return 1; }
+  { printf '%s\n' "$(( $# + 2 ))"; printf '%s\0' --job "$JOB" "$@"; } > "$f.call" || { echo "cannot write $f.call"; rm -f "$f.out"; return 1; }
+  ( close_fds; exec setsid bash -c 'bash "$1" --node < "$2.call" > "$2.out" 2>&1; echo $? > "$2.rc"' _ "$HERE_FILE" "$f" ) </dev/null >/dev/null 2>&1 &
+  echo "$!" > "$f.pid"
+  echo "STARTED $!"
+}
+# bg_result <tag>: "RUNNING", or the command's output and "RC <its status>" (its files go then); NOT_STARTED
+node_bg_result() {
+  local f rc out
+  f=$(bg_file "$1")
+  if [ ! -e "$f.rc" ]; then
+    if [ -e "$f.out" ]; then echo "RUNNING"; return 0; fi
+    echo "NOT_STARTED"; return 1
+  fi
+  rc=$(cat "$f.rc"); out=$(awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on' "$f.out" 2>/dev/null)
+  echo "$out"
+  rc=$(sed -n 's/^@@END \([0-9]*\).*/\1/p' "$f.out" 2>/dev/null | tail -1)
+  echo "RC ${rc:-1}"
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
+  [ "${rc:-1}" = 0 ]
+}
+# descendants <pid>: the processes under it (children first)
+descendants() {
+  local c
+  for c in $(awk -v p="$1" '{ s=$0; sub(/.*\) /, "", s); split(s, f, " "); if (f[2] == p) { n=split(FILENAME, q, "/"); print q[3] } }' /proc/[0-9]*/stat 2>/dev/null); do
+    descendants "$c"; echo "$c"
+  done
+}
+# bg_kill <tag> [<db>...]: TERM to the background command and every process under it, KILL after 10 s; "KILLED",
+# then "LEFT <program> <pid> [<db>]" for this account's cub_master and the servers of <db> that run (started by it
+# and detached, or running before): the next stop stops them
+node_bg_kill() {
+  local tag=$1 f p ps i db
+  shift
+  f=$(bg_file "$tag")
+  p=$(cat "$f.pid" 2>/dev/null)
+  if [[ $p =~ ^[0-9]+$ ]] && [ -d "/proc/$p" ]; then
+    ps="$(descendants "$p") $p"
+    kill -TERM $ps 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      local alive=""
+      for p in $ps; do [ -d "/proc/$p" ] && alive+=" $p"; done
+      [ -z "$alive" ] && break
+      sleep 1
+    done
+    for p in $ps; do kill -KILL "$p" 2>/dev/null; done
+  fi
+  rm -f "$f.out" "$f.rc" "$f.pid" "$f.call"
+  echo KILLED
+  for p in $(own_pids cub_master); do echo "LEFT cub_master $p"; done
+  for db in "$@"; do for p in $(own_server_pids "$db"); do echo "LEFT cub_server $p $db"; done; done
+  return 0
+}
+own_pids() {   # own_pids <program>: this account's processes running it (argv0 or after an emulator)
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in " $1 "*|*"/$1 "*) echo "${f#/proc/}" ;; esac
+  done
+}
+own_server_pids() {   # own_server_pids <db>
+  local f c
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *"cub_server $1 "*|*"cub_server $1") echo "${f#/proc/}" ;; esac
+  done
+}
+# boot_progress <db>...: "BOOT <db> <state> [<percent> <phase>]" per database. state: none (no server process),
+# starting (a process; no recovery seen in its error log yet), recovering, recovered (recovery finished, not yet
+# registered), registered (cub_master lists it: it takes connections). Recovery start and end (-1128, -1129) are
+# always in the server error log; the percent (-1301, REDO or UNDO) only when recovery_progress_logging_interval > 0
+node_boot_progress() {
+  local db pid st reg log pct ph line
+  reg=$(timeout 30 "${EN[@]}" cubrid server status 2>/dev/null </dev/null)
+  for db in "$@"; do
+    pid=$(own_server_pids "$db" | head -1)
+    if [ -z "$pid" ]; then echo "BOOT $db none"; continue; fi
+    if printf '%s\n' "$reg" | grep -qE "^ *(HA-)?Server $db \("; then echo "BOOT $db registered"; continue; fi
+    st=starting pct="" ph=""
+    # the server's error log of this start: the newest one of the database (each start opens a new one; no find on
+    # some installs, so a glob)
+    log=""
+    for line in "$CUBRID/log/server/${db}_"*.err; do [ -f "$line" ] && { [ -z "$log" ] || [ "$line" -nt "$log" ]; } && log=$line; done
+    if [ -n "$log" ]; then
+      grep -q 'CODE = -1128 ' "$log" 2>/dev/null && st=recovering
+      grep -q 'CODE = -1129 ' "$log" 2>/dev/null && st=recovered
+      if [ "$st" = recovering ]; then
+        line=$(grep -oE 'Log recovery: (REDO|UNDO) [^(]*\([0-9]+/[0-9]+\), [0-9]+' "$log" 2>/dev/null | tail -1)
+        if [ -n "$line" ]; then ph=$(printf '%s' "$line" | sed -E 's/^Log recovery: (REDO|UNDO).*/\1/'); pct=${line##*, }; fi
+      fi
+    fi
+    echo "BOOT $db $st${pct:+ $pct $ph}"
+  done
+  return 0
+}
+
+# manager_start: cubrid manager start from the account's home folder. The manager keeps the folder it starts in,
+# and the caller's may be / or a job folder (the job runs in the folder of the manager that started it); started
+# in /, dbmtuserlogin fails (a csql notice goes to stderr and the manager takes it as an error)
+node_manager_start() (
+  local d=${HOME:-}
+  [ -n "$d" ] && [ -d "$d" ] || d=$(getent passwd "$(id -un)" | cut -d: -f6)
+  [ -n "$d" ] && cd "$d" || { echo "cannot go to the home folder of $(id -un) (${d:-none})"; exit 1; }
+  node_detached cubrid manager start
+)
+
+# up_rest <broker 0|1> <manager 0|1> <gateway 0|1> [<db>...] : after the HA start, what ran before the stop besides
+# HA. The manager is not stopped by down; it is started (from the home folder) only when it ran and is gone.
+node_up_rest() {
+  local b=$1 m=$2 g=$3 rc=0
+  shift 3
+  if [ $# -gt 0 ]; then node_server_ensure "$@" || rc=1; fi
+  if [ "$b" = 1 ] && ! own_proc_running cub_broker; then node_detached cubrid broker start || rc=1; fi
+  if [ "$g" = 1 ] && ! own_proc_running cub_gateway; then node_detached cubrid gateway start || rc=1; fi
+  if [ "$m" = 1 ] && ! own_proc_running cub_manager; then node_manager_start || rc=1; fi
+  return $rc
+}
+
+# repl_info <db> <master> <copy folder> : where this node's copy and apply of the master's log stand (cubrid applyinfo
+# -L -r -a -v, as DBA without a password: util_cs.c). One line each: MASTER_EOF, MASTER_STATE (the master's log header,
+# read from the master), COPIED_EOF, COPIED_APPEND (the copied log here), APPLIED_FINAL (the applier's saved final LSA,
+# db_ha_apply_info), COPY_DELAY, APPLY_DELAY (pages: master EOF - copied append, copied EOF - applied final). A part
+# applyinfo could not read is missing (it exits 0 anyway); a broken copied log can keep it from ending: 40 s limit.
+node_repl_info() {
+  local out
+  out=$(timeout 40 "${EN[@]}" cubrid applyinfo -L "$3" -r "$2" -a -v "$1" 2>&1 </dev/null)
+  printf '%s\n' "$out" | awk -F' *: *' '
+    /\*\*\* Applied Info/ { sec="applied"; next }
+    /\*\*\* Copied Active Info/ { sec="copied"; next }
+    /\*\*\* +Active Info/ { sec="master"; next }
+    /\*\*\* Delay in Copying/ { sec="copydelay"; next }
+    /\*\*\* Delay in Applying/ { sec="applydelay"; next }
+    { k=$1; sub(/^ +/, "", k); v=$2; gsub(/ /, "", v) }
+    sec == "applied" && k == "Final LSA" { print "APPLIED_FINAL=" v }
+    sec == "applied" && k == "Required LSA" { print "APPLIED_REQUIRED=" v }
+    sec == "copied" && k == "EOF LSA" { print "COPIED_EOF=" v }
+    sec == "copied" && k == "Append LSA" { print "COPIED_APPEND=" v }
+    sec == "master" && k == "EOF LSA" { print "MASTER_EOF=" v }
+    sec == "master" && k == "HA server state" { print "MASTER_STATE=" v }
+    sec == "copydelay" && k == "Delayed log page count" { print "COPY_DELAY=" v }
+    sec == "applydelay" && k == "Delayed log page count" { print "APPLY_DELAY=" v }'
+  # the first error line, when a part failed
+  # an error line, not a value line such as "Fail count                     : 0" ("<label> : <value>")
+  printf '%s\n' "$out" | awk 'index($0, " : ") == 0 && tolower($0) ~ /error|fail|cannot|unable/ { print "NOTE=" substr($0, 1, 300); exit }'
+  return 0
+}
+
+# repl_scan <db> <copy folder> <first page> <last page> : the log records of those pages of the copied log
+# (cubrid applyinfo -L -p: one "offset:NNNN (tid:.. ... type:T)" line per record that starts on the page,
+# log_applier.c), as "REC <page> <offset> <type>"; "SCAN_FAILED <page>" when a page could not be read
+node_repl_scan() {
+  local db=$1 dir=$2 p out
+  for (( p = $3; p <= $4; p++ )); do
+    out=$(timeout 30 "${EN[@]}" cubrid applyinfo -L "$dir" -p "$p" "$db" 2>&1 </dev/null)
+    if ! printf '%s\n' "$out" | grep -q "^Log page $p "; then echo "SCAN_FAILED $p"; continue; fi
+    printf '%s\n' "$out" | sed -n "s/^offset:0*\([0-9][0-9]*\) (.* type:\([0-9]*\)).*/REC $p \1 \2/p"
+  done
+  return 0
+}
+
+# undo forms: done when there is nothing left to do (the state may already be the wanted one, e.g. heartbeat stopped)
+node_server_stop_ensure() {   # stop only the ones that run
+  local db rc=0 up
+  up=" $(running_servers) " || { echo "${up# }"; return 1; }
+  for db in "$@"; do
+    if [[ $up == *" $db "* ]]; then node_server_stop "$db" || rc=1; else echo "not running: $db"; fi
+  done
+  return $rc
+}
+node_reload_ensure() {   # reload when heartbeat runs; without heartbeat the files are read at the next start
+  local out rc
+  cub_master_running || { echo "cub_master is not running: nothing to reload"; return 0; }
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status </dev/null 2>&1)
+  rc=$?
+  # no answer is not "no heartbeat": the reload is not skipped then
+  [ $rc -eq 124 ] && { echo "heartbeat status did not answer in 30 s"; return 1; }
+  case $out in *"not configured for HA"*) echo "not in HA mode: nothing to reload"; return 0 ;; esac
+  node_reload
+}
+repl_procs() {   # repl_procs <node>: copylogdb/applylogdb processes of this account for that node (M18)
+  local f a
+  for f in /proc/[0-9]*/cmdline; do
+    [ -O "${f%/cmdline}" ] || continue
+    a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
+    case $a in *copylogdb*"@$1 "*|*copylogdb*"@$1"|*applylogdb*"_$1 "*|*applylogdb*"_$1") echo "$a" ;; esac
+  done
+}
+node_repl_stop_ensure() {   # repl stop <node>; done when no log copy or apply process for that node is left
+  local out
+  local i
+  out=$(node_detached cubrid heartbeat repl stop "$1")
+  echo "$out"
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    out=$(repl_procs "$1")
+    [ -z "$out" ] && return 0
+    sleep 1
+  done
+  echo "still running: $out"
+  return 1
+}
+
+# node busy <action> [args...] : the processes of that node action that still run ("BUSY <command line>"), rc 1 if any.
+# Used before undoing on a node whose connection broke while the action ran.
+node_busy() {
+  local action=$1 f a pat=() p hit=0
+  shift
+  case $action in
+    restore) pat=("restoreslave" " $1 ") ;;
+    first_copylog) pat=("copylogdb" "$1@$2") ;;
+    cubrid|backup) pat=("backupdb" "") ;;
+    ha_start|ha_stop|reload|reload_ensure|repl|repl_stop_ensure) pat=("cubrid heartbeat " "") ;;
+    server_start|server_ensure|server_stop|server_stop_ensure) pat=("cubrid server " "") ;;
+    master_down|master_start) pat=("cub_commdb" "") ;;
+    down|ha_start_bg|up_rest) pat=("cubrid " "") ;;
+    *) return 0 ;;
+  esac
+  for f in /proc/[0-9]*/cmdline; do
+    # not this call itself (its shell, the ssh session's shell, the pipeline of this loop)
+    case ${f%/cmdline} in "/proc/$$"|"/proc/$PPID"|"/proc/$BASHPID") continue ;; esac
+    # M18: this account's processes only (another account's CUBRID is not this job's command)
+    [ -O "${f%/cmdline}" ] || continue
+    a=$( { tr '\0' ' ' < "$f"; } 2>/dev/null ) || continue
+    [[ $a == *"${pat[0]}"* ]] || continue
+    # the utilities that change something, not someone's status call
+    case ${pat[0]} in
+      "cubrid heartbeat "|"cubrid server ") [[ $a =~ cubrid\ (heartbeat|server)\ (start|stop|reload|repl|replication) ]] || continue ;;
+      "cubrid ") [[ $a =~ cubrid\ (heartbeat|server|service|broker|manager|gateway)\ (start|stop) || $a == *cub_commdb* ]] || continue ;;
+    esac
+    [ -z "${pat[1]}" ] || [[ $a == *"${pat[1]}"* ]] || continue
+    echo "BUSY $a"; hit=1
+  done
+  [ $hit = 0 ]
+}
+
+node_reload() {
+  local out rc
+  out=$(cubrid heartbeat reload 2>&1 </dev/null)
+  rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] && [[ $out != *fail* ]]
+}
+
+node_repl() {   # node repl <start|stop> <node> : success only when the output has no failure line
+  local out rc
+  # the text checked below ("not listed") is the English message: the utility runs in English (EN)
+  out=$(node_detached "${EN[@]}" cubrid heartbeat repl "$1" "$2")
+  rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] && [[ $out != *": fail"* ]] && [[ $out != *"not listed"* ]]
+}
+
+node_server_pids() {   # node server_pids <db>... : "<db> <pid> <pid start time>" (none when it does not run)
+  local st db pid
+  st=$("${EN[@]}" cubrid server status 2>/dev/null </dev/null)
+  for db in "$@"; do
+    pid=$(printf '%s\n' "$st" | sed -n "s/^ *\(HA-\)\{0,1\}Server $db (.*pid \([0-9]*\)).*/\2/p" | head -1)
+    echo "$db ${pid:-none} $(proc_start "${pid:-0}")"
+  done
+}
+
+# hb_status: heartbeat status as it prints it, then a mark the caller decides by (not the message text, which the
+# engine translates): HB_NO_MASTER when no cub_master of this account runs (HA surely does not run; the status then
+# says "++ cubrid master is not running." with exit 1), HB_STATUS_TIMEOUT when it did not answer in 30 s (unknown)
+node_hb_status() {
+  local out rc
+  out=$(timeout 30 "${EN[@]}" cubrid heartbeat status 2>&1 </dev/null); rc=$?
+  printf '%s\n' "$out"
+  [ $rc -eq 124 ] && { echo "HB_STATUS_TIMEOUT"; return $rc; }
+  if ! cub_master_running || [[ $out == *"master is not running"* ]]; then echo "HB_NO_MASTER"; fi
+  return $rc
+}
+
+node_exists() {   # a missing log copy folder of a node in the HA lists now is one HA will make: journaled (M04)
+  local p
+  for p in "$@"; do
+    if [ -e "$p" ]; then echo "EXISTS $p"; else echo "MISSING $p"; is_copy_dir "$p" && journal_add "$p"; fi
+  done
+  return 0
+}
+# old_copies check|remove <path>... : the log copy folders an earlier node of a name being added left on this node
+# (<copy base>/<db>_<node>, see is_old_copy_path). check: "OLD <path> <folder 0|1> <copy log <db>_lgat 0|1> <processes>"
+# and "PROC <path> <pid> <command line>" for each copylogdb or applylogdb that runs on it (-L names the folder or its
+# real path). remove: nothing is removed while such a process runs (rc 1); else "REMOVED <path> <files in it>" or
+# "NONE <path>". The manual's order: replication stopped (no process), then the folder, then the applied position
+old_copy_procs() {   # old_copy_procs <path>: "<pid> <command line>" of the processes that copy into or apply from it
+  local f c r a=() i
+  r=$(readlink -m "$1")
+  for f in /proc/[0-9]*; do
+    [ -O "$f" ] || continue
+    c=$(tr '\0' ' ' < "$f/cmdline" 2>/dev/null) || continue
+    case " $c" in *" copylogdb "*|*" applylogdb "*) ;; *) continue ;; esac
+    read -ra a <<< "$c"
+    for (( i = 0; i + 1 < ${#a[@]}; i++ )); do
+      if [ "${a[$i]}" = -L ] && { [ "${a[$((i + 1))]}" = "$1" ] || [ "$(readlink -m "${a[$((i + 1))]}")" = "$r" ]; }; then
+        echo "${f#/proc/} $c"; break
+      fi
+    done
+  done
+}
+node_old_copies() {
+  local op=$1 p pr n lg rc=0
+  shift
+  for p in "$@"; do
+    pr=$(old_copy_procs "$p")
+    n=0; [ -n "$pr" ] && n=$(printf '%s\n' "$pr" | wc -l)
+    if [ "$op" = check ]; then
+      lg=0; [ -f "$p/$(basename "$p" | sed 's/_[^_]*$//')_lgat" ] && lg=1
+      echo "OLD $p $([ -d "$p" ] && echo 1 || echo 0) $lg $n"
+      [ -n "$pr" ] && printf '%s\n' "$pr" | sed "s|^|PROC $p |"
+      continue
+    fi
+    if [ "$n" -gt 0 ]; then echo "RUNNING $p $(one_line "$pr" | cut -c1-300)"; rc=1; continue; fi
+    if [ -e "$p" ] || [ -L "$p" ]; then
+      echo "REMOVED $p $(ls -A "$p" 2>/dev/null | tr '\n' ' ' | cut -c1-500)"
+      rm -rf -- "$p" || { echo "FAILED $p"; rc=1; }
+    else
+      echo "NONE $p"
+    fi
+  done
+  return $rc
+}
+# realpath <path>... : "REAL <path> <real path>" (links resolved; the part that does not exist yet stays as written)
+node_realpath() { local p; for p in "$@"; do echo "REAL $p $(readlink -m "$p")"; done; }
+
+# keep_old <db> [<node>...] : move what is there aside; print MOVED/PARENT/CREATED/EMPTY lines. The volume and log
+# folders come from this node's databases.txt, the log copy folders are <copy base>/<db>_<node> of the given HA nodes
+# only (not every <db>_* name: another database can be called <db>_something)
+# (PARENT: a missing parent folder that mkdir -p creates, outermost first)
+node_keep_old() {
+  local suffix=".ha_add_nodes_$JOB" db=$1 vol log home p d a x paths=() parents
+  shift
+  vol=$(db_field "$db" 2); log=$(db_field "$db" 4); home=$(copy_base)
+  [ -n "$vol" ] && [ -n "$log" ] || { echo "no databases.txt line for $db"; return 1; }
+  paths=("$vol")
+  [ "$log" = "$vol" ] || paths+=("$log")
+  for p in "${paths[@]}"; do
+    if [ -d "$p" ] && [ -n "$(ls -A "$p" 2>/dev/null)" ]; then
+      mv "$p" "$p$suffix" && echo "MOVED $p" && journal_add "$p" || return 1
+    fi
+  done
+  for x in "$@"; do
+    d="$home/${db}_$x"
+    [ -d "$d" ] || continue
+    mv "$d" "$d$suffix" && echo "MOVED $d" && journal_add "$d" || return 1
+  done
+  for p in "${paths[@]}"; do
+    if [ -d "$p" ]; then echo "EMPTY $p"; journal_add "$p"; continue; fi
+    parents=() a=$(dirname "$p")
+    while [ ! -e "$a" ] && [ "$a" != / ]; do parents=("$a" "${parents[@]}"); a=$(dirname "$a"); done
+    mkdir -p "$p" || return 1
+    for a in "${parents[@]}"; do echo "PARENT $a"; done
+    echo "CREATED $p"
+    journal_add "$p" "${parents[@]}"
+  done
+}
+
+node_mkdir() {   # mkdir <path>... : the folders made here are journaled (their rmdir_empty does not depend on the conf)
+  local p
+  for p in "$@"; do [ -d "$p" ] || { mkdir -p "$p" && journal_add "$p"; } || return 1; done
+}
+
+node_move_back() {   # node move_back <path> <moved path>
+  [ -e "$2" ] || { echo "nothing at $2"; return 0; }
+  if [ -e "$1" ]; then rm -rf "$1" || return 1; fi
+  mv "$2" "$1" && echo "moved back $1"
+}
+
+# node clear <created|empty> <path> : what the job wrote into a folder it created (or found empty)
+node_clear() {
+  case $1 in
+    created) rm -rf "$2" ;;
+    empty) [ -d "$2" ] || return 0; ( shopt -s dotglob nullglob; rm -rf -- "$2"/* ) ;;
+  esac
+}
+
+node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
+
+# ---- the HA group lock: one line "<host> <uuid> <job> <epoch>" (job: add_nodes or restart, of the task ha_task) in $CUBRID/tmp/ha_add_nodes/group_lock on every node
+# of a job (its own host too), written and read under flock. A job of any manager of the group takes it on all its
+# nodes at S1; the node itself does not judge the holder (the job asks the holder's host for its job state)
+glock_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes/group_lock"; }
+# glock <take|check|free|force> <host> <uuid> <job> [<old uuid>]: GLOCK_OK, GLOCK_FREE, GLOCK_HELD <line>
+node_glock() {
+  local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
+  f=$(glock_file)
+  mkdir -p "${f%/*}" || return 1
+  exec {fd}>>"$f" || { echo "GLOCK_ERROR cannot open $f"; return 1; }
+  # M10: every write is checked; a lock that cannot be taken, written or emptied is an error, never GLOCK_OK
+  flock -x -w 30 "$fd" || { exec {fd}>&-; echo "GLOCK_ERROR cannot lock $f within 30 s"; return 1; }
+  cur=$(head -1 "$f" 2>/dev/null)
+  local rc=0
+  case $op in
+    take|check)
+      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        if [ "$op" = take ] && ! printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo "GLOCK_ERROR cannot write $f"; rc=1
+        else echo GLOCK_OK
+        fi
+      else echo "GLOCK_HELD $cur"
+      fi ;;
+    free)
+      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        if : > "$f" 2>/dev/null; then echo GLOCK_FREE; else echo "GLOCK_ERROR cannot empty $f"; rc=1; fi
+      elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
+    force)   # a stale lock of <old uuid> (its job ended; the user confirmed): taken over only if it is still that one
+      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$old" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
+        if printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo GLOCK_OK; else echo "GLOCK_ERROR cannot write $f"; rc=1; fi
+      else echo "GLOCK_HELD $cur"
+      fi ;;
+  esac
+  exec {fd}>&-
+  return $rc
+  return 0
+}
+# job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:
+# STATUS= ACTION= ERROR= TASK= ALIVE=yes|no HELD=yes|no (HELD: it keeps the lock until it is rolled back)
+node_job_state() {
+  local d="$CUBRID/tmp/ha_add_nodes/$1" st act err task pid ps lh alive=no held=no
+  if [ ! -f "$d/job" ]; then printf 'STATUS=missing\nALIVE=no\nHELD=no\n'; return 0; fi
+  st=$(sed -n 's/^status=//p' "$d/job"); act=$(sed -n 's/^action=//p' "$d/job"); err=$(sed -n 's/^error=//p' "$d/job")
+  task=$(sed -n 's/^task=//p' "$d/job"); pid=$(sed -n 's/^pid=//p' "$d/job"); ps=$(sed -n 's/^pid_start=//p' "$d/job")
+  lh=$(sed -n 's/^lock_held=//p' "$d/job")
+  [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && alive=yes
+  # died after deciding its end (ending, written before it let go of the locks): that end, else interrupted
+  if [ "$st" = running ] && [ $alive = no ]; then st=$(sed -n 's/^ending=//p' "$d/job"); st=${st:-interrupted}; fi
+  if [ $alive = yes ] || [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }; then held=yes; fi
+  printf 'STATUS=%s\nACTION=%s\nERROR=%s\nTASK=%s\nALIVE=%s\nHELD=%s\n' "${st:-unknown}" "$act" "$err" "$task" "$alive" "$held"
+}
+# apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
+# node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
+# folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>".
+# "NOHA <path>": ha_mode is not on for <db> here (a single server becoming the master): no applylogdb keeps a position
+# then, and applyinfo -a refuses such a server ("not configured for HA"), so it is not asked. Judged by this node's
+# cubrid.conf, which applyinfo itself reads for that refusal, not by the message (written in the server's language)
+node_apply_rows() {
+  local db=$1 p q out c st cs hm
+  shift
+  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)
+  [ -n "$hm" ] || hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${hm,,} in
+    ""|off|no) for p in "$@"; do echo "NOHA $p"; done; return 0 ;;
+  esac
+  for p in "$@"; do
+    # the row keeps the real path of the copy folder (applylogdb). applyinfo resolves the given path only when the
+    # folder still exists (log_applier.c), so a removed folder under a symbolic link is asked for by both forms
+    q=$(readlink -m "$p"); st="" cs=("$q")
+    [ "$q" = "$p" ] || cs+=("$p")
+    for c in "${cs[@]}"; do
+      out=$(timeout 40 "${EN[@]}" cubrid applyinfo -L "$c" -a "$db" 2>&1 </dev/null)
+      if printf '%s\n' "$out" | sed -n '/\*\*\* Applied Info/,/\*\*\* Copied/p' | grep -q '^Insert count'; then st="ROW $p $c"; break
+      elif [[ $out == *"Can't generate the applied info"* ]]; then st=${st:-"NOROW $p"}
+      else st="UNKNOWN $p $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | head -1 | cut -c1-200)"; break
+      fi
+    done
+    echo "$st"
+  done
+  return 0
+}
+
+node_restore() {   # restore <db> <backup dir> <master> <source state>
+  # -u: the volumes go where this node's databases.txt says, not where they were on the master
+  local log
+  log=$(db_field "$1" 4)
+  cp -f "$2/${1}_bkvinf" "$log/" || return 1
+  cubrid restoreslave -s "$4" -m "$3" -u -B "$2" "$1" 2>&1 </dev/null
+}
+
+node_first_copylog() {   # first_copylog <db> <master> : into <copy base>/<db>_<master>
+  local dir
+  dir="$(copy_base)/${1}_$2"
+  # journaled when made here: its undo (remove) stays allowed after cubrid_ha.conf is put back (a second rollback)
+  [ -d "$dir" ] || { mkdir -p "$dir" && journal_add "$dir"; } || return 1
+  echo "DIR $dir"
+  "${EN[@]}" cub_admin copylogdb -L "$dir" -m async --start-page-id=-1 "$1@$2" 2>&1 </dev/null
+}
+
+node_backup() {   # backup <db> <dir> : online full backup (on the backup source)
+  mkdir -p "$2" && chmod 700 "$2" || return 1
+  cubrid backupdb -C -D "$2" -o "$2/backup.out" --no-check "$1@localhost" 2>&1 </dev/null
+}
+
+# recv <file> <size> <sha256> [--append] : the rest of stdin into <file>.part; when the size and sha256 match, the
+# part file becomes <file>. recv_size <file> : bytes already in <file>.part (to continue after a broken transfer)
+node_recv() {
+  local f=$1 size=$2 sum=$3 got
+  # the master's database backup: readable by this account only (folders 0700, files 0600)
+  umask 077
+  mkdir -p "${f%/*}" || return 1
+  # folders made earlier (the transfer test, an earlier part) may have the account's default mode
+  chmod 700 "${f%/*}" "${f%/*/*}" 2>/dev/null
+  if [ "${4:-}" = --append ]; then cat >> "$f.part" || return 1; else cat > "$f.part" || return 1; fi
+  got=$(wc -c < "$f.part" | tr -d ' ')
+  [ "$got" = "$size" ] || { echo "SIZE $got"; return 1; }
+  [ "$(sha256sum "$f.part" | cut -d' ' -f1)" = "$sum" ] || { echo "sha256 differs"; rm -f "$f.part"; return 1; }
+  mv -f "$f.part" "$f" && echo "OK $f"
+}
+node_recv_size() { local n; n=$(wc -c < "$1.part" 2>/dev/null | tr -d ' '); echo "SIZE ${n:-0}"; }
+
+node_version() {
+  echo "SCRIPT_VERSION=$SCRIPT_VERSION"
+  echo "CUBRID_VERSION=$("$CUBRID/bin/cubrid_rel" 2>/dev/null </dev/null | grep -m1 CUBRID | sed -n 's/.*(\([0-9][0-9.]*\)[-)].*/\1/p')"
+  echo "CUBRID=$CUBRID"
+  echo "SELF_SHA256=$(sha256sum "$HERE_FILE" | cut -d' ' -f1)"
+  echo "ME=$(id -un)"
+  echo "ME_UID=$(id -u)"
+  # the owner's primary group and whether anyone else is in it (group write is allowed only for a group of one)
+  local o on g p
+  o=$(stat -c %u "$HERE_FILE"); on=$(getent passwd "$o" | cut -d: -f1); g=$(getent passwd "$o" | cut -d: -f4)
+  echo "OWNER_GID=$g"
+  echo "GROUP_OTHERS=$( { getent group "$g" | cut -d: -f4 | tr ',' '\n' | grep -vx "$on"; getent passwd | awk -F: -v g="$g" -v o="$o" '$4 == g && $3 != o { print $1 }'; } | sed '/^$/d' | sort -u | tr '\n' ' ')"
+  # the file and every folder up to / (real paths: HERE_FILE is resolved)
+  p=$HERE_FILE
+  while :; do
+    echo "PERM $(stat -c '%u %g %a' "$p" 2>/dev/null) $p"
+    [ "$p" = / ] && break
+    p=$(dirname "$p")
+  done
+}
+
+
+# --------------------------------------------------------------------------- what a call may touch
+
+# Every call names its job (--job <uuid>); the paths a call may change are this job's marked paths, the setting files,
+# and the paths of the HA databases that this node computes itself from its databases.txt and cubrid_ha.conf.
+CONF_FILES=()
+set_conf_files() { CONF_FILES=("$CUBRID/conf/cubrid.conf" "$CUBRID/conf/cubrid_ha.conf" "$CUBRID_DATABASES/databases.txt" "$CUBRID/conf/cubrid_hosts.conf"); }
+is_conf() { local f; for f in "${CONF_FILES[@]}"; do [ "$1" = "$f" ] && return 0; done; return 1; }
+tag_ok() { [[ $1 =~ ^${JOB}\.[0-9]+$ ]]; }
+db_field() { awk -v db="$1" -v n="$2" '{ t=$0; sub(/^[ \t]+/, "", t); split(t, g, /[ \t]+/) } t !~ /^#/ && g[1] == db { print g[n]; exit }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null; }
+copy_base() {
+  local b
+  b=$(awk -F= '/^[ \t]*ha_copy_log_base[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, "", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null)
+  printf '%s' "${b:-$CUBRID_DATABASES}"
+}
+ha_dbs() { awk -F= '/^[ \t]*ha_db_list[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, "", v); gsub(/,/, " ", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null; }
+is_ha_db() { [[ " $(ha_dbs) " == *" $1 "* ]] && [ -n "$(db_field "$1" 2)" ]; }
+d_paths() { local db; for db in $(ha_dbs); do db_field "$db" 2; db_field "$db" 4; done; }
+is_d_path() { local p; for p in $(d_paths); do [ "$1" = "$p" ] && return 0; done; return 1; }
+# M04: the folders this node made, moved or saw missing for this job (restore, keep_old, the log copy folders HA is about
+# to make). Their undo stays allowed after the setting files were put back (a second rollback): the checks above read
+# the files as they are now
+journal_file() { printf '%s/tmp/ha_add_nodes_paths.%s' "$CUBRID" "$JOB"; }
+journal_add() { local p; for p in "$@"; do valid_path "$p" && ! in_journal "$p" && printf '%s\n' "$p" >> "$(journal_file)"; done; return 0; }
+in_journal() { [ -f "$(journal_file)" ] && grep -qxF "$1" "$(journal_file)"; }
+holds_d_path() { local p; for p in $(d_paths); do [[ $p == "$1"/* ]] && return 0; done; return 1; }
+under_backup() { [[ $1 == */ha_add_nodes_backup/$JOB || $1 == */ha_add_nodes_backup/$JOB/* || $1 == */ha_add_nodes_backup/$JOB.preflight || $1 == */ha_add_nodes_backup/$JOB.preflight/* ]]; }
+is_marked() { [[ $1 == *".ha_add_nodes_$JOB" ]]; }
+is_copy_dir() {   # <copy base>/<HA database>_<node of ha_node_list or ha_replica_list>
+  local b n db x
+  b=$(copy_base); [[ $1 == "$b"/* ]] || return 1
+  n=${1#"$b"/}; [[ $n == */* ]] && return 1
+  for db in $(ha_dbs); do
+    for x in $(awk -F= '/^[ \t]*ha_(node|replica)_list[ \t]*=/ { v = $2; sub(/^[^@]*@/, "", v); gsub(/[ \t]/, "", v); gsub(/:/, " ", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null); do
+      [ "$n" = "${db}_$x" ] && return 0
+    done
+  done
+  return 1
+}
+# <copy base>/<db>_<node>: directly under this node's copy base, <db> a database of this node's databases.txt and <node>
+# a host name. An earlier node of that name may no longer be in the HA lists, so is_copy_dir does not cover it
+is_old_copy_path() {
+  local b n db
+  b=$(copy_base); [[ $1 == "$b"/* ]] || return 1
+  n=${1#"$b"/}; [[ $n == */* || $n != *_* ]] && return 1
+  db=${n%_*}
+  valid_name "${n##*_}" && valid_name "$db" && [ -n "$(db_field "$db" 2)" ]
+}
+paths_ok() { local p; for p in "$@"; do valid_path "$p" || return 1; done; }
+names_ok() { local n; for n in "$@"; do valid_name "$n" || return 1; done; }
+entries_ok() {   # <section> <key> <value> ...
+  while [ $# -ge 3 ]; do
+    [[ $1 == "[common]" || ( $1 =~ ^\[@[A-Za-z0-9][A-Za-z0-9._-]*\]$ ) || ( $1 == "[service]" && $2 == service ) ]] || return 1
+    [[ $2 =~ ^[a-z_]+$ ]] || return 1
+    [[ $3 =~ ^[A-Za-z0-9@:,._/-]*$ ]] || return 1
+    shift 3
+  done
+  [ $# -eq 0 ]
+}
+# allowed <action> <args...> : 0 when this call may run
+allowed() {
+  local a=$1 p
+  shift
+  case $a in
+    version|info|hb_status) return 0 ;;
+    resolve|mode|server_pids|server_start|server_ensure|server_stop|server_stop_ensure) names_ok "$@" ;;
+    free|writable|exists|realpath) paths_ok "$@" ;;
+    master_down|master_start|ha_start|ha_stop|reload|reload_ensure) [ $# -eq 0 ] ;;
+    down) names_ok "$@" ;;
+    ha_start_bg|ha_start_result|bg_result) [ $# -eq 1 ] && tag_ok "$1" ;;
+    # D21: a start action in the background (its own arguments are checked as for the action itself)
+    bg_run) tag_ok "$1" && case ${2:-} in ha_start|server_start|server_ensure|up_rest) allowed "${@:2}" ;; *) false ;; esac ;;
+    bg_kill) [[ ${1:-} =~ ^(hb\.)?${JOB}\.[0-9]+$ ]] && { shift; names_ok "$@"; } ;;
+    boot_progress) [ $# -ge 1 ] && names_ok "$@" ;;
+    up_rest) [[ ${1:-} =~ ^[01]$ && ${2:-} =~ ^[01]$ && ${3:-} =~ ^[01]$ ]] && { shift 3; names_ok "$@"; } ;;
+    repl) [[ $1 == start || $1 == stop ]] && names_ok "$2" && [ $# -eq 2 ] ;;
+    repl_stop_ensure) [ $# -eq 1 ] && names_ok "$1" ;;
+    repl_info) [ $# -eq 3 ] && names_ok "$1" "$2" && paths_ok "$3" ;;
+    repl_scan) [ $# -eq 4 ] && names_ok "$1" && paths_ok "$2" && [[ $3 =~ ^[0-9]{1,15}$ && $4 =~ ^[0-9]{1,15}$ ]] ;;
+    busy) [[ $1 =~ ^[a-z_]+$ ]] ;;
+    conf_edit) [[ $1 == "$CUBRID/conf/cubrid.conf" || $1 == "$CUBRID/conf/cubrid_ha.conf" ]] && tag_ok "$2" && { shift 2; entries_ok "$@"; } ;;
+    dbtxt_put) tag_ok "$1" && names_ok "$2" && paths_ok "$3" "$5" && [[ $4 =~ ^[A-Za-z0-9._:-]+$ ]] && { [ -z "${6:-}" ] || { [[ $6 == file:* ]] && valid_path "${6#file:}"; }; } ;;
+    dbtxt_add_hosts) tag_ok "$1" && [[ $2 =~ ^[A-Za-z0-9._,-]+$ ]] && { shift 2; names_ok "$@"; } ;;
+    undo_file) is_conf "$1" && tag_ok "$2" && { [ $# -eq 2 ] || { [ $# -eq 3 ] && tag_ok "$3"; }; } ;;
+    port_listen) [ $# -eq 4 ] && tag_ok "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 =~ ^[0-9]{1,5}$ && $4 =~ ^[0-9]{1,3}$ ]] ;;
+    port_listen_end) [ $# -eq 1 ] && tag_ok "$1" ;;
+    port_probe) [ $# -eq 4 ] && valid_name "$1" && [[ $2 == - || $2 =~ ^[0-9]{1,5}$ ]] && [[ $3 == - || $3 =~ ^[0-9]{1,5}$ ]] && [[ $4 =~ ^[A-Za-z0-9._-]{1,128}$ ]] ;;
+    sa_utils) names_ok "$@" ;;
+    sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
+    undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
+    drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
+    mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
+    recv|recv_size) valid_path "$1" && under_backup "$1" ;;
+    remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p" || in_journal "$p"; } || return 1; done ;;
+    apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
+    old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
+    glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
+      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^(add_nodes|restart)$ ]] || return 1
+      [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
+    job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
+    clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
+    move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { [ ! -e "$2" ] || is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
+    rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1" || in_journal "$1"; } ;;
+    keep_old) is_ha_db "$1" && { shift; names_ok "$@"; } ;;
+    restore) is_ha_db "$1" && valid_path "$2" && under_backup "$2" && names_ok "$3" && [[ $4 == master || $4 == slave || $4 == replica ]] ;;
+    first_copylog) is_ha_db "$1" && names_ok "$2" ;;
+    archive_info|used_bytes|getent_ips) names_ok "$@" ;;
+    hosts_write) tag_ok "$1" && { [ "$2" = - ] || valid_name "$2"; } && { shift 2; for p in "$@"; do valid_name "${p%%=*}" && [[ ${p#*=} =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1; done; } ;;
+    backup) names_ok "$1" && [ -n "$(db_field "$1" 2)" ] && valid_path "$2" && under_backup "$2" ;;
+    *) return 1 ;;
+  esac
+}
+
+node_dispatch() {
+  local action=$1
+  shift
+  case $action in
+    info) node_info ;;
+    resolve) node_resolve "$@" ;;
+    free) node_free_bytes "$@" ;;
+    writable) node_writable "$@" ;;
+    realpath) node_realpath "$@" ;;
+    mode) node_mode "$@" ;;
+    repl_info) node_repl_info "$@" ;;
+    repl_scan) node_repl_scan "$@" ;;
+    conf_edit) node_conf_edit "$@" ;;
+    dbtxt_put) node_dbtxt_put "$@" ;;
+    dbtxt_add_hosts) node_dbtxt_add_hosts "$@" ;;
+    undo_file) node_undo_file "$@" ;;
+    sha_files) node_sha_files "$@" ;;
+    sa_utils) node_sa_utils "$@" ;;
+    port_listen) node_port_listen "$@" ;;
+    port_listen_end) node_port_listen_end "$@" ;;
+    port_probe) node_port_probe "$@" ;;
+    undo_sha) node_undo_sha "$@" ;;
+    drop_backups) node_drop_backups "$@" ;;
+    server_start) node_server_start "$@" ;;
+    server_ensure) node_server_ensure "$@" ;;
+    server_stop) node_server_stop "$@" ;;
+    master_down) node_master_down ;;
+    master_start) node_master_start ;;
+    ha_start) node_ha_start ;;
+    ha_stop) node_ha_stop ;;
+    down) node_down "$@" ;;
+    ha_start_bg) node_ha_start_bg "$@" ;;
+    ha_start_result) node_ha_start_result "$@" ;;
+    bg_run) node_bg_run "$@" ;;
+    bg_result) node_bg_result "$@" ;;
+    bg_kill) node_bg_kill "$@" ;;
+    boot_progress) node_boot_progress "$@" ;;
+    up_rest) node_up_rest "$@" ;;
+    reload) node_reload ;;
+    reload_ensure) node_reload_ensure ;;
+    busy) node_busy "$@" ;;
+    server_stop_ensure) node_server_stop_ensure "$@" ;;
+    repl_stop_ensure) node_repl_stop_ensure "$@" ;;
+    repl) node_repl "$@" ;;
+    hb_status) node_hb_status ;;
+    server_pids) node_server_pids "$@" ;;
+    exists) node_exists "$@" ;;
+    keep_old) node_keep_old "$@" ;;
+    move_back) node_move_back "$@" ;;
+    clear) node_clear "$@" ;;
+    remove) node_remove "$@" ;;
+    apply_rows) node_apply_rows "$@" ;;
+    old_copies) node_old_copies "$@" ;;
+    glock) node_glock "$@" ;;
+    job_state) node_job_state "$@" ;;
+    rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
+    mkdir) node_mkdir "$@" ;;
+    restore) node_restore "$@" ;;
+    backup) node_backup "$@" ;;
+    recv_size) node_recv_size "$@" ;;
+    version) node_version ;;
+    first_copylog) node_first_copylog "$@" ;;
+    archive_info) node_archive_info "$@" ;;
+    used_bytes) node_used_bytes "$@" ;;
+    getent_ips) node_getent_ips "$@" ;;
+    hosts_write) node_hosts_write "$@" ;;
+    *) echo "unknown node action $action"; false ;;
+  esac
+}
+
+# --------------------------------------------------------------------------- entry
+
+# The command line is only this file's path and --node (it can be put in a ForceCommand or an allow list). The call comes on
+# stdin: a line with the number of arguments, then the arguments each ended by a NUL ("--job" <uuid> <action>
+# <args...>). For recv the file content follows.
+node_main() {
+  local n i a args=() action rc
+  IFS= read -r n || { echo "@@BEGIN"; echo "no call on stdin"; echo "@@END 2"; return 2; }
+  [[ $n =~ ^[0-9]{1,3}$ ]] && [ "$n" -ge 3 ] || { echo "@@BEGIN"; echo "bad call"; echo "@@END 2"; return 2; }
+  for ((i = 0; i < n; i++)); do IFS= read -r -d '' a || break; args+=("$a"); done
+  [ ${#args[@]} -eq "$n" ] && [ "${args[0]}" = --job ] && [[ ${args[1]} =~ ^[0-9a-f]{1,64}$ ]] \
+    || { echo "@@BEGIN"; echo "bad call"; echo "@@END 2"; return 2; }
+  JOB=${args[1]} action=${args[2]}
+  args=("${args[@]:3}")
+  echo "@@BEGIN"
+  node_env_bootstrap || { echo "@@END 3"; return 3; }
+  set_conf_files
+  if ! allowed "$action" "${args[@]}"; then echo "not allowed: $action $(one_line "${args[*]}" | cut -c1-300)"; echo "@@END 4"; return 4; fi
+  set -- "${args[@]}"
+  case $action in
+    recv) node_recv "$@" ;;
+    *) node_dispatch "$action" "$@" </dev/null ;;
+  esac
+  rc=$?
+  echo "@@END $rc"
+  return $rc
+}
+
+node_main
+exit $?
+}
+fi
+
+# =========================================================================== watch mode
+# Runs the job (this file, already open on fd 3, hashed by the manager) and, however it ends,
+# closes the job's ssh connections (one ControlMaster per node) and removes their socket folder.
+#   ha_task.sh --watch --ssh-config <file> --cp-dir <folder> -- <job arguments...>
+# A cancel goes to the job's pid (job file), not to this shell. The watch is the job's parent.
+if [ "${1:-}" = --watch ]; then
+shift
+{
+# the manager runs the watch from fd 4 (the same hashed file as fd 3): not passed on
+exec 4<&- 2>/dev/null
+
+# mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
+# the error and what to do, instead of status=running (the lock stays held until the job is rolled back)
+mark_interrupted() {
+  local a prev="" jd="" f st step name at tail act
+  for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
+  f="$jd/job"
+  [ -n "$jd" ] && [ -f "$f" ] || return 0
+  st=$(sed -n 's/^status=//p' "$f" | head -1)
+  [ "$st" = running ] || return 0
+  # it had decided its end (ending) and let go of the locks, then died before writing it: that end
+  st=$(sed -n 's/^ending=//p' "$f" | head -1)
+  if [ -n "$st" ]; then
+    awk -v now="$(date +%s)" -v st="$st" '
+      /^(status|phase|detail)=/ { next }
+      /^ended_at=/ { e = 1 }
+      { print }
+      END { print "status=" st; print "phase=done"; print "detail="; if (!e) print "ended_at=" now }' "$f" > "$f.tmp.watch" && mv -f "$f.tmp.watch" "$f"
+    echo "ha_task.sh --watch: the script ended before writing its last state ($st): job marked $st" >> "$jd/log"
+    return 0
+  fi
+  # where it stopped, as status shows it: a rollback from the job file (the undo in hand); a run or plan from the step
+  # table: the running step (else the first failed one), else the next pending one, else after the last one
+  if [ "$(sed -n 's/^phase=//p' "$f" | head -1)" = rollback ]; then
+    step=$(sed -n 's/^step_no=//p' "$f" | head -1)
+    name=$(sed -n 's/^step_name=//p' "$f" | head -1)
+    at=${step:+step $step${name:+ ($name)}}
+    at="during the rollback${at:+, $at}"
+  else
+    at=$( [ -s "$jd/steps" ] && awk -F'\t' '
+      { s = $2; if ($4 != "") s = s " " $4; if ($5 != "") s = s " " $5; r = "step " $1 " (" s ")" }
+      $6 == "running" { run = r } $6 == "failed" && fail == "" { fail = r } $6 == "pending" && pend == "" { pend = r }
+      { last = r }
+      END { if (run != "") print "during " run; else if (fail != "") print "during " fail
+            else if (pend != "") print "before " pend; else if (last != "") print "after " last }' "$jd/steps")
+    if [ -z "$at" ]; then   # a job file from before the step table was the record
+      step=$(sed -n 's/^step_no=//p' "$f" | head -1)
+      name=$(sed -n 's/^step_name=//p' "$f" | head -1)
+      at=${step:+during step $step${name:+ ($name)}}
+    fi
+    at=${at:-before its first step}
+  fi
+  # a plan changes nothing; a cleanup only removes the old database folders the job kept aside
+  case $(sed -n 's/^action=//p' "$f" | head -1) in
+    plan) tail="a plan changes nothing on the nodes" act="Run the plan again" ;;
+    cleanup) tail="a cleanup only removes the old database folders the job kept aside, some may be gone already" act="Run the cleanup again: it removes the kept folders that are left" ;;
+    *) tail="what it changed so far stays until it is rolled back"
+       act="Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node" ;;
+  esac
+  awk -v now="$(date +%s)" -v at="$at" -v tail="$tail" -v act="$act" '
+    /^(status|phase|error|message|error_action|ended_at|detail)=/ { next }
+    { print }
+    END {
+      print "status=interrupted"; print "phase=done"; print "error=interrupted"; print "ended_at=" now; print "detail="
+      print "message=the job stopped without finishing (killed) " at "; " tail
+      print "error_action=" act
+    }' "$f" > "$f.tmp.watch" 2>/dev/null && mv -f "$f.tmp.watch" "$f" && {
+    echo "ha_task.sh --watch: the script ended without its last state: job marked interrupted" >> "$jd/log"; return 0; }
+  rm -f "$f.tmp.watch" 2>/dev/null
+  echo "ha_task.sh --watch: the script ended without its last state, and the job file could not be marked (its folder cannot be written)" >> "$jd/log"
+  return 0
+}
+
+main() {
+  local cfg="" cp="" pid h
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --ssh-config) cfg=$2; shift 2 ;;
+      --cp-dir) cp=$2; shift 2 ;;
+      --) shift; break ;;
+      *) echo "ha_task.sh --watch: unknown argument $1" >&2; return 2 ;;
+    esac
+  done
+  [ -f "$cfg" ] && [ -n "$cp" ] || { echo "ha_task.sh --watch: --ssh-config and --cp-dir are required" >&2; return 2; }
+  # A handler that does nothing, not an ignored signal: a signal ignored here would stay ignored in the script,
+  # and bash cannot trap a signal that was ignored when it started (the cancel would do nothing).
+  trap ':' TERM INT HUP
+  bash /dev/fd/3 "$@" &
+  pid=$!
+  # 5: the dba passwords' pipe of a run (read by the script only)
+  exec 3<&- 5<&-
+  # the handler makes wait return early: wait again until the script is gone
+  while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
+  mark_interrupted "$@"
+  # the node blocks only (not patterns such as the common "Host *")
+  for h in $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "$cfg"); do
+    timeout 10 ssh -F "$cfg" -O exit "$h" </dev/null >/dev/null 2>&1
+  done
+  case $cp in */hs?*) rm -rf -- "$cp" ;; esac
+  return 0
+}
+main "$@"
+exit $?
+}
+fi
+
+# =========================================================================== askpass mode
+# SSH_ASKPASS for the manager's ssh logins (the manager sets HA_TASK_MODE=askpass for them): prints what the manager
+# writes once into the FIFO named by HA_ASKPASS_FIFO. Fails when the variable is empty or nothing comes within 20 s.
+# After --node and --watch: an explicit mode argument wins over a variable left in the environment.
+if [ "${HA_TASK_MODE:-}" = askpass ]; then
+  [ -n "${HA_ASKPASS_FIFO:-}" ] || exit 1
+  [ -p "$HA_ASKPASS_FIFO" ] || exit 1
+  exec timeout 20 cat -- "$HA_ASKPASS_FIFO"
+fi
+
+# =========================================================================== the job
+{
+PROG=ha_task.sh
 # the manager runs this file from fd 3 (the descriptor it hashed): not passed on to the servers started here
 exec 3<&-
 
@@ -115,9 +1666,12 @@ conf_pairs() {
 
 umask 077
 [ -n "${CUBRID:-}" ] || { echo "$PROG: CUBRID is not set" >&2; exit 2; }
-NODE_SCRIPT_L="$CUBRID/share/cms/ha_node.sh"
+NODE_SCRIPT_L="$CUBRID/share/cms/ha_task.sh"
 CANCEL=0
 IN_ROLLBACK=0
+# D21: a cancel during the rollback (RB_CANCEL): the rollback stops before its next undo line, or at once in a start
+# it waits for (that start is ended there); the job ends as rollback_cancelled and keeps the lock
+RB_CANCEL=0 RB_STOP_STEP="" RB_STOP_NODE=""
 
 usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options] (see the head of the file)"; }
 
@@ -128,8 +1682,8 @@ CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1
 CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
-CONFIRM_FULL=0 RESTART_LATER=0 IDLE_SEC=60 SERVICE_HB=yes REPL_SEC=300 MODE=add CONFIRM_NODE=0 CHANGED_ARG=()
-CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0 PLAN_UUID=""
+CONFIRM_FULL=0 RESTART_LATER=0 SERVICE_HB=yes REPL_SEC=300 MODE=add
+CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -161,16 +1715,12 @@ while [ $# -gt 0 ]; do
     --take-over-lost-owner) TAKE_LOST=1; shift ;;
     --cms-port) CMS_PORT=$2; shift 2 ;;
     --restart-later) RESTART_LATER=1; shift ;;
-    --master-active-idle-sec) IDLE_SEC=$2; shift 2 ;;
     --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
     --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
     --mode) MODE=$2; shift 2 ;;
-    --changed-key) CHANGED_ARG+=("$2"); shift 2 ;;
-    --confirm-node-restart) CONFIRM_NODE=1; shift ;;
     --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
     --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
-    --plan-uuid) PLAN_UUID=$2; [[ $PLAN_UUID =~ ^[0-9a-f]{24}$ ]] || { echo "$PROG: bad --plan-uuid" >&2; exit 2; }; shift 2 ;;
     --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
@@ -185,10 +1735,11 @@ if [ "$DBA_PW_FD" = 1 ]; then
   exec 5<&-
 fi
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
-[[ $IDLE_SEC =~ ^[0-9]{1,5}$ ]] && [ "$IDLE_SEC" -ge 10 ] || { echo "$PROG: bad --master-active-idle-sec (10 or more)" >&2; exit 2; }
 [[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
 case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
-case $MODE in add|apply) ;; *) echo "$PROG: bad --mode (add or apply)" >&2; exit 2 ;; esac
+case $MODE in add|restart) ;; *) echo "$PROG: bad --mode (add or restart)" >&2; exit 2 ;; esac
+# the job (task ha_task): its name on the lock lines and in the job file
+JOB_KIND=add_nodes; [ "$MODE" = restart ] && JOB_KIND=restart
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
@@ -300,7 +1851,7 @@ lock_in_use() {   # 0 when another job holds the lock
       if [[ " $st " == *" ending "* ]] && [[ " $st " != *" ending  "* ]] && [[ " $st " == *" running "* ]]; then
         [[ " $st " == *" lock_held yes "* || " $st " == *" ending rollback_blocked "* ]]; return
       fi
-      # a plan changes nothing: it does not hold the lock after it died (interrupted: marked by ha_watch.sh)
+      # a plan changes nothing: it does not hold the lock after it died (interrupted: marked by the watch, ha_task.sh --watch)
       [[ " $st " == *" running "* || " $st " == *" interrupted "* ]] && [[ " $st " != *" action plan "* ]] && [[ " $st " != *" action cleanup "* ]] ;;
     blocked) return 0 ;;
     starting) [ $(( $(epoch) - p )) -lt 60 ] ;;
@@ -317,7 +1868,7 @@ lock_block_fn() { case $LOCKED in "running $UUID "*) printf 'blocked %s\n' "$UUI
 # ------------------------------------------------ agent and remote execution
 
 declare -A NODE_LOCAL=() NODE_INFO=() N_CUBRID=()
-OUT="" RC=0 ANSWERED_N=0 LAST_NOT_SENT=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0
+OUT="" RC=0 ANSWERED_N=0 LAST_NOT_SENT=0 LAST_ACTION="" LAST_ARGS="" TIMED_OUT=0 CANCEL_KILLED=0 NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNDO_FAILED=0 UNSENT_NO_ANSWER=0
 # Each command runs in the background so a cancel is noticed at once. interruptible: on cancel the client is
 # stopped (the agent then drops the transfer); otherwise the command is waited for, up to its limit.
 proc_alive() { local st; st=$(cat "/proc/$1/stat" 2>/dev/null) || return 1; st=${st##*) }; [ "${st%% *}" != Z ]; }
@@ -446,7 +1997,7 @@ on_node() {
   shift 3
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
-  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0
+  NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNSENT_NO_ANSWER=0
   call=$(mktemp "$JOB_DIR/call.XXXXXX")
   write_call "$call" "$@"
   # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
@@ -466,15 +2017,17 @@ on_node() {
   if [ "$UNDO_FAILED" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; then
     RC=1; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the undo log cannot be written, so nothing more is changed (the list of changes may be incomplete)"
   elif [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then
-    RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L"
+    RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L" --node
   elif [ -z "${N_CUBRID[$host]:-}" ] && ! discover_cubrid "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="cannot find CUBRID there: $OUT"
-    [ "${DISC_RC:-0}" = 124 ] && { TIMED_OUT=1; not_sent="$OUT"; }
+    # no answer while CUBRID was looked up there: the command itself was not sent (not TIMED_OUT, which means a
+    # command that may still run; UNSENT_NO_ANSWER keeps the "no answer" cause)
+    [ "${DISC_RC:-0}" = 124 ] && { UNSENT_NO_ANSWER=1; not_sent="$OUT"; }
     [ "${DISC_RC:-0}" = 255 ] && not_sent="$OUT"
   elif ! ssh_alive "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the connection to $host is gone"
   else
-    RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/cms/ha_node.sh"
+    RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/cms/ha_task.sh --node"
   fi
   if [ -n "$feeder" ]; then kill_tree "$feeder"; wait "$feeder" 2>/dev/null; fi
   rm -f "$call" "$fifo" "$JOB_DIR/inflight"
@@ -491,7 +2044,8 @@ on_node() {
   body=$(printf '%s\n' "$full" | awk '/^@@BEGIN$/ { on=1; next } /^@@END / { on=0; next } on')
   printf '%s\n' "$full" | sed 's/^/  /' >> "$LOG"
   # M28: a call that ran out of time says so first (the output so far follows)
-  if [ "$TIMED_OUT" = 1 ]; then OUT="no answer from $host in $limit s${body:+: $body}"; return $RC; fi
+  # the note on a line of its own: callers read the output lines by their first word (keep_old: MOVED, PARENT, CREATED)
+  if [ "$TIMED_OUT" = 1 ]; then OUT="no answer from $host in $limit s${body:+$'\n'$body}"; return $RC; fi
   if [ "$CANCEL_KILLED" = 1 ]; then OUT=$body; return $RC; fi
   if ! printf '%s\n' "$full" | grep -q '^@@END '; then
     NO_RESULT=1
@@ -521,7 +2075,7 @@ on_node() {
 # 6 hours). A try that broke off or ran out of time goes on from what arrived (--append) while the connection is there
 # and the tries get further; three tries in a row without progress (or 10 in all) fail
 send_file() {
-  local h=$1 f=$2 dst=$3 size sum off=0 last=0 stuck=0 tries=0 mode=() lim rate a to
+  local h=$1 f=$2 dst=$3 size sum off=0 last=0 stuck=0 tries=0 mode=() lim rate a to why
   size=$(wc -c < "$f" | tr -d ' '); sum=$(sha256sum "$f" | cut -d' ' -f1)
   rate=$(( TRANSFER_MB > 0 ? TRANSFER_MB * 1048576 : 16777216 ))
   lim=$(( size / rate * 3 )); [ "$lim" -ge 21600 ] || lim=21600
@@ -530,20 +2084,21 @@ send_file() {
     on_node "$h" "$lim" 1 recv "$dst" "$size" "$sum" "${mode[@]}" && return 0
     [ "$CANCEL_KILLED" = 1 ] && return 130
     [ "$CONN_LOST" = 1 ] && return 1
-    tries=$((tries + 1)) to=$TIMED_OUT
+    # the try's own reason (size or sha256 different, a write that failed, no answer): the message ends with it
+    tries=$((tries + 1)) to=$TIMED_OUT why=$(call_why)
     # what arrived, read twice: a receiver whose input was cut ends at once; one that still writes is not added to
     sleep 1
-    on_node "$h" 60 0 recv_size "$dst" || return 1
+    on_node "$h" 60 0 recv_size "$dst" || { OUT="$why; then the size check failed: $(call_why)"; return 1; }
     a=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); a=${a:-0}
     sleep 2
-    on_node "$h" 60 0 recv_size "$dst" || return 1
+    on_node "$h" 60 0 recv_size "$dst" || { OUT="$why; then the size check failed: $(call_why)"; return 1; }
     off=$(printf '%s\n' "$OUT" | sed -n 's/^SIZE //p'); off=${off:-0}
     [ "$a" = "$off" ] || { OUT="the receiver on $h still writes after its try ended"; return 1; }
     if [ "$off" -gt "$last" ] && [ "$off" -lt "$size" ]; then stuck=0 last=$off
     else stuck=$((stuck + 1))
     fi
     if [ "$off" -gt 0 ] && [ "$off" -lt "$size" ]; then mode=(--append); else off=0 last=0 mode=(); fi
-    [ "$stuck" -lt 3 ] && [ "$tries" -lt 10 ] || return 1
+    [ "$stuck" -lt 3 ] && [ "$tries" -lt 10 ] || { OUT="$why (try $tries, $off of $size bytes there)"; return 1; }
     log "$h: transfer of $f continues from byte $off (the last try $([ "$to" = 1 ] && echo "ran out of its $lim s" || echo "broke off"))"
   done
 }
@@ -572,16 +2127,177 @@ FAIL_CODE="" FAIL_MSG=""
 fail() { FAIL_CODE=$1; FAIL_MSG=$2; return 1; }
 # call_why: why the last on_node call gave no usable answer (its output, or the time limit that ended it)
 call_why() { if [ "$TIMED_OUT" = 1 ]; then printf 'no answer in time'; else one_line "$OUT" | cut -c1-200; fi; }
+
+# ---- D21 (12-22): the waits for an HA start or a database boot have no time limit; the job shows what it waits for
+# (waiting_for, waiting_node, waiting_since; boot_state, recovery_percent, recovery_phase of the databases booting) and
+# a cancel ends them. Each look at the node is a short call: one without an answer only means "unknown this time".
+START_N=0
+# cancel_now: a cancel to act on: of the run (CANCEL) outside the rollback, of the rollback (RB_CANCEL) in it
+# (CANCEL_ACTED: a cancel was acted on, so a rollback tells an undo ended by its cancel from one that failed)
+CANCEL_ACTED=0
+cancel_now() { { { [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; } || { [ "$RB_CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 1 ]; }; } && CANCEL_ACTED=1; }
+rb_trap() { trap 'RB_CANCEL=1; log "cancel requested: the rollback stops before its next undo (a start it waits for ends now)"' TERM INT; }
+# wait_gone <host>: M-03 (12-22, option B): 0 when the job's connection to <host> is gone, which ends a wait on that
+# node (connection_lost): the job cannot log in again (the passwords are used once and not kept), so it would never
+# see the node come back (a reboot). A node that only answers late is not gone. The one place to change this
+# (return 1: such a wait goes on until a cancel)
+wait_gone() { [ "${NODE_LOCAL[$1]:-0}" = 1 ] && return 1; ssh_alive "$1" && return 1; return 0; }
+# gone_flags <host> <action>: the flags of a lost connection under a start that may still run there (the step's end
+# is then connection_lost and nothing is undone on top of it: rollback_blocked)
+gone_flags() { NO_RESULT=1 MAY_HAVE_RUN=1 CONN_LOST=1 TIMED_OUT=0 UNSENT_NO_ANSWER=0 LAST_NOT_SENT=0 LAST_ACTION="$1 $2" LAST_ARGS=""; }
+wait_set() {   # <waiting_for> <node>
+  JOB[waiting_for]=$1 JOB[waiting_node]=$2 JOB[waiting_since]=$(epoch) JOB[boot_state]="" JOB[recovery_percent]="" JOB[recovery_phase]=""
+  job_write
+}
+wait_clear() {
+  [ -n "${JOB[waiting_for]:-}" ] || return 0
+  JOB[waiting_for]="" JOB[waiting_node]="" JOB[waiting_since]="" JOB[boot_state]="" JOB[recovery_percent]="" JOB[recovery_phase]=""
+  job_write
+}
+# wait_boot <host> <db>...: how the databases boot there (boot_progress): the first one not yet registered, else
+# registered; unknown when the call got no answer. Written only when it changed
+wait_boot() {
+  local h=$1 line st p="" ph=""
+  shift
+  [ $# -gt 0 ] || return 0
+  if on_node "$h" 60 0 boot_progress "$@"; then
+    line=$(printf '%s\n' "$OUT" | awk '$1 == "BOOT" && $3 != "registered" { print; exit }')
+    [ -n "$line" ] || line=$(printf '%s\n' "$OUT" | awk '$1 == "BOOT" { print; exit }')
+    read -r _ _ st p ph <<< "$line"
+  else st=unknown
+  fi
+  if [ "${st:-unknown}" != "${JOB[boot_state]:-}" ] || [ "$p" != "${JOB[recovery_percent]:-}" ]; then
+    JOB[boot_state]=${st:-unknown} JOB[recovery_percent]=$p JOB[recovery_phase]=$ph; job_write
+  fi
+}
+# start_kill <host> <tag> [<db>...]: a cancelled start: its processes there end (bg_kill); what left them (cub_master,
+# servers of <db>) may go on booting: JOB[left_starting] ("<host>:<program>:<pid>[:<db>];..."), stopped by the next stop
+# BG_PENDING[<host>]=<tag>: background heartbeat starts of the full restart (full_start_master, full_start_new) that were
+# sent and whose end was not read yet; a cancel between steps ends them (bg_pending_kill), so none runs unwatched
+declare -A BG_PENDING=()
+# lost_add <host> <"host action args">: a node where a command may still run (or that cannot be looked at): a rollback
+# checks it first (lost_nodes, lost_actions); added to what is there
+lost_add() {
+  [[ " ${JOB[lost_nodes]:-} " == *" $1 "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$1"
+  # the entries are ";"-separated: compared whole (db-node2 is not node2)
+  [[ ";${JOB[lost_actions]:-}" == *";$2;"* ]] || JOB[lost_actions]+="$2;"
+}
+# the last call as "<host> <action>[ <args>]" and "<action>[ <args>]" (no space after an action without arguments)
+last_call() { printf '%s' "${LAST_ACTION}${LAST_ARGS:+ $LAST_ARGS}"; }
+last_cmd() { printf '%s' "${LAST_ACTION#* }${LAST_ARGS:+ $LAST_ARGS}"; }
+bg_pending_kill() {   # the flags of the call that stopped the job are kept (the report reads them after); BGK_NOTE
+  local h t i ms_done=0 sv=("$OUT" "$RC" "$TIMED_OUT" "$CANCEL_KILLED" "$NO_RESULT" "$MAY_HAVE_RUN" "$CONN_LOST" "$UNSENT_NO_ANSWER" "$LAST_NOT_SENT" "$LAST_ACTION" "$LAST_ARGS")
+  BGK_NOTE=""
+  # after undo_write_failed no call is sent any more (on_node); reading an end and ending a start change nothing the
+  # rollback would undo, so they are sent here
+  local uf=$UNDO_FAILED; UNDO_FAILED=0
+  # the old master's servers were seen running (full_master_server) or it became active (full_wait_master, also in a
+  # restart, which has no full_master_server)
+  for i in "${!S_ID[@]}"; do case ${S_ID[$i]} in full_master_server|full_wait_master) [ "${S_STATE[$i]}" = done ] && ms_done=1 ;; esac; done
+  for h in "${!BG_PENDING[@]}"; do
+    t=${BG_PENDING[$h]}
+    # then its start only waits its last seconds and its processes are those servers; it is left to end (the next stop
+    # of that node stops what it started)
+    if [ "$h" = "$MASTER_HOST" ] && [ "$ms_done" = 1 ]; then
+      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start is left to end (its servers run)"
+      BGK_NOTE+="${BGK_NOTE:+, }$h left to end (its servers run)"; continue
+    fi
+    # an end already there is only read (nothing is ended); only a start that still runs, or no answer, is ended
+    on_node "$h" 60 0 ha_start_result "$t"
+    # no files there: its start call got no answer and had not started it (yet; it may still start), or its end was
+    # read already (reading it removes them) and that answer got lost. Nothing is ended
+    if [ "$OUT" = NOT_STARTED ]; then
+      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start left no files there (not started, or its end was read already)"
+      BGK_NOTE+="${BGK_NOTE:+, }$h left no start files (not started, or its end was read already)"; continue
+    fi
+    if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
+      unset "BG_PENDING[$h]"; log "$h: its cubrid heartbeat start had ended ($(printf '%s\n' "$OUT" | grep '^RC ' | tail -1))"
+      BGK_NOTE+="${BGK_NOTE:+, }$h had ended"; continue
+    fi
+    start_kill "$h" "hb.$t" "${D[@]}"
+    if [ "$KILL_FAILED" = 1 ]; then BGK_NOTE+="${BGK_NOTE:+, }$h could not be ended (it may still run there)"
+    else BGK_NOTE+="${BGK_NOTE:+, }$h ended"
+    fi
+  done
+  UNDO_FAILED=$uf
+  OUT=${sv[0]} RC=${sv[1]} TIMED_OUT=${sv[2]} CANCEL_KILLED=${sv[3]} NO_RESULT=${sv[4]} MAY_HAVE_RUN=${sv[5]} CONN_LOST=${sv[6]} UNSENT_NO_ANSWER=${sv[7]} LAST_NOT_SENT=${sv[8]} LAST_ACTION=${sv[9]} LAST_ARGS=${sv[10]}
+}
+start_kill() {   # KILL_FAILED=1 when the call that ends it got no answer
+  local h=$1 tag=$2 x
+  shift 2
+  KILL_FAILED=0
+  [ "hb.${BG_PENDING[$h]:-}" = "$tag" ] && unset "BG_PENDING[$h]"
+  if on_node "$h" 60 0 bg_kill "$tag" "$@"; then
+    while read -r _ x; do
+      [ -n "$x" ] && JOB[left_starting]+="${JOB[left_starting]:+;}$h:${x// /:}"
+    done < <(printf '%s\n' "$OUT" | grep '^LEFT ')
+    # the old master's start ended with nothing of it left running: HA does not run there, the group is stopped
+    # there as well (group_down_note no longer says it may run there)
+    [ "$h" = "$MASTER_HOST" ] && ! printf '%s\n' "$OUT" | grep -q '^LEFT ' && JOB[master_start_at]=""
+    job_write
+    log "$h: the cancelled start was ended${JOB[left_starting]:+; left running: ${JOB[left_starting]}}"
+  else
+    log "$h: the cancelled start could not be ended ($(call_why)): it may still run there"
+    JOB[left_starting]+="${JOB[left_starting]:+;}$h:unknown"
+    KILL_FAILED=1
+    # as for a lost connection: a rollback first checks there that no start or stop still runs (node_quiet: busy
+    # ha_start_bg, any "cubrid ... start|stop" of this account), and is blocked when it cannot tell
+    lost_add "$h" "$h ha_start_bg $tag"
+    job_write
+  fi
+}
+# start_cmd <host> <dbs, comma separated or empty> <action> [args...]: a start action of the node script (ha_start,
+# server_start, server_ensure, up_rest) run in the background there and waited for without a time limit
+# (waiting_for start_command; the boot of <dbs> is shown). Its end: the command's own (output in OUT, status in RC),
+# a cancel (its processes there are ended: start_kill; RC 130, CANCEL_KILLED=1), or the connection gone (wait_gone:
+# RC 255, the flags of a lost connection)
+start_cmd() {
+  local h=$1 dbs=() what=$3 tag out
+  IFS=, read -ra dbs <<< "$2"
+  shift 2
+  START_N=$(( START_N + 1 )); tag="$TAG.$(( 100000 + START_N ))"
+  on_node "$h" 60 0 bg_run "$tag" "$@" || return $RC
+  wait_set start_command "$h"
+  while :; do
+    if cancel_now; then
+      start_kill "$h" "$tag" "${dbs[@]}"
+      wait_clear; OUT="cancelled while $what ran on $h"; RC=130; CANCEL_KILLED=1; LAST_ACTION="$h $what"; LAST_ARGS="${*:2}"
+      return 130
+    fi
+    on_node "$h" 60 0 bg_result "$tag"; out=$OUT
+    if [ "$out" = RUNNING ]; then wait_boot "$h" "${dbs[@]}"; sleep 2; continue; fi
+    if printf '%s\n' "$out" | grep -q '^RC [0-9]*$'; then
+      wait_clear
+      RC=$(printf '%s\n' "$out" | sed -n 's/^RC \([0-9]*\)$/\1/p' | tail -1); OUT=$(printf '%s\n' "$out" | grep -v '^RC [0-9]*$')
+      LAST_ACTION="$h $what" LAST_ARGS="${*:2}"
+      return "${RC:-1}"
+    fi
+    if [ "$out" = NOT_STARTED ]; then
+      wait_clear; OUT="the end of $what on $h cannot be read: its files there are gone"; RC=1; return 1
+    fi
+    # no answer this time: the wait ends only when the connection is gone
+    if wait_gone "$h"; then
+      wait_clear; gone_flags "$h" "$what"; LAST_ARGS="${*:2}"; OUT="the connection to $h broke while $what ran there (the job cannot log in again)"; RC=255
+      return 255
+    fi
+    sleep 2
+  done
+}
 # A command that did not answer in time: the long ones and the ones that start or stop CUBRID processes may still
 # be running on the node, so nothing is undone on top of them (rollback_blocked). The others (file and folder
 # edits, reads) finish at once on the node: no answer means the connection is gone, and the job rolls back.
 may_still_run() {
   case $1 in
-    restore|first_copylog|backup|ha_start|ha_stop|server_start|server_ensure|server_stop|server_stop_ensure|master_down|master_start|reload|reload_ensure|repl|repl_stop_ensure|down|ha_start_bg|up_rest) return 0 ;;
+    restore|first_copylog|backup|bg_run|ha_start|ha_stop|server_start|server_ensure|server_stop|server_stop_ensure|master_down|master_start|reload|reload_ensure|repl|repl_stop_ensure|down|ha_start_bg|up_rest) return 0 ;;
   esac
   return 1
 }
-trap 'CANCEL=1; log "cancel requested"' TERM INT
+# a cancel after the run's steps ended (RUN_DONE: it fails and the automatic rollback is coming) is the cancel of that
+# rollback (the job file still says phase run until it starts)
+RUN_DONE=0
+trap 'if [ "$RUN_DONE" = 1 ]; then RB_CANCEL=1; log "cancel requested: the automatic rollback stops before its first undo"; else CANCEL=1; log "cancel requested"; fi' TERM INT
+# a rollback by request takes a cancel as a cancel of the rollback from its start
+[ "$ACTION" = rollback ] && rb_trap
 
 # ------------------------------------------------ inputs
 
@@ -621,19 +2337,8 @@ parse_inputs() {
     valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --hosts-entry $s"; return 1; }
     GIVEN_IP[${h,,}]=$p
   done
-  if [ "$MODE" = apply ]; then
-    [ ${#NEW_HOST[@]} -eq 0 ] || { fail usage "--mode apply adds no node (no --new)"; return 1; }
-    local f k
-    for s in "${CHANGED_ARG[@]}"; do
-      IFS=: read -r h f k <<< "$s"
-      # key: a [common] key, "[section] key", a database name (databases.txt), none (cubrid_hosts.conf)
-      valid_name "$h" && case $f in
-          cubrid_ha.conf|cubrid.conf) [[ $k =~ ^(\[[@A-Za-z0-9._-]+\]\ )?[A-Za-z0-9_]+$ ]] ;;
-          databases.txt) valid_name "$k" ;;
-          cubrid_hosts.conf) [ -z "$k" ] ;;
-          *) false ;;
-        esac || { fail usage "bad --changed-key $s (host:file:key)"; return 1; }
-    done
+  if [ "$MODE" = restart ]; then
+    [ ${#NEW_HOST[@]} -eq 0 ] || { fail usage "--mode restart adds no node (no --new)"; return 1; }
   else
     case $ACTION in plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
   fi
@@ -721,8 +2426,8 @@ st_precheck() {
   for i in "${!NEW_HOST[@]}"; do
     [ "${NEW_ROLE[$i]}" = slave ] && NEW_SLAVES+=("${NEW_HOST[$i]}") || NEW_REPLICAS+=("${NEW_HOST[$i]}")
   done
-  if [ "$MODE" = apply ] && [ "$LOCAL_STATE" = single ]; then
-    fail precheck_failed "this server does not run HA (ha_mode is off): there is nothing to apply"; return 1
+  if [ "$MODE" = restart ] && [ "$LOCAL_STATE" = single ]; then
+    fail precheck_failed "this server does not run HA (ha_mode is off): there is no HA group to restart"; return 1
   fi
   if [ "$LOCAL_STATE" = single ]; then
     [ ${#DBS_ARG[@]} -ge 1 ] || { fail usage "this server is not HA: give the databases to put into HA with --db"; return 1; }
@@ -781,7 +2486,7 @@ st_precheck() {
   done
   # how HA runs here before the job (the rollback's HA check); a single server has none
   [ "$ACTION" = run ] && [ "$LOCAL_STATE" != single ] && ha_before_note "$L"
-  [ "$MODE" = apply ] && { CASE_NO=0; return 0; }
+  [ "$MODE" = restart ] && { CASE_NO=0; return 0; }
   # HA replicates only tables with a primary key. The manager checks with the database logins of the screen
   # (pk_check in the job folder: "db<TAB>ok|partial|failed<TAB>tables or message"); this script gets no password.
   local st rest
@@ -1088,7 +2793,7 @@ name_check() {
 }
 
 # hosts_step <no> <host> <peer or -> <cub_master keeps running 0|1> <record cubrid.conf 0|1>: the job's names into
-# the node's cubrid_hosts.conf, use_user_hosts=yes, and a test with a new CUBRID process (ha_node.sh hosts_write)
+# the node's cubrid_hosts.conf, use_user_hosts=yes, and a test with a new CUBRID process (node action hosts_write)
 hosts_step() {
   local no=$1 h=$2 peer=$3 keep=$4 rec=$5 cubrid added was master codes=""
   [ "$NAME_USED" = cubrid_hosts ] || return 0
@@ -1280,7 +2985,7 @@ node_login_check() {
   fi
   # the node script is checked before it runs (its own report could be made up): hash, version line and the
   # owner and mode of the file, of every folder above it (real path) and of the folder that holds a link to it
-  local v f="${N_CUBRID[$h]}/share/cms/ha_node.sh"
+  local v f="${N_CUBRID[$h]}/share/cms/ha_task.sh"
   v=$(ssh60 "$h" 'sh -s' <<READ
 f='$f'
 [ -f "\$f" ] || { echo "@@MISSING"; exit 0; }
@@ -1311,7 +3016,7 @@ READ
   cv=$(kv "$v" CUBRID_VERSION)
   if [ -n "$cv" ] && [ "$cv" != "$VERSION" ]; then fail version_mismatch "$h: CUBRID $cv, this server $VERSION"; return 1; fi
   if [ "$sh" != "$NODE_SHA" ]; then
-    fail node_script_tampered "$h: its node script differs from this server's (sha256 $sh, node script version $sv there, $sv_l here)"
+    fail node_script_tampered "$h: its node script differs from this server's (sha256 $sh, node script version ${sv:-unknown} there, ${sv_l:-unknown} here)"
     return 1
   fi
   # owned by the account or root; no other write; group write only when the group is the script owner's primary
@@ -1338,7 +3043,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     # row 129 (M33): the cause from the call itself (no "cm_ssh:" line is made anywhere): no answer in time, the host
     # gone, an ssh failure, or the node script's own error
     local code=precheck_failed
-    if [ "$TIMED_OUT" = 1 ]; then code=no_answer
+    if [ "$TIMED_OUT" = 1 ] || [ "$UNSENT_NO_ANSWER" = 1 ]; then code=no_answer
     elif [ "$CONN_LOST" = 1 ]; then code=unreachable
     elif [ "$NO_RESULT" = 1 ]; then code=ssh_failed
     fi
@@ -1472,13 +3177,12 @@ action_for() {
     cubrid_not_found) echo "Give the account that has CUBRID installed" ;;
     node_script_missing) echo "Install the CUBRID package with the manager on the node" ;;
     node_script_version_mismatch|version_mismatch) echo "Install the same CUBRID version on every node" ;;
-    node_script_tampered) echo "Put back the packaged ha_node.sh and find out who changed it" ;;
+    node_script_tampered) echo "Put back the packaged ha_task.sh and find out who changed it" ;;
     node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
-    plan_changed) echo "Open the plan again (the settings or the nodes changed since): check what each node does now, then run with the new plan" ;;
     abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
     sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
@@ -1493,8 +3197,6 @@ action_for() {
     command_failed) echo "See the command and its message on the node" ;;
     transfer_failed) echo "Check the network and the room on the receiving node" ;;
     precheck_failed) echo "See the message" ;;
-    config_change_refused) echo "Put the refused settings back. Nodes come and go with the node adding work (or by hand). ha_copy_log_base cannot change on a running node: mount the new storage at the old path (a symbolic link does not work), or set the node up again (restoreslave)" ;;
-    confirm_node_restart) echo "Confirm the restart of the listed nodes (confirm_node_restart=yes), or apply later (restart_later=yes)" ;;
     node_env_mismatch) echo "Run CUBRID on every node with the same account, \$CUBRID, \$CUBRID_DATABASES, \$HOME and replication log folder (ha_copy_log_base) as this server; nodes that differ are not supported" ;;
     no_room) echo "Make room on that node or give another folder (backup_path / remote_backup_path)" ;;
     not_writable) echo "Give the account write permission there or another folder" ;;
@@ -1507,8 +3209,8 @@ action_for() {
     nodes_not_seen) echo "Nodes of the group do not hear each other's heartbeat (nodes_not_seen: who does not see whom): open UDP ha_port_id both ways between those nodes (a firewall, or a network cut between the nodes only; this server reaches each of them), check with cubrid heartbeat status on each, then roll this job back" ;;
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
-    master_start_stalled) echo "The old master did not become active after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check its HA status and logs. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
-    confirm_full_restart) echo "Confirm the full restart of the HA group, or choose to restart later" ;;
+    master_start_stalled) echo "Another node tried to become the master while the old master was starting after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check the HA status and logs of the nodes. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
+    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
     restart_needed_for_names) echo "Run again with HA started and without restart_later, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
@@ -1522,7 +3224,8 @@ action_for() {
     no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
-    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <task> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
+    rollback_cancelled) echo "The rollback was cancelled: what is in rollback_remaining was not undone. Roll this job back again to go on (what was undone is skipped)" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
     lock_owner_unreachable) echo "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty \$CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid" ;;
     stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
@@ -1756,38 +3459,36 @@ st_convert_restart() {
   local no=$1
   undo_add "$no" "$L" ha_stop
   on_node "$L" 120 0 master_down || { fail command_failed "cub_master did not stop"; return 1; }
-  on_node "$L" 600 0 ha_start || { fail command_failed "cubrid heartbeat start failed: $(one_line "$OUT")"; return 1; }
+  start_cmd "$L" "$(join_by , "${D[@]}")" ha_start || { fail command_failed "cubrid heartbeat start failed: $(one_line "$OUT")"; return 1; }
 }
 
-st_convert_verify() {
-  local db waiting=("${D[@]}") still end=$(( $(epoch) + 180 )) cnote=""
-  while [ "$(epoch)" -lt "$end" ]; do
-    # a call without an answer is no "not active yet": the job stops on it (its own code after the step)
-    if ! on_node "$L" 120 0 mode "${waiting[@]}"; then
-      cnote="cannot read the HA mode of ${waiting[*]} here: $(call_why)"
-      [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
-      sleep 2; continue
+st_convert_verify() {   # no time limit (D21: waiting_for promoted_active, the boot of the databases here)
+  local db waiting=("${D[@]}") still
+  wait_set promoted_active "$L"
+  while :; do
+    # a call without an answer is no "not active yet": it is unknown and asked again (this node is the job's own)
+    if on_node "$L" 120 0 mode "${waiting[@]}"; then
+      still=()
+      for db in "${waiting[@]}"; do mode_is "$OUT" "$db" active || still+=("$db"); done
+      waiting=("${still[@]}")
+      if [ ${#waiting[@]} -eq 0 ]; then
+        wait_clear
+        JOB[downtime_sec]=$(( $(epoch) - ${JOB[down_at]} )); job_write
+        log "service interruption ends: ${D[*]} active after ${JOB[downtime_sec]} s"
+        return 0
+      fi
     fi
-    cnote=""
-    still=()
-    for db in "${waiting[@]}"; do mode_is "$OUT" "$db" active || still+=("$db"); done
-    waiting=("${still[@]}")
-    if [ ${#waiting[@]} -eq 0 ]; then
-      JOB[downtime_sec]=$(( $(epoch) - ${JOB[down_at]} )); job_write
-      log "service interruption ends: ${D[*]} active after ${JOB[downtime_sec]} s"
-      return 0
-    fi
-    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
+    cancel_now && { wait_clear; fail cancelled cancelled; return 1; }
+    wait_boot "$L" "${waiting[@]}"
     sleep 2
   done
-  fail verify_failed "not the active master: ${waiting[*]}${cnote:+ (last read: $cnote)}"
 }
 
 st_convert_start_others() {
   local no=$1
   [ ${#OTHERS_UP[@]} -eq 0 ] && { log "no other databases"; return 0; }
   undo_add "$no" "$L" server_stop "${OTHERS_UP[@]}"
-  on_node "$L" 600 0 server_start "${OTHERS_UP[@]}" || { fail command_failed "cubrid server start (without HA) failed: $(one_line "$OUT")"; return 1; }
+  start_cmd "$L" "$(join_by , "${OTHERS_UP[@]}")" server_start "${OTHERS_UP[@]}" || { fail command_failed "cubrid server start (without HA) failed: $(one_line "$OUT")"; return 1; }
   log "running again without HA: ${OTHERS_UP[*]}"
 }
 
@@ -1956,13 +3657,14 @@ st_new_ha_start() {   # <no> <host> [bg]: bg (full restart) starts heartbeat in 
   for x in "${dirs[@]}"; do [[ $OUT == *"MISSING $x"* ]] && undo_add "$no" "$h" remove "$x"; done
   undo_add "$no" "$h" ha_stop
   if [ "$bg" = bg ]; then
-    on_node "$h" 60 0 ha_start_bg "$TAG.$no" || { fail command_failed "$h: cubrid heartbeat start could not be started: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    BG_PENDING[$h]="$TAG.$no"
+    on_node "$h" 60 0 ha_start_bg "$TAG.$no" || { bg_not_started "$h"; fail command_failed "$h: cubrid heartbeat start could not be started: $(one_line "$OUT" | tail -c 300)"; return 1; }
     return 0
   fi
-  on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+  start_cmd "$h" "$(join_by , "${D[@]}")" ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   if [ -n "${others// /}" ]; then
     undo_add "$no" "$h" server_stop $others
-    on_node "$h" 600 0 server_start $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
+    start_cmd "$h" "$(join_by , $others)" server_start $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
   fi
 }
 
@@ -1995,7 +3697,7 @@ st_existing_config() {   # <no> <host>
   [ -n "$(final_sync)" ] && args+=("[common]" ha_copy_sync_mode "$(final_sync)")
   # full restart: the undo starts the stopped nodes again, after the files below are back (the undo log runs
   # backwards), in the order of the old master first
-  [ "$FULL_RESTART" = 1 ] && [ "$h" = "$MASTER_HOST" ] && undo_add "$no" "$MASTER_HOST" group_start "$IDLE_SEC" "$(join_by , "${D[@]}")" $(fr_specs)
+  [ "$FULL_RESTART" = 1 ] && [ "$h" = "$MASTER_HOST" ] && undo_add "$no" "$MASTER_HOST" group_start "$(join_by , "${D[@]}")" $(fr_specs)
   # in the full restart the undo restarts every node (group_start): no reload into a running heartbeat. Without it,
   # the reload of existing_reload is undone by a reload after the files are back (written here, before the file
   # undos: the undo log runs backwards); a reload when existing_reload did not run yet changes nothing
@@ -2122,116 +3824,170 @@ fr_stop_order() { local a=($(existing_order)) i; for (( i=${#a[@]}-1; i>=0; i-- 
 fr_spec() { local o=${FR_OTHERS[$1]% }; printf '%s/%s/%s/%s/%s' "$1" "${FR_BROKER[$1]}" "${FR_MANAGER[$1]}" "${FR_GATEWAY[$1]}" "${o// /,}"; }
 fr_specs() { local h; for h in $(existing_order); do fr_spec "$h"; printf ' '; done; }
 
-# wait_active <host> <idle seconds> <db>... : 0 when every database is active there; 1 when it is not and nothing in
-# the node's heartbeat status (node states, process states) or the modes changed for <idle seconds>; 2 when a node of
-# WA_WATCH (started with the old master) became master or to-be-master (WA_TAKEOVER "<host> <state> <time>"; the
-# caller stops it). The watched nodes are looked at every 2 s at most; a status that does not come back (time limit,
-# lost connection) is unknown, never "stopped", and is looked at again.
-WA_WATCH=() WA_TAKEOVER=""
+# wait_active <host> <db>... : waits without a time limit (D21: waiting_for master_active, the boot of the databases
+# there) until every database is active there: 0. 2 when a node of WA_WATCH (started with the old master) became
+# master or to-be-master (B-04: WA_TAKEOVER "<host> <state> <time>"; the caller stops it). 3 when the job's connection
+# to <host> or to a node of WA_WATCH is gone (wait_gone; WA_GONE_NODE). 130: cancelled. The watched nodes are looked at
+# every 2 s at most; a status that does not come back (time limit, no answer) is unknown, never "stopped", and is
+# looked at again, unless the connection to that node is gone.
+WA_WATCH=() WA_TAKEOVER="" WA_GONE_NODE=""
+# wa_check_watch: 0 nothing seen, 1 a watched node became master or to-be-master (WA_TAKEOVER), 3 the connection to a
+# watched node is gone (WA_GONE_NODE; WA_TAKEOVER as well when another one took the master over): every node is looked
+# at (a takeover after a gone node is seen too), a gone connection comes first (it cannot be watched any more)
 wa_check_watch() {
-  local c st
+  local c st took="" gone=""
   for c in "${WA_WATCH[@]}"; do
     on_node "$c" 20 0 hb_status
-    [ "$RC" = 0 ] || continue
+    if [ "$RC" != 0 ]; then
+      [ -z "$gone" ] && wait_gone "$c" && gone=$c
+      continue
+    fi
     st=$(printf '%s\n' "$OUT" | sed -n 's/.*HA-Node Info (current [^,]*, state \([a-z_-]*\)).*/\1/p' | head -1)
-    case $st in master|to-be-master) WA_TAKEOVER="$c $st $(date '+%Y-%m-%d %H:%M:%S')"; return 1 ;; esac
+    case $st in master|to-be-master) [ -n "$took" ] || took="$c $st $(date '+%Y-%m-%d %H:%M:%S')" ;; esac
   done
+  [ -n "$took" ] && WA_TAKEOVER=$took
+  [ -n "$gone" ] && { WA_GONE_NODE=$gone; return 3; }
+  [ -n "$took" ] && return 1
   return 0
 }
 wait_active() {
-  local h=$1 idle=$2 snap last="" since db waiting=() m hs hrc pid f began cap
-  shift 2
-  since=$(epoch) WA_TAKEOVER="" began=$(epoch)
-  # M09: the whole wait has a limit too (10 times the idle time): states that keep changing do not wait forever
-  cap=$(( idle * 10 ))
+  local h=$1 db waiting=() m hrc pid f
+  shift
+  WA_TAKEOVER="" WA_GONE_NODE=""
+  wait_set master_active "$h"
   f=$(mktemp "$JOB_DIR/wa.XXXXXX")
   while :; do
     if [ ${#WA_WATCH[@]} -gt 0 ]; then
-      # the old master's status may hang: it is read in the background while the watched nodes are looked at
-      ( on_node "$h" 120 0 mode "$@"; printf '%s' "$OUT" > "$f.m"
-        on_node "$h" 60 0 hb_status; printf '%s' "$OUT" > "$f.h"; printf '%s' "$RC" > "$f.rc" ) &
+      # the old master's state may hang: it is read in the background while the watched nodes are looked at
+      ( on_node "$h" 120 0 mode "$@"; printf '%s' "$OUT" > "$f.m"; printf '%s' "$RC" > "$f.rc" ) &
       pid=$!
       while proc_alive "$pid"; do
-        wa_check_watch || { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$f" "$f".*; return 2; }
+        # a cancel first (M01), also while the old master's state is read
+        cancel_now && { kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; OUT="cancelled"; rm -f "$f" "$f".*; wait_clear; return 130; }
+        wa_check_watch || { m=$?; kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$f" "$f".*; wait_clear; [ $m = 3 ] && return 3; return 2; }
         proc_alive "$pid" && sleep 1
       done
       wait "$pid" 2>/dev/null
-      m=$(cat "$f.m" 2>/dev/null); hs=$(cat "$f.h" 2>/dev/null); hrc=$(cat "$f.rc" 2>/dev/null); rm -f "$f".*
+      m=$(cat "$f.m" 2>/dev/null); hrc=$(cat "$f.rc" 2>/dev/null); rm -f "$f".*
     else
-      on_node "$h" 120 0 mode "$@"; m=$OUT
-      waiting=(); for db in "$@"; do mode_is "$m" "$db" active || waiting+=("$db"); done
-      [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; return 0; }
-      on_node "$h" 60 0 hb_status; hs=$OUT hrc=$RC
+      on_node "$h" 120 0 mode "$@"; m=$OUT hrc=$RC
     fi
     waiting=()
     for db in "$@"; do mode_is "$m" "$db" active || waiting+=("$db"); done
-    [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; return 0; }
-    if [ "$hrc" = 0 ]; then
-      snap=$(printf '%s\n%s\n' "$m" "$hs" | grep -E 'HA-Node Info|Node |Server |Copylogdb |Applylogdb | (active|standby|to-be-active|maintenance|unknown|idle)' | sed 's/pid [0-9]*, //')
-      if [ "$snap" != "$last" ]; then last=$snap; since=$(epoch); fi
+    [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; wait_clear; return 0; }
+    # a cancel first (M01)
+    cancel_now && { OUT="cancelled"; rm -f "$f"; wait_clear; return 130; }
+    # no answer this time: unknown, asked again, unless the connection is gone (M-03)
+    if [ "${hrc:-1}" != 0 ] && wait_gone "$h"; then
+      WA_GONE_NODE=$h; OUT="the connection to $h broke while waiting for it to become active (the job cannot log in again)"; rm -f "$f"; wait_clear; return 3
     fi
-    # a cancel first (M01): a wait that also ran out ends as cancelled, not as a stall
-    [ "$CANCEL" = 1 ] && [ "$IN_ROLLBACK" = 0 ] && { OUT="cancelled"; rm -f "$f"; return 130; }
-    if [ $(( $(epoch) - since )) -ge "$idle" ]; then
-      OUT="not active: ${waiting[*]}; nothing changed for $idle s ($(one_line "$m" | cut -c1-200))"
-      [ "${hrc:-0}" = 0 ] || OUT+="; its last heartbeat status gave no usable answer (exit $hrc)"
-      rm -f "$f"; return 1
+    wait_boot "$h" "${waiting[@]}"
+    if [ ${#WA_WATCH[@]} -gt 0 ]; then
+      cancel_now && { OUT="cancelled"; rm -f "$f"; wait_clear; return 130; }
+      wa_check_watch || { m=$?; rm -f "$f"; wait_clear; [ $m = 3 ] && return 3; return 2; }; sleep 1
+    else sleep 3
     fi
-    if [ $(( $(epoch) - began )) -ge "$cap" ]; then
-      OUT="not active: ${waiting[*]}; still not active after $cap s in all, while its state kept changing ($(one_line "$m" | cut -c1-200))"
-      rm -f "$f"; return 1
-    fi
-    if [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rm -f "$f"; return 2; }; sleep 1; else sleep 3; fi
   done
 }
 
-# fr_wait_master <idle> <old master> <db,db> [<node started with it>...]: the one wait of every full start (the full
-# restart of node adding and of the settings apply, and its undo group_start). The old master starts first; nodes
-# started with it (the new nodes: the old master waits in to-be-active for the log copies of nodes it has none of)
-# are watched while it is not active. 0: active. 1: it did not become active, or a node started with it became master
-# or to-be-master: every node started with it is stopped (heartbeat and cub_master), so none of them takes the
-# master over unwatched later (a restored node may lag); the old master is left as it is for the diagnosis. OUT says
-# what happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
+# fr_wait_master <old master> <db,db> [<node started with it>...]: the one wait of every full start (the full
+# restart of node adding and of the group restart, and its undo group_start), without a time limit (D21). The old
+# master starts first; nodes started with it (the new nodes: the old master waits in to-be-active for the log copies
+# of nodes it has none of) are watched while it is not active. 0: active. 2: a node started with it became master or
+# to-be-master (B-04); 3: the job's connection to the old master or to a watched node is gone (M-03; FR_GONE_NODE,
+# also when a takeover was seen at the same time: the gone connection comes first): every node started with it (and
+# a node that took the master over) is stopped (heartbeat and cub_master), so none of them takes the master over
+# unwatched later (a restored node may lag); the old master is left as it is for the diagnosis (rc 3 in a run: its
+# heartbeat start not read yet is ended when the job stops, bg_pending_kill). OUT says what
+# happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
 # FR_ALSO_WATCH: the other nodes of the group, stopped now (U12): watched as well while the old master is not active;
 # one that became master or to-be-master on its own (a reboot: cubrid service start) is stopped with the others
 FR_ALSO_WATCH=() FR_MASTER_BGTAG=""   # FR_MASTER_BGTAG: the tag of the old master's background heartbeat start
+# rc 3: FR_GONE_NODE, the node whose connection is gone; FR_GONE_TAG, the tag of its background heartbeat start (none:
+# a stopped node of the group, only watched; fr_gone_flags gives the caller the flags of that lost connection)
+FR_GONE_NODE="" FR_GONE_TAG=""
+fr_gone_flags() {
+  if [ -n "$FR_GONE_TAG" ]; then gone_flags "$FR_GONE_NODE" ha_start_bg; LAST_ARGS=$FR_GONE_TAG
+  else gone_flags "$FR_GONE_NODE" watch
+  fi
+}
+declare -A FR_BGTAG=()   # host -> the tag of its background heartbeat start in this full start (a cancel ends them)
 fr_wait_master() {
-  local idle=$1 mh=$2 dbs=() rc c stopped="" note
-  IFS=, read -ra dbs <<< "$3"
-  shift 3
+  local mh=$1 dbs=() rc c stopped="" note
+  IFS=, read -ra dbs <<< "$2"
+  shift 2
   WA_WATCH=("$@" "${FR_ALSO_WATCH[@]}") WA_WATCH_ALL=("$@")
-  FR_ALSO_WATCH=()
-  wait_active "$mh" "$idle" "${dbs[@]}"; rc=$?
+  FR_ALSO_WATCH=() FR_GONE_NODE="" FR_GONE_TAG=""
+  wait_active "$mh" "${dbs[@]}"; rc=$?
   # active: the nodes started with it are looked at once more (it can be demoted right after; until the other
   # existing nodes start, the nodes started with it are the only other candidates). This narrows the gap, it does
   # not close it: a demotion after this look is an ordinary failover
   local when="while $mh (the old master) was not active"
-  if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then wa_check_watch || { rc=2; when="right after $mh (the old master) was seen active"; }; fi
+  if [ $rc = 0 ] && [ ${#WA_WATCH[@]} -gt 0 ]; then
+    wa_check_watch; case $? in 1) rc=2 ;; 3) rc=3 ;; esac
+    [ $rc = 0 ] || when="right after $mh (the old master) was seen active"
+  fi
+  # a takeover seen while the connection to the old master or to a watched node is gone: the gone connection comes
+  # first (connection_lost; that node can be neither watched nor stopped, and the rollback must log in there again)
+  if [ $rc = 2 ]; then
+    for c in "$mh" "${WA_WATCH[@]}"; do wait_gone "$c" && { rc=3; WA_GONE_NODE=$c; break; }; done
+  fi
   WA_WATCH=()
   [ $rc = 0 ] && { FR_MASTER_BGTAG=""; return 0; }
   if [ $rc = 130 ]; then
-    # cancelled while waiting (M01): the nodes started with it are stopped as well, so none of them runs unwatched
+    # cancelled while waiting (M01, D21): the background heartbeat starts end (the old master's and those of the nodes
+    # started with it; what they left booting is in left_starting), the nodes started with it are stopped as well, so
+    # none of them runs unwatched
+    for c in "$mh" "$@"; do [ -n "${FR_BGTAG[$c]:-}" ] && start_kill "$c" "hb.${FR_BGTAG[$c]}" "${dbs[@]}"; done
+    FR_BGTAG=() FR_MASTER_BGTAG=""
+    local unstopped=""
     for c in "$@"; do
-      on_node "$c" 600 0 ha_stop && stopped+="${stopped:+ }$c" || log "cancelled wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"
+      if on_node "$c" 600 0 ha_stop; then stopped+="${stopped:+ }$c"
+      else
+        log "cancelled wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
+        # no answer: the stop may still run there; a rollback checks that node first (lost_nodes)
+        if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
+          lost_add "$c" "$c ha_stop"
+        fi
+      fi
     done
-    JOB[stalled_stopped_nodes]=$stopped; job_write
-    OUT="cancelled while $mh (the old master) was not active; the nodes started with it were stopped (${stopped:-none})"
+    JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write
+    OUT="cancelled while $mh (the old master) was not active; the nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}"
     return 130
   fi
   if [ $rc = 2 ]; then
     set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; c=$1; set -- "${WA_WATCH_ALL[@]}"
     [[ " $* " == *" $c "* ]] || set -- "$@" "$c"
-  else note="$mh (the old master) did not become active: $OUT"
+  else
+    # rc 3: the node whose connection is gone, and a node that took the master over at the same time (stopped too)
+    FR_GONE_NODE=${WA_GONE_NODE:-$mh} FR_GONE_TAG=${FR_BGTAG[${WA_GONE_NODE:-$mh}]:-}
+    [ "$FR_GONE_NODE" = "$mh" ] && [ -z "$FR_GONE_TAG" ] && FR_GONE_TAG=$FR_MASTER_BGTAG
+    if [ "$FR_GONE_NODE" = "$mh" ]; then note="the connection to $mh (the old master) broke while waiting for it to become active (the job cannot log in again)"
+    else note="the connection to $FR_GONE_NODE broke $when (it was watched so that it would not take the master over unseen; the job cannot log in again)"
+    fi
+    set -- "${WA_WATCH_ALL[@]}"
+    if [ -n "$WA_TAKEOVER" ]; then
+      read -r c _ <<< "$WA_TAKEOVER"; note+="; $(set -- $WA_TAKEOVER; printf '%s became %s at %s %s' "$1" "$2" "$3" "$4") as well"
+      [[ " $* " == *" $c "* ]] || set -- "$@" "$c"
+    fi
   fi
   local unstopped=""
   for c in "$@"; do
+    # the node whose connection is gone cannot be stopped (lost_nodes: the rollback checks it first)
+    if [ $rc = 3 ] && [ "$c" = "$FR_GONE_NODE" ]; then unstopped+="${unstopped:+ }$c"; continue; fi
     if on_node "$c" 600 0 ha_stop; then stopped+="${stopped:+ }$c"
-    else note+="; $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
+    else
+      note+="; $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
+      # no answer: the stop may still run there; a rollback checks that node first (as after a cancel)
+      { [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; } && { lost_add "$c" "$c ha_stop"; job_write; }
     fi
   done
-  # M06: why the old master did not get there, from its own heartbeat start (its output and exit status)
-  if [ -n "${FR_MASTER_BGTAG:-}" ]; then
-    on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
+  # M06: why the old master did not get there, from its own heartbeat start (its output and exit status); not on a
+  # connection that is gone (rc 3)
+  if [ $rc = 2 ] && [ -n "${FR_MASTER_BGTAG:-}" ]; then
+    if [ "${FR_MASTER_HB_END_TAG:-}" = "$FR_MASTER_BGTAG" ]; then OUT=$FR_MASTER_HB_END   # read by full_master_server
+    else on_node "$mh" 30 0 ha_start_result "$FR_MASTER_BGTAG"
+    fi
     case $OUT in
       RUNNING*) note+="; cubrid heartbeat start on $mh still runs" ;;
       *"RC "*) note+="; cubrid heartbeat start on $mh ended with $(printf '%s\n' "$OUT" | sed -n 's/^RC //p' | tail -1): $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)" ;;
@@ -2239,22 +3995,50 @@ fr_wait_master() {
     esac
   fi
   FR_MASTER_BGTAG=""
-  # the nodes that may still run HA (their stop failed): a field of their own (row 254)
-  JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write
+  # the nodes that may still run HA (their stop failed): a field of their own (row 254); only for the stall
+  # (master_start_stalled), a gone connection (connection_lost) says them in its message
+  [ $rc = 2 ] && { JOB[stalled_takeover]=$WA_TAKEOVER JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write; }
   [ -n "$WA_TAKEOVER" ] && log "full start: $note: its HA was stopped"
-  OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started, and $mh is left as it is"
-  return 1
+  # rc 3 in a run (full_wait_master): the old master's heartbeat start that was not read yet (BG_PENDING) is ended
+  # when the job stops (bg_pending_kill says how): it is not "left as it is". The stall (2) and a rollback's
+  # group_start (no BG_PENDING) leave it
+  local left=", and $mh is left as it is"
+  [ $rc = 3 ] && [ -n "${BG_PENDING[$mh]:-}" ] && left=""
+  OUT="$note. The nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}, the others were not started$left"
+  return $rc
 }
 
-# bg_result <host> <tag>: the end of a background heartbeat start (waits for it up to 300 s)
+# bg_result <host> <tag>: the end of a background heartbeat start (ha_start_bg), waited for without a time limit
+# (D21: waiting_for ha_start, the boot of the job's databases there). A cancel ends it there (start_kill: RC 130,
+# CANCEL_KILLED=1); the connection gone ends the wait (wait_gone: RC 255, the flags of a lost connection)
 bg_result() {
-  local h=$1 tag=$2 end=$(( $(epoch) + 300 ))
+  local h=$1 tag=$2 out
+  wait_set ha_start "$h"
   while :; do
-    on_node "$h" 60 0 ha_start_result "$tag"; local rc=$RC
-    [ "$OUT" = RUNNING ] || return $rc
-    # M08: still running after 300 s: it may go on, like a command that did not answer (no_response: nothing is undone
-    # on top of it, the rollback checks it first)
-    [ "$(epoch)" -lt "$end" ] || { OUT="cubrid heartbeat start still runs after 300 s"; TIMED_OUT=1 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag; return 1; }
+    if cancel_now; then
+      start_kill "$h" "hb.$tag" "${D[@]}"
+      wait_clear; OUT="cancelled while cubrid heartbeat start ran on $h"; RC=130; CANCEL_KILLED=1; LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
+      return 130
+    fi
+    # its end read already by full_master_server (the node removes it once read): that one
+    if [ "${FR_MASTER_HB_END_TAG:-}" = "$tag" ]; then out=$FR_MASTER_HB_END
+    else on_node "$h" 60 0 ha_start_result "$tag"; out=$OUT
+    fi
+    if [ "$out" = RUNNING ]; then wait_boot "$h" "${D[@]}"; sleep 2; continue; fi
+    if printf '%s\n' "$out" | grep -q '^RC [0-9]*$'; then
+      wait_clear; [ "${BG_PENDING[$h]:-}" = "$tag" ] && unset "BG_PENDING[$h]"
+      RC=$(printf '%s\n' "$out" | sed -n 's/^RC \([0-9]*\)$/\1/p' | tail -1); OUT=$out
+      LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
+      return "${RC:-1}"
+    fi
+    if [ "$out" = NOT_STARTED ]; then
+      [ "${BG_PENDING[$h]:-}" = "$tag" ] && unset "BG_PENDING[$h]"
+      wait_clear; OUT="the end of cubrid heartbeat start on $h cannot be read: its files there are gone"; RC=1; return 1
+    fi
+    if wait_gone "$h"; then
+      wait_clear; gone_flags "$h" ha_start_bg; LAST_ARGS=$tag; OUT="the connection to $h broke while cubrid heartbeat start ran there (the job cannot log in again)"; RC=255
+      return 255
+    fi
     sleep 2
   done
 }
@@ -2262,8 +4046,8 @@ bg_result() {
 st_full_stop() {   # <no> <host>
   local no=$1 h=$2
   if [ -z "${JOB[full_down_at]:-}" ]; then
-    # apply mode edits no file: the undo of its full restart starts the group again from the old master
-    [ "$MODE" = apply ] && undo_add "$no" "$MASTER_HOST" group_start "$IDLE_SEC" "$(join_by , "${D[@]}")" $(fr_specs)
+    # a restart edits no file: the undo of its full restart starts the group again from the old master
+    [ "$MODE" = restart ] && undo_add "$no" "$MASTER_HOST" group_start "$(join_by , "${D[@]}")" $(fr_specs)
     JOB[full_down_at]=$(epoch); job_write
     log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
@@ -2293,6 +4077,18 @@ fr_recheck_down() {
   return 0
 }
 
+# bg_not_started <host>: its background heartbeat start was refused with an answer, or not sent (no connection, the
+# undo log not written): not started, out of BG_PENDING (a stop does not end or report it). Without an answer to a
+# call that was sent it may have started: kept (1)
+bg_not_started() {
+  { [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ]; }; } && return 1
+  unset "BG_PENDING[$1]"
+}
+# ms_not_started <old master>: as bg_not_started; not started: the group is down there as well (master_start_at cleared)
+ms_not_started() {
+  bg_not_started "$1" || return 0
+  JOB[master_start_at]=""; job_write
+}
 st_full_start_master() {   # <no>
   local h specs=()
   for h in $(existing_order) "${NEW_HOST[@]}"; do
@@ -2300,25 +4096,68 @@ st_full_start_master() {   # <no>
     if fr_existing "$h"; then specs+=("$(fr_spec "$h")"); else specs+=("$h////"); fi
   done
   fr_recheck_down "$MASTER_HOST" "${specs[@]}" || return 1
-  on_node "$MASTER_HOST" 60 0 ha_start_bg "$TAG.$1" || { fail command_failed "$MASTER_HOST: cubrid heartbeat start could not be started: $(one_line "$OUT")"; return 1; }
+  # from here the old master may run HA (with the job's settings) while the group is still down (group_down_note)
+  JOB[master_start_at]=$(epoch); job_write
+  BG_PENDING[$MASTER_HOST]="$TAG.$1"
+  on_node "$MASTER_HOST" 60 0 ha_start_bg "$TAG.$1" || { ms_not_started "$MASTER_HOST"; fail command_failed "$MASTER_HOST: cubrid heartbeat start could not be started: $(one_line "$OUT")"; return 1; }
 }
 
 # full_master_server <no>: the old master's servers run again (to-be-active is enough: they take connections), so
 # the new nodes' first log copy finds a server that has read the new names
-st_full_master_server() {   # <no>
-  local db end=$(( $(epoch) + 300 )) missing
+st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_server, the boot of the databases there)
+  local db missing i tag=""
+  # the old master's background heartbeat start (full_start_master): its end is read while its servers are missing, and
+  # a cancel ends it there
+  for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_master ] && tag="$TAG.$((i + 1))"; done
+  wait_set master_server "$MASTER_HOST"
   while :; do
     missing=""
     if on_node "$MASTER_HOST" 60 0 server_pids "${D[@]}"; then
       for db in "${D[@]}"; do
         printf '%s\n' "$OUT" | awk -v d="$db" '$1 == d && $2 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' || missing+=" $db"
       done
-      [ -z "$missing" ] && { log "full restart: the servers of ${D[*]} run on $MASTER_HOST"; return 0; }
-    else
-      missing=" (no answer: $(call_why))"
+      [ -z "$missing" ] && { wait_clear; log "full restart: the servers of ${D[*]} run on $MASTER_HOST"; return 0; }
+    elif wait_gone "$MASTER_HOST"; then
+      wait_clear; gone_flags "$MASTER_HOST" ha_start_bg
+      fail connection_lost "$MASTER_HOST: the connection broke while waiting for its servers to start (the job cannot log in again)"; return 1
     fi
-    [ "$CANCEL" = 1 ] && { fail cancelled cancelled; return 1; }
-    [ "$(epoch)" -lt "$end" ] || { fail command_failed "$MASTER_HOST: the servers did not start in 300 s after heartbeat start:$missing"; return 1; }
+    if cancel_now; then
+      local how=""
+      if [ -n "$tag" ]; then
+        start_kill "$MASTER_HOST" "hb.$tag" "${D[@]}"
+        how=" (its cubrid heartbeat start was ended)"; [ "$KILL_FAILED" = 1 ] && how=" (its cubrid heartbeat start could not be ended: it may still run there)"
+      fi
+      wait_clear; fail cancelled "cancelled while waiting for the servers of ${D[*]} on $MASTER_HOST$how"; return 1
+    fi
+    # the heartbeat start ended with an error and the servers do not run: it failed (no wait for a start that is over)
+    # (ha_start_result answers with a failure when the start failed, and its end is read once: its files go then)
+    if [ -n "$tag" ] && [ -n "$missing" ]; then
+      on_node "$MASTER_HOST" 60 0 ha_start_result "$tag"
+      if printf '%s\n' "$OUT" | grep -q '^RC [0-9]*$'; then
+        [ "${BG_PENDING[$MASTER_HOST]:-}" = "$tag" ] && unset "BG_PENDING[$MASTER_HOST]"
+        local hrc
+        hrc=$(printf '%s\n' "$OUT" | sed -n 's/^RC \([0-9]*\)$/\1/p' | tail -1)
+        # the servers may have started between the look above and this end: looked at once more
+        local end=$OUT
+        if [ "$hrc" != 0 ] && on_node "$MASTER_HOST" 60 0 server_pids "${D[@]}"; then
+          missing=""
+          for db in "${D[@]}"; do
+            printf '%s\n' "$OUT" | awk -v d="$db" '$1 == d && $2 ~ /^[0-9]+$/ { f = 1 } END { exit !f }' || missing+=" $db"
+          done
+          [ -z "$missing" ] && { FR_MASTER_HB_END=$end FR_MASTER_HB_END_TAG=$tag; wait_clear; log "full restart: the servers of ${D[*]} run on $MASTER_HOST (its cubrid heartbeat start ended with $hrc)"; return 0; }
+        fi
+        OUT=$end
+        if [ "$hrc" != 0 ]; then
+          wait_clear
+          fail command_failed "$MASTER_HOST: cubrid heartbeat start ended with $hrc and the servers of${missing} do not run: $(printf '%s\n' "$OUT" | grep -v '^RC ' | grep -v '^[[:space:]]*$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
+          return 1
+        fi
+        # it ended well: kept for the stall note of full_wait_master (M06), the files are gone
+        FR_MASTER_HB_END=$OUT FR_MASTER_HB_END_TAG=$tag; tag=""
+      elif [ "$OUT" = NOT_STARTED ]; then [ "${BG_PENDING[$MASTER_HOST]:-}" = "$tag" ] && unset "BG_PENDING[$MASTER_HOST]"; tag=""
+      fi
+    fi
+    wait_boot "$MASTER_HOST" ${missing:-"${D[@]}"}
     sleep 3
   done
 }
@@ -2328,10 +4167,15 @@ st_full_wait_master() {
   # the nodes started with the old master (full_start_new steps)
   for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_new ] && with+=("${S_NODE[$i]}"); done
   for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_master ] && FR_MASTER_BGTAG="$TAG.$((i + 1))"; done
+  FR_BGTAG=([$MASTER_HOST]=$FR_MASTER_BGTAG)
+  for i in "${!S_ID[@]}"; do [ "${S_ID[$i]}" = full_start_new ] && FR_BGTAG[${S_NODE[$i]}]="$TAG.$((i + 1))"; done
   # the existing nodes, still stopped, are watched too (U12)
   FR_ALSO_WATCH=(); for i in $(existing_order); do [ "$i" = "$MASTER_HOST" ] || FR_ALSO_WATCH+=("$i"); done
-  fr_wait_master "$IDLE_SEC" "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
+  fr_wait_master "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
   [ $rc = 130 ] && { fail cancelled "$OUT"; return 1; }
+  # M-03: the connection to the old master or to a watched node is gone: connection_lost (a heartbeat start may still
+  # run there; a stopped node of the group cannot be looked at): the rollback is blocked until the passwords come again
+  [ $rc = 3 ] && { fr_gone_flags; fail connection_lost "$OUT"; return 1; }
   if [ $rc != 0 ]; then
     fail master_start_stalled "$OUT"
     return 1
@@ -2341,7 +4185,7 @@ st_full_wait_master() {
 }
 
 st_full_start_existing() {   # <no> <host>: the old master is active
-  on_node "$2" 600 0 ha_start || { fail command_failed "$2: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+  start_cmd "$2" "$(join_by , "${D[@]}")" ha_start || { fail command_failed "$2: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
 }
 
 st_full_rest() {   # <no> <host>: the end of a background start, then what ran besides HA
@@ -2349,16 +4193,38 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
   for i in "${!S_ID[@]}"; do
     case ${S_ID[$i]} in full_start_master|full_start_new) ;; *) continue ;; esac
     [ "${S_NODE[$i]}" = "$h" ] || continue
-    bg_result "$h" "$TAG.$((i + 1))" || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
+    bg_result "$h" "$TAG.$((i + 1))" && continue
+    # the old master became active (full_wait_master): a start that ended with an error, or whose end cannot be read any
+    # more, is taken as started (node adding and the group restart alike) when every database of the job is still
+    # active there now: a heartbeat start that fails after its servers came up stops the HA processes again
+    # (us_hb_deactivate), so the active seen before its end is not enough. An end that full_master_server read was
+    # over before that active. Not a cancel (130) or a lost connection (255)
+    if [ "$h" = "$MASTER_HOST" ] && [ "$RC" != 130 ] && [ "$RC" != 255 ]; then
+      local hbend db notact=""
+      hbend=$(one_line "$OUT" | tail -c 300)
+      if [ "${FR_MASTER_HB_END_TAG:-}" != "$TAG.$((i + 1))" ]; then
+        if on_node "$h" 120 0 mode "${D[@]}"; then
+          for db in "${D[@]}"; do mode_is "$OUT" "$db" active || notact+=" $db"; done
+        else notact=" (its state could not be read: $(call_why))"
+        fi
+      fi
+      if [ -z "$notact" ]; then
+        log "$h: its cubrid heartbeat start ended with an error, but it is active: taken as started ($hbend)"
+        JOB[run_warnings]+="${JOB[run_warnings]:+; }$h: its cubrid heartbeat start ended with an error ($hbend), but its databases are active: taken as started"
+        job_write; continue
+      fi
+      fail command_failed "$h: cubrid heartbeat start failed ($hbend), and $h is not active any more:$notact"; return 1
+    fi
+    { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   done
   if fr_existing "$h"; then
-    on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
+    start_cmd "$h" "$(join_by , ${FR_OTHERS[$h]})" up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
       || { fail command_failed "$h: starting what ran before (broker, gateway, other databases; the manager when gone) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
   else
     others=${N_OTHERS_UP[$h]}
     [ -n "${others// /}" ] || return 0
     undo_add "$no" "$h" server_stop $others
-    on_node "$h" 600 0 up_rest 0 0 0 $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
+    start_cmd "$h" "$(join_by , $others)" up_rest 0 0 0 $others || { fail command_failed "$h: cubrid server start $others (without HA) failed: $(one_line "$OUT")"; return 1; }
   fi
 }
 
@@ -2414,11 +4280,11 @@ ha_before_note() {
 }
 ha_before_of() { awk -F'\t' -v h="$1" '$1 == h { s = $2; n = $3 } END { if (s != "") print s "\t" n }' "$JOB_DIR/ha_before" 2>/dev/null; }
 # rb_touched <host>: the job stopped or restarted HA processes of that node (an undo line that starts them again:
-# ha_stop, node_up, master_start there, or the group start after a full restart stopped the group). repl stop of a
+# ha_stop, master_start there, or the group start after a full restart stopped the group). repl stop of a
 # new node's copy, reload and file undos stop no HA process of the node
 rb_touched() {
   [ -n "${JOB[full_down_at]:-}" ] && return 0
-  awk -F'\t' -v h="$1" '$1 == "U" && $4 == h && ($5 == "ha_stop" || $5 == "node_up" || $5 == "master_start") { f = 1 } END { exit !f }' "$UNDO"
+  awk -F'\t' -v h="$1" '$1 == "U" && $4 == h && ($5 == "ha_stop" || $5 == "master_start") { f = 1 } END { exit !f }' "$UNDO"
 }
 
 # rb_check_ha: after a rollback, the nodes that ran HA before run it again (up to 60 s each to register); RB_NOTE.
@@ -2467,18 +4333,18 @@ rb_check_ha() {
   return 1
 }
 
-# undo: group_start <idle> <db,db> <spec>... (spec host/broker/manager/gateway/db,db; the old master first). Runs after
+# undo: group_start <db,db> <spec>... (spec host/broker/manager/gateway/db,db; the old master first). Runs after
 # every file is back (the undo log runs backwards). Every node that still runs HA stops first (replicas, slaves, the
 # old master last; the same stop as the full restart, the manager keeps running): a running cub_master keeps the names and the log
 # copies it started with, and a reload does not drop them. Then the old master starts first (with the next node
 # right after it, as it may wait for one); when it does not become active nothing more is started.
 # M02: the node and command a group_start (rollback) failed on; the undo line itself is the old master's
 GS_FAIL_NODE="" GS_FAIL_CMD=""
-gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD="${LAST_ACTION#* } ${LAST_ARGS}"; }
+gs_failed() { GS_FAIL_NODE=${1:-${LAST_ACTION%% *}} GS_FAIL_CMD=$(last_cmd); }
 group_start() {
-  local idle=$1 dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o
-  IFS=, read -ra dbs <<< "$2"
-  shift 2
+  local dbs=() specs=() s h mh bgtag="$TAG.0" i bgs=() b m g o rc
+  IFS=, read -ra dbs <<< "$1"
+  shift
   specs=()
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
   if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (remove this job's lock with force_unlock first, then start it by hand from the node that has the newest data)"; GS_FAIL_NODE=${1%%/*} GS_FAIL_CMD="group_start"; return 1; fi
@@ -2492,10 +4358,18 @@ group_start() {
   log "rollback: ${JOB[detail]}"
   for (( i=${#specs[@]}-1; i>=0; i-- )); do
     IFS=/ read -r h b m g o <<< "${specs[$i]}"
-    ha_surely_off "$h" && continue
-    on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
+    ha_surely_off "$h" || on_node "$h" 900 0 down ${o//,/ } || { gs_failed; return 1; }
+    # the old master stops last: once its stop is done (or it surely runs no HA) the group is stopped until it is
+    # active again (group_down, also when this rollback is cancelled, fails or is blocked before that)
+    [ "$i" = 0 ] && ! group_down && { JOB[rb_down_at]=$(epoch); job_write; }
+    # the old master is stopped again: its earlier HA start (the run's) no longer counts
+    [ "$i" = 0 ] && [ -n "${JOB[master_start_at]:-}" ] && { JOB[master_start_at]=""; job_write; }
   done
-  on_node "$mh" 60 0 ha_start_bg "$bgtag" || { gs_failed; return 1; }
+  # a cancel (D21) after the stops (the stop of a node is not cut short): the group stays stopped, nothing is started
+  cancel_now && { OUT="cancelled before the group started again"; GS_FAIL_NODE=$mh GS_FAIL_CMD="group_start"; return 1; }
+  # from here the old master may run HA again while the group is still down (group_down_note says it)
+  JOB[master_start_at]=$(epoch); job_write
+  on_node "$mh" 60 0 ha_start_bg "$bgtag" || { ms_not_started "$mh"; gs_failed; return 1; }
   bgs+=("$mh")
   for (( i=1; i<${#specs[@]}; i++ )); do
     h=${specs[$i]%%/*}
@@ -2505,397 +4379,71 @@ group_start() {
     break
   done
   FR_MASTER_BGTAG=$bgtag
+  FR_BGTAG=(); for h in "${bgs[@]}"; do FR_BGTAG[$h]=$bgtag; done
   FR_ALSO_WATCH=(); for s in "${specs[@]:1}"; do h=${s%%/*}; [[ " ${bgs[*]} " == *" $h "* ]] || FR_ALSO_WATCH+=("$h"); done
-  fr_wait_master "$idle" "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}" || { GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"; return 1; }
-  JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} )); job_write
+  fr_wait_master "$mh" "$(join_by , "${dbs[@]}")" "${bgs[@]:1}"; rc=$?
+  if [ $rc != 0 ]; then
+    GS_FAIL_NODE=$mh GS_FAIL_CMD="wait for active"
+    # M-03: the connection to the old master or to a watched node is gone: a heartbeat start may still run there, or
+    # that stopped node cannot be looked at (blocked, connection_gone)
+    [ $rc = 3 ] && { fr_gone_flags; GS_FAIL_NODE=$FR_GONE_NODE; }
+    return 1
+  fi
+  # the downtime of the run's full restart is kept; it is set here only when the group was down since the run
+  [ -n "${JOB[full_downtime_sec]:-}" ] || JOB[full_downtime_sec]=$(( $(epoch) - ${JOB[full_down_at]:-$(epoch)} ))
+  JOB[rb_down_at]=""; job_write
   for s in "${specs[@]}"; do
     h=${s%%/*}
+    cancel_now && { OUT="cancelled before $h started"; GS_FAIL_NODE=$h GS_FAIL_CMD="group_start"; return 1; }
     if [[ " ${bgs[*]} " == *" $h "* ]]; then bg_result "$h" "$bgtag" || { gs_failed; return 1; }
     else
-      ha_state "$h"; case $? in 1) on_node "$h" 600 0 ha_start || { gs_failed; return 1; } ;; 2) gs_failed "$h"; return 1 ;; esac
+      ha_state "$h"; case $? in 1) start_cmd "$h" "$(join_by , "${dbs[@]}")" ha_start || { gs_failed; return 1; } ;; 2) gs_failed "$h"; return 1 ;; esac
     fi
     IFS=/ read -r _ b m g o <<< "$s"
-    on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ } || { gs_failed; return 1; }
+    start_cmd "$h" "$o" up_rest "$b" "$m" "$g" ${o//,/ } || { gs_failed; return 1; }
   done
   return 0
 }
 
-# ------------------------------------------------ G: apply changed HA settings to a running group (--mode apply)
-
-# The files were changed (the manager's editor, or by hand); this mode finds what changed on each node and applies
-# it in two ways only (12-13): a changed slave or replica restarts alone (node restart: heartbeat, its databases and
-# broker, and cub_master, so every key of the node's files is read again), one node at a time, each checked for its
-# replication before the next; a changed master, or a key every node has to share, is the full restart (stop every
-# node, start from the old master). The judgement per key: HA_설정적용_판정근거.md (who reads what when).
-# Levels: 0 nothing to do, 2 node restart, 4 full restart, 9 refused.
-AP_CHANGES=()   # "host<TAB>file<TAB>key<TAB>running value<TAB>file value<TAB>detected_by<TAB>level<TAB>reason"
-declare -A AP_LEVEL=() AP_KEYS=() AP_FILEV=()
-AP_OVERALL=0 AP_REFUSE_MSG=""
-AP_NAMES=(none none node_restart node_restart full_restart)
-
-ap_judge() {   # ap_judge <file> <key> : "<level> <reason>"
-  local sec="" key=$2 db
-  if [[ $key == \[*\]\ * ]]; then sec=${key%%]*}; sec=${sec#[}; key=${key#*] }; fi
-  case $1 in
-    cubrid_hosts.conf) echo "2 each process reads cubrid_hosts.conf once, when it first looks up a name: the node restarts with cub_master"; return ;;
-    databases.txt) echo "0 read whenever a database is looked up: applies at the next connection"; return ;;
-  esac
-  if [ -n "$sec" ] && [ "$sec" != common ]; then
-    case $1:$sec in
-      cubrid.conf:service) echo "0 used by cubrid service start and stop only" ;;
-      cubrid.conf:standalone) echo "0 read by the utilities in standalone mode only" ;;
-      cubrid.conf:@*)
-        db=${sec#@}
-        if [ "$key" = ha_mode ]; then echo "9 turning HA on or off for a database is not applied by this task"
-        elif [[ " ${D[*]} " == *" $db "* ]]; then echo "2 the database server reads it when it starts"
-        else echo "0 $db is not an HA database: not applied by this task"
-        fi ;;
-      *) echo "2 a setting of section [$sec]: applied by restarting the node with cub_master" ;;
-    esac
-    return
-  fi
-  set -- "$1" "$(lc "$key")"
-  case $1 in
-    cubrid.conf)
-      case $2 in
-        use_user_hosts) echo "2 use_user_hosts is read when each process starts: the node restarts with cub_master" ;;
-        ha_mode) echo "9 turning HA on or off is not applied by this task" ;;
-        '*') echo "2 cubrid.conf changed after cub_master started and the changed keys are unknown: the node restarts with cub_master" ;;
-        *) echo "0 not an HA setting: not applied by this task" ;;
-      esac
-      return ;;
-  esac
-  # the names are the engine's PRM_NAME_* (system_parameter.c); a key not listed is judged as read by cub_master
-  case $2 in
-    ha_ping_hosts|ha_tcp_ping_hosts|ha_ping_timeout|ha_check_disk_failure_interval) echo "2 cub_master reads it when it starts: the node restarts" ;;
-    ha_node_list|ha_replica_list) echo "4 the order of the same nodes: every node has to use the same order" ;;
-    ha_copy_sync_mode|ha_apply_max_mem_size) echo "2 heartbeat start passes it to copylogdb and applylogdb" ;;
-    ha_copy_log_timeout|ha_delay_limit|ha_delay_limit_delta) echo "2 the database server reads it when it starts" ;;
-    ha_applylogdb_retry_error_list|ha_applylogdb_ignore_error_list|ha_applylogdb_log_wait_time_in_secs|\
-    ha_applylogdb_max_commit_interval_in_msecs|ha_applylogdb_max_commit_interval|ha_enable_sql_logging|\
-    ha_sql_log_max_size_in_mbytes|ha_sql_log_path|ha_sql_log_max_count|ha_replica_delay|ha_replica_time_bound|\
-    ha_repl_filter_type|ha_repl_filter_file|ha_copy_log_max_archives) echo "2 copylogdb or applylogdb reads it when it starts" ;;
-    ha_port_id) echo "4 cub_master binds the port when it starts and every node has to use the same one" ;;
-    ha_copy_log_base) echo "9 the applied positions are kept per log copy path: the copies would start again from nothing" ;;
-    ha_db_list) echo "9 putting a database into HA or taking it out is not applied by this task" ;;
-    '*') echo "2 cubrid_ha.conf changed after cub_master started and the changed keys are unknown: the node restarts with cub_master" ;;
-    *) echo "2 cub_master reads it when it starts: the node restarts with cub_master" ;;
-  esac
-}
-
-ap_add() {   # ap_add <host> <file> <key> <running> <file value> <detected_by> [<level> <reason>]
-  local lv why r a b c d e f g w
-  if [ $# -ge 8 ]; then lv=$7 why=$8; else r=$(ap_judge "$2" "$3"); lv=${r%% *} why=${r#* }; fi
-  # one line per host, file and key: the editor's comes first, a later look only fills the running value
-  local i
-  for i in "${!AP_CHANGES[@]}"; do
-    if [[ ${AP_CHANGES[$i]} == "$1"$'\t'"$2"$'\t'"$3"$'\t'* ]]; then
-      tsplit "${AP_CHANGES[$i]}"
-      [ -z "${TF[3]}" ] && [ -n "$4" ] && AP_CHANGES[$i]="${TF[0]}"$'\t'"${TF[1]}"$'\t'"${TF[2]}"$'\t'"$4"$'\t'"${TF[4]}"$'\t'"${TF[5]}"$'\t'"${TF[6]}"$'\t'"${TF[7]}"
-      return 0
-    fi
-  done
-  AP_CHANGES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$5"$'\t'"$6"$'\t'"$lv"$'\t'"$why")
-}
+# ------------------------------------------------ G: restart the running HA group (--mode restart)
+# Every node stops (heartbeat, databases, broker, gateway, cub_master; the manager keeps running) and starts again from
+# the old master, so each process reads its setting files again. No file is changed and no node is added. The undo
+# (group_start) stops the nodes that run HA (the old master last) and starts the group again from the old master.
 
 lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
-# words: the words of stdin on one line, single spaces (not xargs: findutils is not always installed)
-words() { awk '{ for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? " " : ""), $i }'; }
-# sorted_words: the same, sorted
-sorted_words() { tr -s ' \t' '\n\n' | grep -v '^$' | sort | words; }
-# tsplit <line>: its tab fields in TF (by hand: a tab IFS would merge empty fields)
 tsplit() { local l=$1; TF=(); while :; do TF+=("${l%%$'\t'*}"); [[ $l == *$'\t'* ]] || break; l=${l#*$'\t'}; done; }
-yesno() { case $(lc "$1") in y|yes|on|true|1) echo yes ;; n|no|off|false|0) echo no ;; *) lc "$1" ;; esac; }
-# num <value>: an integer as written in a file or printed by paramdump (spaces, a sign and leading zeros dropped)
-num() { local v=${1//[[:space:]]/}; v=${v#+}; [[ $v =~ ^[0-9]+$ ]] && echo $(( 10#$v )) || lc "$v"; }
-# the engine's defaults of the keys compared with the running values (system_parameter.c prm_Def, heartbeat.h):
-# a key missing from the file runs with these
-AP_DEFAULT_COPY_LOG_TIMEOUT=5 AP_DEFAULT_APPLY_MAX_MEM=500 AP_DEFAULT_USE_USER_HOSTS=no
 
-# ap_detect: every node's files against what its processes run on (A), plus the editor's keys (B)
-ap_detect() {
-  local h out f k v line host mode path mem db base want run fset rset i x pr st mt mk mstart
-  for s in "${CHANGED_ARG[@]}"; do
-    IFS=: read -r h f k <<< "$s"
-    [[ " $L ${EX_HOST[*]} " == *" $h "* ]] || { fail usage "--changed-key $s: $h is not a node of this HA group"; return 1; }
-  done
-  for h in $L "${EX_HOST[@]}"; do
-    on_node "$h" 180 0 apply_probe "${D[@]}" || { fail command_failed "$h: cannot read its settings and processes: $(one_line "$OUT" | cut -c1-200)"; return 1; }
-    # cub_master runs there but did not tell its running lists: a comparison with nothing would find false changes
-    if [[ $OUT == *PROBE_FAILED* ]]; then
-      fail command_failed "$h: cannot read what its cub_master runs with: $(one_line "$(printf '%s\n' "$OUT" | sed -n 's/^PROBE_FAILED //p')" | cut -c1-200)"; return 1
-    fi
-    out=$OUT
-    declare -A fv=()
-    while IFS= read -r line; do
-      case $line in "FILE_HA "*) x=${line#FILE_HA }; fv[${x%%=*}]=${x#*=} ;; esac
-    done <<< "$out"
-    AP_FILEV[$h]=$(for k in "${!fv[@]}"; do printf '%s=%s\n' "$k" "${fv[$k]}"; done)
-    # B: the editor's keys
-    for s in "${CHANGED_ARG[@]}"; do
-      IFS=: read -r x f k <<< "$s"
-      [ "$x" = "$h" ] || continue
-      v=""
-      case $f in cubrid_ha.conf) v=${fv[$(lc "$k")]:-} ;; cubrid.conf) [ "$k" = use_user_hosts ] && v=$(kv "$out" FILE_UUH); [ "$k" = ha_mode ] && v=$(kv "$out" FILE_HAMODE) ;; esac
-      ap_add "$h" "$f" "${k:-*}" "" "$v" editor
-    done
-    # A: the node lists of the running cub_master (members and order)
-    fset=" "; for x in $(list_hosts "${fv[ha_node_list]:-}") $(list_hosts "${fv[ha_replica_list]:-}"); do fset+="$x "; done
-    rset=" "; run=""
-    while read -r _ x pr st; do [ -n "$x" ] && { rset+="$x "; run+="$pr $x"$'\n'; }; done < <(printf '%s\n' "$out" | grep '^RUN_NODE ')
-    if [ "$rset" != " " ]; then
-      local miss="" extra=""
-      for x in $fset; do [[ $rset == *" $x "* ]] || miss+="$x "; done
-      for x in $rset; do [[ $fset == *" $x "* ]] || extra+="$x "; done
-      if [ -n "$miss$extra" ]; then
-        ap_add "$h" cubrid_ha.conf ha_node_list "$(printf '%s' "$rset" | words | tr ' ' ':')" "${fv[ha_node_list]:-}" process 9 \
-          "nodes added (${miss:-none}) or removed (${extra:-none}): use the node adding work, or remove the node by hand"
-      else
-        want=$(list_hosts "${fv[ha_node_list]:-}" | words)
-        x=$(printf '%s' "$run" | sort -n | awk '{ print $2 }' | words)
-        # the slaves' order of priority (the replicas come after them in the running list)
-        [ "${x:0:${#want}}" = "$want" ] || ap_add "$h" cubrid_ha.conf ha_node_list "$x" "${fv[ha_node_list]:-}" process
-      fi
-    fi
-    # the ICMP ping hosts (the running TCP list is not read: ha_tcp_ping_hosts comes from the editor or the file time)
-    rset=$(printf '%s\n' "$out" | sed -n 's/^RUN_PING //p' | sorted_words)
-    fset=$(printf '%s' "${fv[ha_ping_hosts]:-}" | tr ':,' '  ' | sorted_words)
-    if [ "$(kv "$out" MASTER_START)" != 0 ] && [ "$rset" != "$fset" ] && ! { [ -z "$fset" ] && [[ $out == *RUN_TCP_PING_LISTED* ]]; }; then
-      ap_add "$h" cubrid_ha.conf ha_ping_hosts "$rset" "${fv[ha_ping_hosts]:-}" process
-    fi
-    # the replication processes' command lines: the log copy folder, the copy mode, the applier's memory
-    base=${fv[ha_copy_log_base]:-${N_CUBDB[$h]:-$CUBRID_DATABASES}}; base=${base%/}
-    local nl=($(list_hosts "${fv[ha_node_list]:-}")) sm=() replica=0
-    [[ " $(list_hosts "${fv[ha_replica_list]:-}") " == *" $h "* ]] && replica=1
-    IFS=': ,' read -ra sm <<< "${fv[ha_copy_sync_mode]:-}"
-    while read -r _ db host mode path; do
-      [ -n "$db" ] || continue
-      [ "${path%/*}" = "$base" ] || ap_add "$h" cubrid_ha.conf ha_copy_log_base "${path%/*}" "${fv[ha_copy_log_base]:-}" process
-      want=sync
-      if [ "$replica" = 1 ]; then want=async
-      elif [ ${#sm[@]} -gt 0 ]; then
-        for i in "${!nl[@]}"; do [ "${nl[$i]}" = "$host" ] && want=$(lc "${sm[$i]:-}"); done
-      fi
-      [ -z "$want" ] || [ "$(lc "$mode")" = "$want" ] || ap_add "$h" cubrid_ha.conf ha_copy_sync_mode "$host:$mode" "${fv[ha_copy_sync_mode]:-}" process
-    done < <(printf '%s\n' "$out" | grep '^RUN_COPY ')
-    # a key missing from the file runs with the engine's default: compared as that, values normalized
-    while read -r _ db path mem; do
-      [ -n "$mem" ] || continue
-      [ "$(num "$mem")" = "$(num "${fv[ha_apply_max_mem_size]:-$AP_DEFAULT_APPLY_MAX_MEM}")" ] \
-        || ap_add "$h" cubrid_ha.conf ha_apply_max_mem_size "$mem" "${fv[ha_apply_max_mem_size]:-}" process
-    done < <(printf '%s\n' "$out" | grep '^RUN_APPLY ')
-    # the running servers' values
-    while read -r _ db x; do
-      k=${x%%=*} v=${x#*=}
-      if [ "$k" = ha_copy_log_timeout ] && [ "$(num "$v")" != "$(num "${fv[ha_copy_log_timeout]:-$AP_DEFAULT_COPY_LOG_TIMEOUT}")" ]; then
-        ap_add "$h" cubrid_ha.conf ha_copy_log_timeout "$v" "${fv[ha_copy_log_timeout]:-}" process
-      fi
-      x=$(kv "$out" FILE_UUH)
-      if [ "$k" = use_user_hosts ] && [ "$(yesno "$v")" != "$(yesno "${x:-$AP_DEFAULT_USE_USER_HOSTS}")" ]; then
-        ap_add "$h" cubrid.conf use_user_hosts "$v" "$x" process
-      fi
-    done < <(printf '%s\n' "$out" | grep '^RUN_SRV ')
-    # the keys that differ from the copy kept by the last apply or node adding job (apply_mark on the node)
-    while IFS= read -r line; do
-      tsplit "$line"
-      k=${TF[3]}; [ "${TF[2]}" = common ] || k="[${TF[2]}] $k"
-      ap_add "$h" "${TF[1]}" "$k" "${TF[4]}" "${TF[5]}" saved_copy
-    done < <(printf '%s\n' "$out" | grep $'^SAVED_KEY\t')
-    # no copy yet (no apply or node adding job since): a file changed after cub_master started (and after the last
-    # mark), with no key found above or given
-    mstart=$(kv "$out" MASTER_START)
-    for f in cubrid_ha.conf cubrid.conf cubrid_hosts.conf; do
-      grep -qx "SAVED_NONE $f" <<< "$out" || continue
-      mt=$(printf '%s\n' "$out" | awk -v f="$f" '$1 == "MTIME" && $2 == f { print $3 }')
-      mk=$(printf '%s\n' "$out" | awk -v f="$f" '$1 == "MARK" && $2 == f { print $3 }')
-      [ "${mstart:-0}" != 0 ] && [ "${mt:-0}" -gt "$mstart" ] && [ "$mt" != "$mk" ] || continue
-      x=0
-      for i in "${!AP_CHANGES[@]}"; do [[ ${AP_CHANGES[$i]} == "$h"$'\t'"$f"$'\t'* ]] && x=1; done
-      [ $x = 1 ] && continue
-      ap_add "$h" "$f" '*' "" "" start_time
-    done
-    unset fv
-  done
-  # the level of each node, then of the group
-  local e lv
-  for h in $L "${EX_HOST[@]}"; do AP_LEVEL[$h]=0; AP_KEYS[$h]=""; done
-  # disabled: apply always does a full restart (12-14). The judgment per key (ap_judge) still gives each change its
-  # reason and the refusals; a change that one node's restart would apply (level 2) is applied by the full restart
-  # (level 4) like the others. To bring the node restart back, drop this rewrite and uncomment the marked blocks
-  local ai
-  for ai in "${!AP_CHANGES[@]}"; do
-    tsplit "${AP_CHANGES[$ai]}"
-    if [ "${TF[6]}" = 2 ] || [ "${TF[6]}" = 3 ]; then
-      TF[6]=4; AP_CHANGES[$ai]=$(IFS=$'\t'; printf '%s' "${TF[*]}")
-    fi
-  done
-  for e in "${AP_CHANGES[@]}"; do
-    tsplit "$e"; h=${TF[0]} f=${TF[1]} k=${TF[2]} lv=${TF[6]}
-    [ "$lv" -gt "${AP_LEVEL[$h]}" ] && AP_LEVEL[$h]=$lv
-    [ "$lv" -gt 0 ] && AP_KEYS[$h]+="${AP_KEYS[$h]:+ }$k"
-    [ "$lv" = 9 ] && AP_REFUSE_MSG+="${AP_REFUSE_MSG:+; }$h $f $k: ${TF[7]}"
-    # kept in seconds, but a number without a unit is read as milliseconds (util_time_string_to_msec, rounded up
-    # to a second): ha_check_disk_failure_interval=300 runs as 1 s, then as ha_copy_log_timeout + 10 s at least
-    case $(lc "${k##* }") in ha_check_disk_failure_interval|ha_replica_delay|ha_delay_limit|ha_delay_limit_delta)
-      if [[ ${TF[4]// /} =~ ^[0-9]+$ ]]; then
-        x="$h: ${k##* }=${TF[4]// /} has no unit, so CUBRID reads it as milliseconds (${TF[4]// /} ms, rounded up to a second); write ${TF[4]// /}s for seconds"
-        [ "$(lc "${k##* }")" = ha_check_disk_failure_interval ] && x+=" (a value below ha_copy_log_timeout + 10 s runs as ha_copy_log_timeout + 10 s)"
-        [[ " ${WARN[*]} " == *"$x"* ]] || WARN+=("$x")
-      fi ;;
-    esac
-  done
-  AP_OVERALL=0
-  for h in $L "${EX_HOST[@]}"; do
-    # disabled: apply always does a full restart (the master's own restart was the full restart already)
-    # [ "$h" = "$MASTER_HOST" ] && [ "${AP_LEVEL[$h]}" = 2 ] && AP_LEVEL[$h]=4
-    [ "${AP_LEVEL[$h]}" -gt "$AP_OVERALL" ] && AP_OVERALL=${AP_LEVEL[$h]}
-  done
-  # a change anywhere restarts the whole group: every node gets the full restart's level (the plan lists them all)
-  if [ "$AP_OVERALL" = 4 ]; then for h in $L "${EX_HOST[@]}"; do [ "${AP_LEVEL[$h]}" = 9 ] || AP_LEVEL[$h]=4; done; fi
-  [ "$AP_OVERALL" = 4 ] && [ "$RESTART_LATER" = 0 ] && FULL_RESTART=1
-  fr_collect
-  return 0
-}
-
-ap_build_steps() {
+restart_build_steps() {
   local h
-  [ "$AP_OVERALL" = 9 ] && return 0
-  if [ "$FULL_RESTART" = 1 ]; then
-    for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, the databases, broker and cub_master" "$h" ""; done
-    step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
-    step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
-    for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the node" "$h" ""; done
-    for h in $(existing_order); do step_add S18 full_rest "Full restart: start the broker and other databases that ran before" "$h" ""; done
-  elif [ "$AP_OVERALL" -ge 2 ]; then
-    # (a full restart without restart_later is the branch above)
-    # disabled: apply always does a full restart (the node restart, one node at a time, below)
-    # if [ "$RESTART_LATER" = 0 ]; then
-    #   # one node at a time: the next one restarts only after this one copies and applies the master's log again
-    #   for h in $(existing_order); do
-    #     [ "${AP_LEVEL[$h]}" = 2 ] || continue
-    #     step_add A2 apply_node_restart "Restart the node (HA, its databases and broker, cub_master)" "$h" ""
-    #     step_add S19 verify "Check the node's replication from the master" "$h" ""
-    #   done
-    # else
-    step_add A4 apply_pending "Record the nodes that still need a restart" "" ""
-    # fi
-  fi
-  if [ "$RESTART_LATER" = 0 ] || [ "$AP_OVERALL" = 0 ]; then
-    if [ "$FULL_RESTART" = 1 ]; then
-      step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
-      for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
-    fi
-    # the copies of the files follow them (also when nothing needed a restart)
-    [ ${#AP_CHANGES[@]} -gt 0 ] && for h in $(existing_order); do step_add A5 apply_mark "Remember the applied settings" "$h" ""; done
-  fi
+  for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, the databases, broker and cub_master" "$h" ""; done
+  step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
+  step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
+  for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the node" "$h" ""; done
+  for h in $(existing_order); do step_add S18 full_rest "Full restart: start the broker and other databases that ran before" "$h" ""; done
+  step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
+  for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
 }
 
-# node_up <host> <spec>: undo of a node restart: HA (when it does not run), then what ran before besides HA
-node_up() {
-  local h=$1 b m g o
-  IFS=/ read -r _ b m g o <<< "$2"
-  ha_state "$h"; case $? in 1) on_node "$h" 600 0 ha_start || return 1 ;; 2) return 1 ;; esac
-  on_node "$h" 600 0 up_rest "$b" "$m" "$g" ${o//,/ }
-}
-
-# disabled: apply always does a full restart (the node restart of a settings apply, kept for later)
-# st_apply_node_restart() {   # <no> <host>: a slave or replica with its cub_master (the same stop as the full restart)
-#   local no=$1 h=$2
-#   fr_refresh "$h"
-#   undo_add "$no" "$h" node_up "$(fr_spec "$h")"
-#   on_node "$h" 900 0 down ${FR_OTHERS[$h]} || { fail command_failed "$h: the stop (heartbeat, databases, broker, gateway, cub_master) left something running: $(one_line "$OUT" | tail -c 300)"; return 1; }
-#   on_node "$h" 600 0 ha_start || { fail command_failed "$h: cubrid heartbeat start failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
-#   on_node "$h" 600 0 up_rest "${FR_BROKER[$h]}" "${FR_MANAGER[$h]}" "${FR_GATEWAY[$h]}" ${FR_OTHERS[$h]} \
-#     || { fail command_failed "$h: starting what ran before (broker, gateway, other databases) failed: $(one_line "$OUT" | tail -c 300)"; return 1; }
-# }
-
-st_apply_pending() {   # restart_later: what still needs a restart, per node
-  # row 303: written whole into a temporary file, then renamed; a write that fails is the step's failure
-  local h codes tmp="$JOB_DIR/restart_pending.tmp"
-  : > "$tmp" 2>/dev/null || { fail state_write_failed "cannot write $tmp (the list of the nodes that still need a restart)"; return 1; }
-  [ -f "$JOB_DIR/restart_pending" ] && { cat "$JOB_DIR/restart_pending" >> "$tmp" 2>/dev/null || { rm -f "$tmp"; fail state_write_failed "cannot write $tmp"; return 1; }; }
-  for h in $(existing_order); do
-    [ "${AP_LEVEL[$h]}" -ge 2 ] || continue
-    codes=apply_node_restart; [ "${AP_LEVEL[$h]}" = 4 ] && codes=apply_full_restart
-    printf '%s\t%s\t%s\n' "$h" "$codes" "changed: ${AP_KEYS[$h]}; applied when the node (or the group) restarts" >> "$tmp" 2>/dev/null \
-      || { rm -f "$tmp"; fail state_write_failed "cannot write the list of the nodes that still need a restart ($h)"; return 1; }
-  done
-  mv -f "$tmp" "$JOB_DIR/restart_pending" 2>/dev/null || { rm -f "$tmp"; fail state_write_failed "cannot write $JOB_DIR/restart_pending"; return 1; }
-}
-
-st_apply_mark() {
-  on_node "$2" 60 0 apply_mark && return 0
-  # everything is done by then (node adding, and a settings apply too: M14): a copy that cannot be kept is only
-  # reported (apply_mark_failed: the next settings apply compares that node with older copies and may list changes it
-  # did not make); nothing is undone for it
-  log "$2: cannot keep the copies of the setting files: $(call_why)"
-  [[ " ${JOB[apply_mark_failed]:-} " == *" $2 "* ]] || JOB[apply_mark_failed]+="${JOB[apply_mark_failed]:+ }$2"
-  job_write
-  return 0
-}
-
-write_plan_apply() {
-  local tmp="$JOB_DIR/plan.tmp" first=1 e h f k rv fv by lv why i
-  set -f   # the key "*" (a file changed, keys unknown) stays a word (not "local -": bash 4.2 has no such thing)
-  local over=${AP_NAMES[$AP_OVERALL]:-refused}; [ "$AP_OVERALL" = 9 ] && over=refused
+# the plan of a restart: the nodes, the stop and start order, what runs besides HA on each node (started again after)
+write_plan_restart() {
+  local tmp="$JOB_DIR/plan.tmp" first=1 x role so=() sa=() cr=(confirm_full_restart) sc=()
+  read -ra so <<< "$(fr_stop_order)"
+  sa=("$MASTER_HOST"); for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
+  read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
   {
-    printf '{"mode":"apply","local":{"host":%s,"state":%s},"master_host":%s,"db_names":%s,"changes":[' \
-      "$(json_str "$L")" "$(json_str "$LOCAL_STATE")" "$(json_str "$MASTER_HOST")" "$(json_arr "${D[@]}")"
-    for e in "${AP_CHANGES[@]}"; do
-      tsplit "$e"; h=${TF[0]} f=${TF[1]} k=${TF[2]} rv=${TF[3]} fv=${TF[4]} by=${TF[5]} lv=${TF[6]} why=${TF[7]}
+    printf '{"job":"restart","local":{"host":%s,"state":%s},"master_host":%s,"db_names":%s,"full_restart":{"stop_order":%s,"start_order":%s,"nodes":[' \
+      "$(json_str "$L")" "$(json_str "$LOCAL_STATE")" "$(json_str "$MASTER_HOST")" "$(json_arr "${D[@]}")" "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")"
+    for x in $(existing_order); do
+      role=slave; [ "$x" = "$MASTER_HOST" ] && role=master
+      [[ " $(list_hosts "$REPLICA_LIST") " == *" $x "* ]] && role=replica
       [ $first = 1 ] || printf ','; first=0
-      # a change on the master needs what its node needs: it restarts only with the whole group
-      if [ "$h" = "$MASTER_HOST" ] && [ "$lv" = 2 ]; then lv=4 why+="; on the master this is the full restart"; fi
-      local nd=${AP_NAMES[$lv]:-refuse}; [ "$lv" = 9 ] && nd=refuse
-      printf '{"host":%s,"file":%s,"key":%s,"running_value":%s,"file_value":%s,"detected_by":%s,"needed":%s,"reason":%s}' \
-        "$(json_str "$h")" "$(json_str "$f")" "$(json_str "$k")" "$(json_str "$rv")" "$(json_str "$fv")" "$(json_str "$by")" "$(json_str "$nd")" "$(json_str "$why")"
+      printf '{"host":%s,"role":%s,"broker":%s,"manager":%s,"gateway":%s,"other_databases":%s}' "$(json_str "$x")" "$(json_str "$role")" \
+        "$([ "${FR_BROKER[$x]}" = 1 ] && echo true || echo false)" "$([ "${FR_MANAGER[$x]}" = 1 ] && echo true || echo false)" \
+        "$([ "${FR_GATEWAY[$x]}" = 1 ] && echo true || echo false)" "$(json_arr ${FR_OTHERS[$x]})"
     done
-    printf '],"nodes":['
-    first=1
-    for h in $(existing_order); do
-      local role=slave; [ "$h" = "$MASTER_HOST" ] && role=master
-      [[ " $(list_hosts "$REPLICA_LIST") " == *" $h "* ]] && role=replica
-      lv=${AP_LEVEL[$h]:-0}; local nd=${AP_NAMES[$lv]:-refuse}; [ "$lv" = 9 ] && nd=refuse
-      [ $first = 1 ] || printf ','; first=0
-      printf '{"host":%s,"role":%s,"needed":%s,"why":%s}' "$(json_str "$h")" "$(json_str "$role")" "$(json_str "$nd")" "$(json_arr ${AP_KEYS[$h]:-})"
-    done
-    printf '],"overall":%s,"restart_later":%s,"order":[' "$(json_str "$over")" "$([ "$RESTART_LATER" = 1 ] && echo true || echo false)"
-    first=1
-    local act fr_done=0
-    for i in "${!S_ID[@]}"; do
-      case ${S_ID[$i]} in apply_node_restart) act=node_restart ;; full_stop) act=full_restart ;; *) continue ;; esac
-      if [ "$act" = full_restart ]; then [ $fr_done = 1 ] && continue; fr_done=1; fi
-      [ $first = 1 ] || printf ','; first=0
-      if [ "$act" = full_restart ]; then printf '{"host":"","action":"full_restart"}'; else printf '{"host":%s,"action":%s}' "$(json_str "${S_NODE[$i]}")" "$(json_str "$act")"; fi
-    done
-    local so=() sa=() x
-    if [ "$AP_OVERALL" = 4 ]; then
-      read -ra so <<< "$(fr_stop_order)"
-      sa=("$MASTER_HOST"); for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
-    fi
-    printf '],"full_restart":{"needed":%s,"chosen":%s,"stop_order":%s,"start_order":%s,"master_active_idle_sec":%s,"nodes":[' \
-      "$([ "$AP_OVERALL" = 4 ] && echo true || echo false)" "$([ "$FULL_RESTART" = 1 ] && echo true || echo false)" \
-      "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" "$IDLE_SEC"
-    first=1
-    if [ "$AP_OVERALL" = 4 ]; then
-      for x in $(existing_order); do
-        [ $first = 1 ] || printf ','; first=0
-        printf '{"host":%s,"broker":%s,"manager":%s,"gateway":%s,"other_databases":%s}' "$(json_str "$x")" \
-          "$([ "${FR_BROKER[$x]}" = 1 ] && echo true || echo false)" "$([ "${FR_MANAGER[$x]}" = 1 ] && echo true || echo false)" \
-          "$([ "${FR_GATEWAY[$x]}" = 1 ] && echo true || echo false)" "$(json_arr ${FR_OTHERS[$x]})"
-      done
-    fi
-    local cr=()
-    if [ "$RESTART_LATER" = 0 ]; then
-      [ "$AP_OVERALL" = 4 ] && cr+=(confirm_full_restart)
-      # disabled: apply always does a full restart
-      # [ "$AP_OVERALL" = 2 ] && cr+=(confirm_node_restart)
-    fi
-    read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
     printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s,"stale_locks":%s}\n' "$(json_arr "${cr[@]}")" \
       "$(diff_json "${ENV_MISMATCH[@]}")" "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)" "$(stale_locks_json)"
   } > "$tmp"
-  set +f
   mv -f "$tmp" "$JOB_DIR/plan"
 }
 
@@ -3150,7 +4698,7 @@ build_steps() {
   S_ID=() S_TITLE=() S_NODE=() S_DB=() S_STATE=() S_DETAIL=() S_STAGE=()
   step_add S1 precheck "Check this server" "" ""
   for h in "${EX_HOST[@]}"; do step_add S2 node_check "Check an existing node" "$h" ""; done
-  if [ "$MODE" = apply ]; then ap_build_steps; return 0; fi
+  if [ "$MODE" = restart ]; then restart_build_steps; return 0; fi
   for h in "${NEW_HOST[@]}"; do step_add S2 node_check "Check a new node" "$h" ""; done
   step_add S3 preflight "Try the backup folder" "$L" ""
   for h in "${NEW_HOST[@]}"; do step_add S3 preflight "Try a transfer and the folders the restore writes" "$h" ""; done
@@ -3210,16 +4758,6 @@ build_steps() {
     step_add S20 verify_existing "Check that the existing nodes copy the new slaves' logs" "" ""
   fi
   step_add S21 cleanup "Remove the backup files" "" ""
-  # the copies of the setting files as applied, for the next settings apply (ha_apply_config compares with them):
-  # only on the nodes this job (re)started, whose processes run on every line of their files. A node that only
-  # reloaded keeps no new copy: a value edited by hand before the job and not applied stays visible to the next plan
-  local marks=()
-  if [ "$FULL_RESTART" = 1 ]; then marks=($(existing_order) "${NEW_HOST[@]}")
-  else
-    [ "$LOCAL_STATE" = single ] && marks+=("$L")
-    [ "$START_HA" = 1 ] && marks+=("${NEW_HOST[@]}")
-  fi
-  for h in "${marks[@]}"; do step_add S21 apply_mark "Remember the applied settings" "$h" ""; done
 }
 
 # ------------------------------------------------ R3 what an earlier node of the same name left
@@ -3251,7 +4789,7 @@ tty_csql() {
   case $role in master|single) ;; *) fl="--sysadm --write-on-standby" ;; esac
   # csql writes ./csql.err: a folder of the job's own
   TTY_CSQL_DIR="$JOB_DIR/csql"; mkdir -p "$TTY_CSQL_DIR" && chmod 700 "$TTY_CSQL_DIR"
-  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") && stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
+  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") || { echo 'ERROR: cannot enter the job folder for csql'; exit 1; }; stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
   coproc TTYC { SHELL=/bin/sh exec script -qec "$cmd" /dev/null 2>&1; }
   pid=$TTYC_PID
   # copies of the pipe ends: bash closes the coprocess's own when it reaps it, before the last output was read
@@ -3394,10 +4932,6 @@ run_step() {   # run_step <index>
     full_start_existing) st_full_start_existing "$no" "$h" ;;
     full_rest) st_full_rest "$no" "$h" ;;
     verify) st_verify "$no" "$h" ;;
-    # disabled: apply always does a full restart
-    # apply_node_restart) st_apply_node_restart "$no" "$h" ;;
-    apply_pending) st_apply_pending ;;
-    apply_mark) st_apply_mark "$no" "$h" ;;
     verify_existing) st_verify_existing ;;
     nodes_seen) st_nodes_seen ;;
     cleanup) st_cleanup ;;
@@ -3438,7 +4972,7 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
     # M26: a state that could not be read is not a change of the master: the cause of the read is told
     if ! master_state; then
       local mcode=precheck_failed
-      if [ "$TIMED_OUT" = 1 ]; then mcode=no_answer
+      if [ "$TIMED_OUT" = 1 ] || [ "$UNSENT_NO_ANSWER" = 1 ]; then mcode=no_answer
       elif [ "$CONN_LOST" = 1 ]; then mcode=connection_lost
       elif [ "$NO_RESULT" = 1 ]; then mcode=ssh_failed
       fi
@@ -3489,8 +5023,6 @@ write_changes() {   # write_changes <failed step no>
       reload) kk=process pp=heartbeat dd="settings reloaded into the running heartbeat" ;;
       group_start) kk=process pp="HA group" dd="full restart: the nodes were stopped and started from the old master (undo: every node that runs HA stops, replicas first and the old master last, then all start from the old master; a second service interruption when the group runs)" ;;
       repl) kk=process pp="replication from ${a[1]}" dd="started" ;;
-      # row 290: a settings apply's node restart (undo: HA, its databases, broker and gateway start again as before)
-      node_up) kk=process pp="${a[0]%%/*}" dd="node restart: HA, its databases, broker and cub_master were stopped and started again with the changed settings" ;;
       *) kk=other pp="${a[*]}" dd=$kind ;;
     esac
     # S11 records how to bring back cub_master and the other databases ahead of time (they stop at S15)
@@ -3519,7 +5051,7 @@ fill_fail() {   # fill_fail <index>: the step, node, command and last output lin
   JOB[fail_no]=$((i + 1)); JOB[fail_stage]=${S_STAGE[$i]:-}; JOB[fail_step]=${S_ID[$i]:-}; JOB[fail_node]=${S_NODE[$i]:-}
   JOB[fail_command]="" JOB[fail_stderr]=""
   if [ "${S_STATE[$i]}" = failed ] && [ -n "$LAST_ACTION" ]; then
-    JOB[fail_command]="${LAST_ACTION#* } ${LAST_ARGS}"
+    JOB[fail_command]=$(last_cmd)
     [ -n "${JOB[fail_node]}" ] || JOB[fail_node]=${LAST_ACTION%% *}
     last=$(printf '%s\n' "$OUT" | grep -v '^[[:space:]]*$' | grep -v '^@@' | tail -1 | cut -c1-300)
     JOB[fail_stderr]=$last
@@ -3532,11 +5064,11 @@ report_stop() {
   fill_fail "$i"
   JOB[undone]=no
   : > "$JOB_DIR/maybe_running"
-  if [ "${STOP_BLOCKED:-0}" = 1 ] || { [ "$TIMED_OUT" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
+  if { [ "${STOP_BLOCKED:-0}" = 1 ] && [ "${LAST_ACTION#* }" != watch ]; } || { [ "$TIMED_OUT" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
     printf '%s\t%s\t%s\n' "${LAST_ACTION%% *}" "${LAST_ACTION#* }" \
-      "$(one_line "no result came back; check on the node whether it still runs: ${LAST_ACTION#* } ${LAST_ARGS}")" > "$JOB_DIR/maybe_running"
+      "$(one_line "no result came back; check on the node whether it still runs: $(last_cmd)")" > "$JOB_DIR/maybe_running"
     # the next plan or run on that node checks it first (earlier_busy)
-    [[ ${JOB[lost_actions]:-} == *"${LAST_ACTION} ${LAST_ARGS};"* ]] || JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
   fi
   write_changes "$((i + 1))"
   job_write
@@ -3625,13 +5157,12 @@ undo_one() {   # undo_one <host> <kind> [args...] ; 0 when it is back
     rmdir_empty) on_node "$h" 60 0 rmdir_empty "$@" ;;
     move_back) on_node "$h" 600 0 move_back "$@" ;;
     clear) on_node "$h" 600 0 clear "$@" ;;
-    server_start) [ $# -eq 0 ] && return 0; on_node "$h" 600 0 server_ensure "$@" ;;
+    server_start) [ $# -eq 0 ] && return 0; start_cmd "$h" "$(join_by , "$@")" server_ensure "$@" ;;
     server_stop) on_node "$h" 600 0 server_stop_ensure "$@" ;;
     ha_stop) on_node "$h" 600 0 ha_stop ;;
     master_start) on_node "$h" 120 0 master_start ;;
     reload) on_node "$h" 300 0 reload_ensure ;;
     group_start) group_start "$@" ;;
-    node_up) node_up "$h" "$@" ;;
     repl) if [ "$1" = stop ]; then on_node "$h" 300 0 repl_stop_ensure "$2"; else on_node "$h" 300 0 repl "$@"; fi ;;
     *) OUT="unknown undo $kind"; return 1 ;;
   esac
@@ -3654,8 +5185,12 @@ node_quiet() {
       BUSY_CMD="$act ${av[*]}"
       if [ "$LAST_NOT_SENT" = 1 ] && [ "$CONN_LOST" = 1 ]; then BUSY_NOTE="the connection to $h is gone" BUSY_REASON=connection_gone
       elif [ "$NO_RESULT" = 1 ] || [ "$TIMED_OUT" = 1 ]; then BUSY_NOTE="no answer" BUSY_REASON=no_answer
-      else BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)" BUSY_REASON=still_running
+      elif printf '%s\n' "$OUT" | grep -q '^BUSY'; then
+        BUSY_NOTE="$act still runs there: $(printf '%s\n' "$OUT" | grep '^BUSY' | head -1 | cut -c6-200)" BUSY_REASON=still_running
         BUSY_CMD=${BUSY_NOTE#* still runs there: }
+      else
+        # the node answered but the check itself failed or was refused: whether the command runs is not known
+        BUSY_NOTE="the check of $act failed there: $(one_line "$OUT" | cut -c1-200)" BUSY_REASON=check_failed
       fi
       return 1
     fi
@@ -3664,10 +5199,12 @@ node_quiet() {
 }
 
 # the promotion steps (convert_*) are undone only with --rollback-convert, unless the promotion itself failed
-CONVERT_LAST=0
+CONVERT_LAST=0 RB_DONE_N=0
 rollback_all() {
   IN_ROLLBACK=1
-  trap '' TERM INT
+  rb_trap
+  local ls0=${JOB[left_starting]:-} cancelled=0
+  JOB[rollback_stopped_step]="" JOB[rollback_stopped_node]="" JOB[rollback_remaining]="" JOB[rollback_left_starting]=""
   job_set phase rollback
   log "rolling back"
   [ -s "$UNDO" ] || { log "nothing to undo"; return 0; }
@@ -3676,13 +5213,41 @@ rollback_all() {
   # in this run: they are left for a later rollback. A timeout, or a lost connection under a command that may still
   # run, also blocks (I6). Other failures are marked and the node's later lines still run (the undo forms of repl
   # stop, reload and server stop succeed when there is nothing left to do, so a second rollback can finish).
-  local -A dead=() checked=()
+  local -A dead=() checked=() held=() filefail=()
   # nodes whose connection broke under a command (this run or the job being undone): checked before their first undo
   local lost_before=${JOB[lost_nodes]:-}
   [ "$CONVERT_LAST" -gt 0 ] || CONVERT_LAST=$(awk -F'\t' '$1 == "C" { v = $2 } END { print v + 0 }' "$UNDO")
   # M15: the C line could not be written: the job file says where the promotion ended too
   [ "$CONVERT_LAST" -gt 0 ] || { [[ ${JOB[convert_last]:-} =~ ^[0-9]+$ ]] && CONVERT_LAST=${JOB[convert_last]}; }
   mapfile -t lines < <(grep '^U' "$UNDO")
+  # The rollback puts each file back once, with the copy taken before the job's first change to it (later changes of
+  # the same file are covered by it), and runs the other undo actions in fixed phases, not one line after another
+  # backwards: STOP what the job started (HA, replication, databases), CLEAN what it made or moved on disk while the
+  # job's files are still in place (the node checks a folder against them, e.g. the copy-log base in cubrid_ha.conf),
+  # FILES back, START again (the HA group from the old master, a reload, the databases that ran before). Within a phase the lines
+  # keep the backwards order they were recorded in (a folder before its parent, the restored database before the old
+  # one moves back). The loop below runs "lines" from the end, so the phase order is built and then reversed.
+  local -A SUP=() SUPSTEP=() firstf=()
+  local ord=() ph j f0 key fn fstep fh fkind fargs
+  rb_phase() { case $1 in ha_stop|server_stop|repl|master_down) echo STOP ;; undo_file) echo FILES ;; remove|rmdir_empty|move_back|clear) echo CLEAN ;; *) echo START ;; esac; }
+  for (( j=0; j<${#lines[@]}; j++ )); do
+    IFS=$'\t' read -r _ fn fstep fh fkind fargs <<< "${lines[$j]}"
+    [ "$fkind" = undo_file ] || continue
+    # only among the lines this rollback runs: not done before, and not the promotion's when it stays
+    grep -qx "D"$'\t'"$fn" "$UNDO" && continue
+    [ "$CONVERT_LAST" -gt 0 ] && [ "$fstep" -le "$CONVERT_LAST" ] && [ "$ROLLBACK_CONVERT" = 0 ] && continue
+    key="$fh|${fargs%%$'\t'*}"
+    if [ -z "${firstf[$key]:-}" ]; then firstf[$key]=$fn; else SUP[${firstf[$key]}]+=" $fn"; SUPSTEP[$fn]=$fstep; fi
+  done
+  for ph in STOP CLEAN FILES START; do
+    for (( j=${#lines[@]}-1; j>=0; j-- )); do
+      IFS=$'\t' read -r _ fn fstep fh fkind fargs <<< "${lines[$j]}"
+      [ "$(rb_phase "$fkind")" = "$ph" ] || continue
+      [ -n "${SUPSTEP[$fn]:-}" ] && continue
+      ord+=("${lines[$j]}")
+    done
+  done
+  lines=(); for (( j=${#ord[@]}-1; j>=0; j-- )); do lines+=("${ord[$j]}"); done
   local i
   for (( i=${#lines[@]}-1; i>=0; i-- )); do
     IFS=$'\t' read -r _ n step h kind args <<< "${lines[$i]}"
@@ -3697,6 +5262,13 @@ rollback_all() {
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) abandoned "$h: not undone (the node was abandoned)"; fi
       continue
     fi
+    # a cancel (D21): this line and the ones after it are left for the next rollback
+    if [ "$RB_CANCEL" = 1 ]; then
+      [ "$cancelled" = 1 ] || { cancelled=1; RB_STOP_NODE=$h; RB_STOP_STEP=${S_TITLE[$((step - 1))]:-undo of $kind}; log "rollback cancelled before the undo of $kind on $h"; }
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried (the rollback was cancelled)"; fi
+      continue
+    fi
     if [ -n "${dead[$h]:-}" ]; then
       unrestored+="$h $kind ${args//$'\t'/ };"
       # not tried (on hold): the next rollback tries it; rollback_failed is kept for an undo that was tried and failed
@@ -3705,31 +5277,72 @@ rollback_all() {
     fi
     # the undo in hand, for a rollback that is killed (the job file says what it was undoing)
     JOB[step_no]=$step JOB[step_name]="undo of $kind on $h"; job_write
-    if [ -z "${checked[$h]:-}" ] && [[ " ${lost_before} " == *" $h "* ]]; then
-      checked[$h]=1
-      if node_quiet "$h"; then
+    # the nodes checked first: this line's node, and for group_start (it stops and starts every node of the group)
+    # every node whose connection broke under a command
+    local qn=() qh qok=1 qnote=""
+    if [ "$kind" = group_start ]; then for qh in $lost_before "${!held[@]}"; do [[ " ${qn[*]} " == *" $qh "* ]] || qn+=("$qh"); done
+    elif [[ " ${lost_before} " == *" $h "* ]]; then qn=("$h")
+    fi
+    for qh in "${qn[@]}"; do
+      # checked already: only a node where a command may still run holds this line back (another failure there does not)
+      [ -z "${checked[$qh]:-}" ] || { [ -z "${held[$qh]:-}" ] || { qok=0; qnote=${qnote:-${dead[$qh]}}; }; continue; }
+      checked[$qh]=1
+      if node_quiet "$qh"; then
         # checked: nothing from before the broken connection runs there any more
         local ln="" x en="" e2
-        for x in ${JOB[lost_nodes]:-}; do [ "$x" = "$h" ] || ln+="${ln:+ }$x"; done
+        for x in ${JOB[lost_nodes]:-}; do [ "$x" = "$qh" ] || ln+="${ln:+ }$x"; done
         IFS=';' read -ra e2 <<< "${JOB[lost_actions]:-}"
-        for x in "${e2[@]}"; do [ -n "$x" ] && [ "${x%% *}" != "$h" ] && en+="$x;"; done
+        for x in "${e2[@]}"; do [ -n "$x" ] && [ "${x%% *}" != "$qh" ] && en+="$x;"; done
         JOB[lost_nodes]=$ln; JOB[lost_actions]=$en; job_write
       else
-        blocked=1; dead[$h]="$BUSY_NOTE"
-        RB_NOTE="undoing stopped on $h: $BUSY_NOTE"
-        RB_BLOCK_NODE=$h RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON
-        unrestored+="$h $kind ${args//$'\t'/ };"
-        if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried ($BUSY_NOTE)"; fi
-        continue
+        blocked=1; dead[$qh]="$BUSY_NOTE"; held[$qh]=1; qok=0; qnote=${qnote:-$BUSY_NOTE}
+        # the first node that blocks is the one reported (blocked_node, the note)
+        [ -n "$RB_BLOCK_NODE" ] || { RB_NOTE="undoing stopped on $qh: $BUSY_NOTE"; RB_BLOCK_NODE=$qh RB_BLOCK_CMD=$BUSY_CMD RB_BLOCK_REASON=$BUSY_REASON; }
       fi
+    done
+    # group_start restarts every node with the files it finds there: not while a node of the group has a file that was
+    # not put back (its undo failed, or its lines were not tried after a failure there): left for the next rollback
+    # (a run that failed before the first node stopped: group_start has nothing to do, nothing is held)
+    if [ "$kind" = group_start ] && [ "$qok" = 1 ] && [ -n "${JOB[full_down_at]:-}" ]; then
+      local gs
+      for gs in "${a[@]:1}"; do
+        qh=${gs%%/*}
+        is_abandoned "$qh" && continue
+        if [ -n "${dead[$qh]:-}" ] || [ -n "${filefail[$qh]:-}" ]; then
+          qok=0; qnote="the setting files of $qh were not all put back: the HA group is not started with them"
+          RB_FAILS+="${RB_FAILS:+; }$qh: group_start not tried ($qnote)"
+          [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$qh RB_FAIL_CMD="group_start" RB_FAIL_OUT=$qnote; }
+          log "rollback: group_start left for the next rollback: $qnote"
+          break
+        fi
+      done
     fi
-    # an undo that calls fail() (group_start, node_up) does not replace the job's own failure
+    if [ "$qok" = 0 ]; then
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: not tried ($qnote)"; fi
+      continue
+    fi
+    # an undo that calls fail() (group_start) does not replace the job's own failure
     local fc=$FAIL_CODE fm=$FAIL_MSG ud
-    FAIL_MSG=""
+    FAIL_MSG="" CANCEL_ACTED=0
     if undo_one "$h" "$kind" "${a[@]}"; then
-      FAIL_CODE=$fc FAIL_MSG=$fm
+      FAIL_CODE=$fc FAIL_MSG=$fm RB_DONE_N=$(( RB_DONE_N + 1 ))
       printf 'D\t%s\n' "$n" >> "$UNDO"
+      # the later changes of that file are covered by this copy from before the job
+      local sx
+      for sx in ${SUP[$n]:-}; do
+        printf 'D\t%s\n' "$sx" >> "$UNDO"
+        if [ ${#S_ID[@]} -ge "${SUPSTEP[$sx]}" ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_failed ] && [ "${S_STATE[$((SUPSTEP[$sx] - 1))]}" != rollback_not_tried ]; then step_set $((SUPSTEP[$sx] - 1)) rolled_back; fi
+      done
       if [ ${#S_ID[@]} -ge "$step" ] && [ "${S_STATE[$((step - 1))]}" != rollback_failed ] && [ "${S_STATE[$((step - 1))]}" != rollback_not_tried ]; then step_set $((step - 1)) rolled_back; fi
+    elif [ "$RB_CANCEL" = 1 ] && [ "$CANCEL_ACTED" = 1 ]; then
+      # cancelled in that undo (a start it waited for was ended): left for the next rollback, not a failure. A call
+      # of the cancel itself that got no answer (bg_kill: left_starting <node>:unknown, a stop) does not make it one
+      FAIL_CODE=$fc FAIL_MSG=$fm
+      [ "$cancelled" = 1 ] || { cancelled=1; RB_STOP_NODE=${GS_FAIL_NODE:-$h}; RB_STOP_STEP=${S_TITLE[$((step - 1))]:-undo of $kind}; log "rollback cancelled during the undo of $kind on $h"; }
+      unrestored+="$h $kind ${args//$'\t'/ };"
+      if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_not_tried "$h: cancelled while it was undone"; fi
+      GS_FAIL_NODE="" GS_FAIL_CMD=""
     else
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
       [ -n "$ud" ] || ud=$(out_cause "$OUT")
@@ -3742,19 +5355,25 @@ rollback_all() {
       [ -n "$RB_FAIL_NODE" ] || { RB_FAIL_NODE=$fh RB_FAIL_CMD=$fcmd RB_FAIL_OUT=$ud; }
       unrestored+="$h $kind ${args//$'\t'/ };"
       if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
-        [[ " ${JOB[lost_nodes]:-} " == *" $fh "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$fh"
-        JOB[lost_actions]+="${LAST_ACTION} ${LAST_ARGS};"
+        lost_add "$fh" "$(last_call)"
       fi
-      if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; }; then
-        blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
-        RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
-        RB_BLOCK_NODE=$fh RB_BLOCK_CMD="${LAST_ACTION#* } ${LAST_ARGS}" RB_BLOCK_REASON=no_answer
+      if [ "$TIMED_OUT" = 1 ] || { [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; } \
+        || { [ "$CONN_LOST" = 1 ] && [ "${LAST_ACTION#* }" = watch ]; }; then
+        blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}; held[$fh]=1
+        if [ -z "$RB_BLOCK_NODE" ]; then
+          RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
+          RB_BLOCK_NODE=$fh RB_BLOCK_CMD=$(last_cmd) RB_BLOCK_REASON=no_answer
+          # the job's connection to that node is gone (M-03): the rollback needs the passwords again there
+          [ "$CONN_LOST" = 1 ] && RB_BLOCK_REASON=connection_gone
+        fi
       elif [ "$NO_RESULT" = 1 ]; then dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}
       else
         # the undo forms are idempotent: a stop that fails means something still runs there, and the node's later
         # lines (remove, clear, move_back) would act under it
         case $kind in ha_stop|server_stop|repl|master_down) dead[$h]="$kind failed: something may still run" ;; esac
       fi
+      # a setting file not put back holds group_start (it would start that node with the job's file)
+      [ "$kind" = undo_file ] && filefail[$fh]=1
       # any other failure is only marked: the node's later lines (the setting files above all) still run
       if [ ${#S_ID[@]} -ge "$step" ]; then step_set $((step - 1)) rollback_failed "$(one_line "$OUT")"; fi
       log "could not undo on $fh: $fcmd ($OUT)"
@@ -3763,8 +5382,16 @@ rollback_all() {
   done
   JOB[unrestored]=$unrestored
   [ -z "$unrestored" ] && JOB[kept]=""
+  if [ "$cancelled" = 1 ]; then
+    # what is left (";" between the undo lines) and what the ended starts left booting in this rollback
+    local lsr=${JOB[left_starting]:-}
+    [ -n "$ls0" ] && lsr=${lsr#"$ls0"} && lsr=${lsr#;}
+    JOB[rollback_stopped_step]=$RB_STOP_STEP JOB[rollback_stopped_node]=$RB_STOP_NODE
+    JOB[rollback_remaining]=${unrestored%;} JOB[rollback_left_starting]=$lsr
+  fi
   job_write
   [ "$blocked" = 1 ] && return 2
+  [ "$cancelled" = 1 ] && return 3
   [ -z "$unrestored" ]
 }
 
@@ -3776,17 +5403,17 @@ json_str() {
   printf '"%s"' "$s"
 }
 # the failures that the automatic rollback leaves alone (status auto_rollback_note, plan auto_rollback.not_undone)
-AR_STALLED_WHY="master_start_stalled: the old master did not become active after the full restart; undoing would start the other nodes first and one of them would become the master, so the job stops there"
+AR_STALLED_WHY="master_start_stalled: another node tried to become the master while the old master was starting after the full restart; undoing would start the other nodes first and one of them would become the master, so the job stops there"
 AR_STATE_WHY="state_write_failed: the job's folder on this server cannot be written (its disk is full or read-only), and the undo log is kept there too; nothing is undone until there is room again"
 AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed=yes)"
 AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
-AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked, the lock stays)"
+AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked, the lock stays); the restart of the HA group from the old master (it stops and starts every node) waits as well, so a group stopped by the job stays stopped until then (group_down)"
 # auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
 auto_rollback_json() {
   local grp=false why
   [ "$FULL_RESTART" = 1 ] && grp=true
-  if [ "$grp" = true ]; then why="undoing a full restart stops every node of the HA group and starts it again (the same stop as the full restart)"
-  elif [ "$MODE" = apply ]; then why="undoing starts HA again only on a node where it does not run; the settings files are not changed by this task"
+  if [ "$MODE" = restart ]; then why="undoing restarts the HA group from the old master again: the nodes that run HA stop (the old master last), then the old master starts first and the others after it; a restart changes no file, so none is put back"
+  elif [ "$grp" = true ]; then why="undoing a full restart stops every node of the HA group and starts it again (the same stop as the full restart)"
   else why="undoing stops the new nodes and puts the existing nodes' settings back with a reload; the running nodes keep running"
   fi
   printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s},{"code":"connection_gone","why":%s},{"code":"state_write_failed","why":%s},{"code":"changed_after_job","why":%s}]}' \
@@ -3807,14 +5434,14 @@ old_records_json() {
   done
   printf ']'
 }
-# stale_locks_json: [{node, holder_host, uuid, task, status}] of the plan
+# stale_locks_json: [{node, holder_host, uuid, task (ha_task), job, status}] of the plan
 stale_locks_json() {
   local x f=() first=1
   printf '['
   for x in "${STALE_LOCKS[@]}"; do
     tsplit "$x"
     [ $first = 1 ] || printf ','; first=0
-    printf '{"node":%s,"holder_host":%s,"uuid":%s,"task":%s,"status":%s}' "$(json_str "${TF[0]}")" "$(json_str "${TF[1]}")" "$(json_str "${TF[2]}")" "$(json_str "${TF[3]}")" "$(json_str "${TF[4]}")"
+    printf '{"node":%s,"holder_host":%s,"uuid":%s,"task":"ha_task","job":%s,"status":%s}' "$(json_str "${TF[0]}")" "$(json_str "${TF[1]}")" "$(json_str "${TF[2]}")" "$(json_str "${TF[3]}")" "$(json_str "${TF[4]}")"
   done
   printf ']'
 }
@@ -3996,8 +5623,8 @@ write_plan() {
       for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
     fi
     # the rollback of a full restart stops the group again (in stop_order) and starts it from the old master
-    printf '],"stop_order":%s,"start_order":%s,"rollback_restarts_group":%s,"master_active_idle_sec":%s,"nodes":[' "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" \
-      "$([ "$FR_NEED" = 1 ] && echo true || echo false)" "$IDLE_SEC"
+    printf '],"stop_order":%s,"start_order":%s,"rollback_restarts_group":%s,"nodes":[' "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")" \
+      "$([ "$FR_NEED" = 1 ] && echo true || echo false)"
     first3=1
     if [ "$FR_NEED" = 1 ]; then
       for x in $(existing_order); do
@@ -4081,8 +5708,7 @@ owner_reach() {
 # it does not, the line is listed as stale with status owner_unreachable and taken over only with
 # --take-over-lost-owner (the machine is tried again right before). On a refusal the locks taken here are let go.
 group_lock() {
-  local op=$1 h line oh ou ot st x task=ha_add_nodes
-  [ "$MODE" = apply ] && task=ha_apply_config
+  local op=$1 h line oh ou ot st x task=$JOB_KIND
   STALE_LOCKS=()
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
@@ -4117,9 +5743,9 @@ group_lock() {
       fi
     fi
     gl_refused_free
-    JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_task]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
+    JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_job]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
     [ "$st" = unknown ] && JOB[lock_owner_status]=unknown
-    fail busy "$h: another job holds the HA group lock: $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
+    fail busy "$h: another job holds the HA group lock: ha_task $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
     return 1
   done
   if [ ${#STALE_LOCKS[@]} -gt 0 ] && [ "$op" = take ]; then
@@ -4146,8 +5772,7 @@ gl_refused_free() {
 }
 # group_lock_free: lets go of this job's lock line on its nodes (not on abandoned ones; only a line of this job)
 group_lock_free() {
-  local h task=ha_add_nodes
-  [ "$MODE" = apply ] && task=ha_apply_config
+  local h task=$JOB_KIND
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
     if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; then
@@ -4161,16 +5786,29 @@ group_lock_free() {
 
 # undo_pending: the undo log has a change not undone yet
 undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 == "D" && ($2 in u) { delete u[$2]; n-- } END { exit !(n > 0) }' "$UNDO"; }
-# group_down: a full restart stopped the group and the old master was not seen active since
-group_down() { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; }
+# group_down: a full restart stopped the group and the old master was not seen active since, or a rollback's
+# group_start stopped it (rb_down_at) and it did not become active again
+group_down() { { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; } || [ -n "${JOB[rb_down_at]:-}" ]; }
 # hold_lock <why>: the job keeps the HA lock (other jobs are refused) until it is rolled back. A job never lets the
 # lock go while the HA group is stopped, nor with changes not undone (another job would work on top of them)
+# group_down_note: "The HA group is stopped (since <when the old master stopped>)"; once the old master's HA start was
+# sent (master_start_at), it may run there: "..., except <old master>, whose HA start was sent at <when> ..."
+group_down_note() {
+  local since=${JOB[full_down_at]:-} ms=${JOB[master_start_at]:-}
+  [ -n "${JOB[full_downtime_sec]:-}" ] && since=${JOB[rb_down_at]:-$since}
+  fmt_at() { date -d "@$1" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$1"; }
+  if [ -n "$ms" ]; then
+    printf 'The HA group is stopped (since %s), except possibly %s (the old master): its cubrid heartbeat start was sent at %s, so HA may run or be starting there' "$(fmt_at "$since")" "${MASTER_HOST:-the old master}" "$(fmt_at "$ms")"
+  else
+    printf 'The HA group is stopped (since %s)' "$(fmt_at "$since")"
+  fi
+}
 hold_lock() {
   JOB[lock_held]=yes
   local a
   if group_down; then
     JOB[group_down]=yes
-    a="The HA group is stopped (since $(date -d "@${JOB[full_down_at]}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "${JOB[full_down_at]}"))"
+    a=$(group_down_note)
     # the undo that starts the group (group_start) belongs to the old master: left out with it
     local gs
     gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
@@ -4188,37 +5826,28 @@ hold_lock() {
   JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}. $u"
 }
 
-# ap_copies_note: for an apply rollback that failed, where each node of the job keeps the copies of its last applied
-# setting files ($CUBRID/var/ha_apply_config/, written only when an apply or node adding job finished there), or
-# that it has none (then the values from before the change are only in the editor's history or a backup)
-ap_copies_note() {
-  local h c f have none="" unk="" out=""
-  for h in "$L" "${EX_HOST[@]}"; do
-    is_abandoned "$h" && continue
-    c=$CUBRID; [ "${NODE_LOCAL[$h]:-0}" = 1 ] || c=${N_CUBRID[$h]:-}
-    [ -n "$c" ] || { discover_cubrid "$h" && c=${N_CUBRID[$h]:-}; }
-    if [ -z "$c" ] || ! on_node "$h" 30 0 exists "$c/var/ha_apply_config/cubrid_ha.conf" "$c/var/ha_apply_config/cubrid.conf" "$c/var/ha_apply_config/cubrid_hosts.conf"; then
-      unk+="${unk:+, }$h"; continue
-    fi
-    have=$(printf '%s\n' "$OUT" | sed -n 's|^EXISTS .*/||p' | tr '\n' ' ')
-    if [ -n "$have" ]; then out+="${out:+; }$h: $c/var/ha_apply_config/ (${have% })"; else none+="${none:+, }$h"; fi
-  done
-  local parts=()
-  [ -n "$out" ] && parts+=("Compare the setting files with the copies of the last applied settings ($out) and put the values back")
-  [ -n "$none" ] && parts+=("No copy of earlier applied settings on $none (no settings apply or node adding job has finished there): the values from before the change are only in the editor's history or a backup of the files")
-  [ -n "$unk" ] && parts+=("Whether $unk keeps copies (\$CUBRID/var/ha_apply_config/) could not be checked; without one, the values from before the change are only in the editor's history or a backup")
-  join_by '|' "${parts[@]}" | sed 's/|/. /g'
-  return 0
-}
-
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
+# rb_cancelled [auto]: the rollback stopped on a cancel (rollback_all 3); a rollback by request takes the error, the
+# automatic one keeps the run's own and says it in the message
+rb_cancelled() {
+  local m="the rollback was cancelled before ${RB_STOP_STEP:-its next undo}${RB_STOP_NODE:+ on $RB_STOP_NODE}; not undone: ${JOB[rollback_remaining]:-nothing}"
+  [ -n "${JOB[rollback_left_starting]:-}" ] && m+="; a start that was ended there left running: ${JOB[rollback_left_starting]}"
+  # an undo that failed before the cancel stays in the report (rollback_failed_*)
+  if [ -n "$RB_FAILS" ]; then
+    m+="; could not undo: $RB_FAILS"
+    JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200) JOB[rollback_failed_output]=$RB_FAIL_OUT
+  fi
+  if [ "${1:-}" = auto ]; then JOB[message]="${JOB[message]:+${JOB[message]}; }$m"
+  else JOB[error]=rollback_cancelled JOB[message]=$m
+  fi
+  JOB[error_action]=$(action_for rollback_cancelled)
+  [ -n "${JOB[rollback_left_starting]:-}" ] && JOB[error_action]+=". Processes a cancelled start left running (rollback_left_starting) may still boot there: the next rollback goes on with them (it stops what it has to stop first)"
+}
 rb_incomplete() {
   JOB[error]=rollback_incomplete
   JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$(one_line "$RB_FAIL_CMD" | cut -c1-200)
   JOB[rollback_failed_output]=$RB_FAIL_OUT
-  if [ -n "$RB_FAILS" ] && [ "$MODE" = apply ]; then
-    JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now (this task does not change them back): the cause may be the changed settings. $(ap_copies_note). Then roll this job back again"
-  elif [ -n "$RB_FAILS" ]; then
+  if [ -n "$RB_FAILS" ]; then
     JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
   elif [ -n "$RB_HA_NODES" ]; then
     JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there (the manager's HA start is refused while this job holds the lock), then roll this job back again (it only checks HA again and lets the lock go)"
@@ -4263,7 +5892,7 @@ rb_orig_held() {
 rb_not_started() {
   local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl k
   # the job that held the group lock and refused this rollback (busy): kept apart from the job's own lock_owner_*
-  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [task]=${JOB[lock_owner_task]:-} [status]=${JOB[lock_owner_status]:-})
+  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [job]=${JOB[lock_owner_job]:-} [status]=${JOB[lock_owner_status]:-})
   act=$(action_for "$code")
   [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
   if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
@@ -4277,10 +5906,11 @@ rb_not_started() {
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
   JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
-  for k in host uuid task status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
+  for k in host uuid job status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
-  job_write
+  # no room for the new file: the job's own file comes back as it was (a rename needs no room), not the rollback's
+  job_write || mv -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/job" 2>/dev/null
   rm -f "$JOB_DIR/job.before_rollback"
   [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
   close_masters
@@ -4297,19 +5927,31 @@ finish() {   # finish <status>
   case $1 in fail|cancelled)
     if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
       hold_lock "changes were made and not undone"
+    fi
+    # nothing to undo: the lock goes, so the general advice (roll back, the lock is kept) is replaced
+    if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && [ "${JOB[error_action]:-}" = "$(action_for "${JOB[error]:-}")" ]; then
+      case ${JOB[error]:-} in
+        cancelled) JOB[error_action]="Cancelled before anything was changed: there is nothing to roll back, and the HA lock is released" ;;
+        state_write_failed) JOB[error_action]="Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then run again (nothing was changed, and the HA lock is released)" ;;
+      esac
     fi ;;
   rollback_failed)
     { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback did not finish" ;;
+  rollback_cancelled)
+    [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback was cancelled" ;;
   esac
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
-    local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-${LAST_ACTION#* } ${LAST_ARGS}}
+    local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-$(last_cmd)}
     JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200) JOB[blocked_reason]=${RB_BLOCK_REASON:-no_answer}
     case ${JOB[blocked_reason]} in
       connection_gone) JOB[error_action]="The connection to $bn is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
       still_running) JOB[error_action]="A command still runs on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
+      check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
       *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
     esac
+    # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
+    if group_down; then JOB[group_down]=yes; JOB[error_action]="$(group_down_note). ${JOB[error_action]}"; fi
   fi
   # a rollback without abandoned nodes: what was left there, and what to do before such a machine starts again
   if [ ${#ABANDON[@]} -gt 0 ]; then
@@ -4317,8 +5959,10 @@ finish() {   # finish <status>
   fi
   # the locks first, the final state last: a status call that sees the job ended ends its ssh connections, and the
   # group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
-  # is seen with that end (ha_watch.sh, the manager, job_state), not as interrupted
-  JOB[ending]=$1; job_write
+  # is seen with that end (the watch, the manager, job_state), not as interrupted
+  # no room for a new file: the line is added to the one there (a few bytes, usually in its last block), so the job
+  # is not taken as killed (interrupted) after it ended
+  JOB[ending]=$1; job_write || { printf 'ending=%s\n' "$1" >> "$JOB_DIR/job"; } 2>/dev/null || log "the end ($1) could not be written to the job file"
   if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn
   else
     # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
@@ -4335,7 +5979,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|rb_down_at|master_start_at|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result|run_warnings) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
   # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
@@ -4348,7 +5992,7 @@ fi
 RB_BEGUN=0
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
-JOB[task]=$([ "$MODE" = apply ] && echo ha_apply_config || echo ha_add_nodes)
+JOB[task]=ha_task JOB[job]=$JOB_KIND
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AUTO_ROLLBACK" = 1 ] && echo yes || echo no); fi
 # the step table first, so the first state the manager sees already has a running step
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then
@@ -4400,8 +6044,7 @@ if [ "$ACTION" = rollback ]; then
     if [ -s "$JOB_DIR/inflight" ]; then
       read -r ih ia irest < "$JOB_DIR/inflight"
       if [ -n "${ih:-}" ] && ! is_abandoned "$ih" && may_still_run "$ia"; then
-        [[ " ${JOB[lost_nodes]:-} " == *" $ih "* ]] || JOB[lost_nodes]+="${JOB[lost_nodes]:+ }$ih"
-        JOB[lost_actions]+="$ih $ia${irest:+ $irest};"
+        lost_add "$ih" "$ih $ia${irest:+ $irest}"
         log "the job was interrupted while $ih ran $ia: checked there before its undo"
       fi
       rm -f "$JOB_DIR/inflight"
@@ -4466,6 +6109,7 @@ if [ "$ACTION" = rollback ]; then
     rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; rb_result; [ -n "$RB_ACTION" ] && JOB[error_action]=$RB_ACTION; finish rolled_back; }
     rb_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
   fi
+  [ $rb = 3 ] && { rb_cancelled; finish rollback_cancelled; }
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
   rb_incomplete
@@ -4531,59 +6175,32 @@ if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
     nc_set "$h" node_env_mismatch "$(env_mismatch_msg "$h")"
   done
 fi
-if [ "$MODE" = apply ]; then
-  # apply: what changed on each node and how to apply it, then the same run loop
-  if [ -z "$ENV_FAIL_MSG" ]; then
-    ap_detect || { JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
-  fi
+if [ "$MODE" = restart ]; then
+  # restart: every node of the group stops and starts again from the old master; no file is changed
   if [ "$CANCEL" = 1 ]; then
-    JOB[error]=cancelled JOB[message]="cancelled while the changed settings were read: nothing was changed on the nodes"
+    JOB[error]=cancelled JOB[message]="cancelled while the nodes were checked: nothing was changed on the nodes"
     JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
   fi
-  # M11: this server too (a settings apply has no preflight step)
+  # M11: this server too (a restart has no preflight step)
   sa_check "$L" $SA_L_SERVERS || { JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
+  FULL_RESTART=1
+  fr_collect
   ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
   build_steps
   for i in "${!ki[@]}"; do
     case ${ki[$i]} in precheck|node_check) S_STATE[$i]=${ks[$i]}; S_DETAIL[$i]=${kd[$i]} ;; esac
   done
   steps_write
-  write_plan_apply
+  write_plan_restart
   if [ -n "$ENV_FAIL_MSG" ]; then
     JOB[error]=node_env_mismatch; JOB[message]=$ENV_FAIL_MSG; JOB[error_action]=$(action_for node_env_mismatch); finish fail
   fi
-  if [ "$AP_OVERALL" = 9 ]; then
-    JOB[error]=config_change_refused; JOB[message]=$AP_REFUSE_MSG; JOB[error_action]=$(action_for config_change_refused); finish fail
-  fi
-  # row 282: the changed files and keys that need the restart ("<host> <file> <key>"), so a run can be held to the plan
-  # the user saw (--plan-uuid); the apply is always the full restart, so the list is what decides
-  for e in "${AP_CHANGES[@]}"; do tsplit "$e"; [ "${TF[6]}" -ge 2 ] && printf '%s %s %s\n' "${TF[0]}" "${TF[1]}" "${TF[2]}"; done | sort -u > "$JOB_DIR/ap_judgment" 2>/dev/null || state_full
   [ "$ACTION" = plan ] && finish success
-  if [ -n "$PLAN_UUID" ]; then
-    pj="${JOB_DIR%/*}/$PLAN_UUID/ap_judgment"
-    if [ ! -f "$pj" ]; then
-      JOB[error]=plan_changed JOB[message]="the plan $PLAN_UUID has no judgment to compare with (it is not a settings apply plan of this host, or it is gone)"
-      JOB[error_action]=$(action_for plan_changed); finish fail
-    fi
-    if ! cmp -s "$pj" "$JOB_DIR/ap_judgment"; then
-      JOB[plan_changed]="plan: $(tr '\n' ',' < "$pj" | sed 's/,$//'); now: $(tr '\n' ',' < "$JOB_DIR/ap_judgment" | sed 's/,$//')"
-      JOB[error]=plan_changed JOB[message]="the settings changed since the plan $PLAN_UUID: the changed files and keys differ (${JOB[plan_changed]}; each is <host> <file> <key>)"
-      JOB[error_action]=$(action_for plan_changed); finish fail
-    fi
-  fi
-  # row 272: nothing needs a restart: the run only keeps the copies of the applied settings (apply_none)
-  [ "$AP_OVERALL" = 0 ] && { JOB[apply_none]=yes; job_write; }
-  if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 4 ] && [ "$CONFIRM_FULL" != 1 ]; then
+  if [ "$CONFIRM_FULL" != 1 ]; then
     JOB[error]=confirm_full_restart
     JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
     JOB[error_action]=$(action_for confirm_full_restart); finish fail
   fi
-  # disabled: apply always does a full restart (no node restart to confirm)
-  # if [ "$RESTART_LATER" = 0 ] && [ "$AP_OVERALL" = 2 ] && [ "$CONFIRM_NODE" != 1 ]; then
-  #   local_r=""; for h in $(existing_order); do [ "${AP_LEVEL[$h]}" -ge 2 ] && local_r+="${local_r:+, }$h"; done
-  #   JOB[error]=confirm_node_restart; JOB[message]="these nodes restart one by one (the master keeps running): $local_r"
-  #   JOB[error_action]=$(action_for confirm_node_restart); finish fail
-  # fi
 else
 name_check
 archive_check
@@ -4659,8 +6276,8 @@ fi
 
 fi   # add mode
 
-# late_steps_only <index>: from that step on only tidying is left (cleanup, the copies of the applied settings)
-late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup|apply_mark) ;; *) return 1 ;; esac; done; return 0; }
+# late_steps_only <index>: from that step on only tidying is left (cleanup)
+late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup) ;; *) return 1 ;; esac; done; return 0; }
 failed_at=-1
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
@@ -4670,7 +6287,11 @@ for i in "${!S_ID[@]}"; do
     CANCEL_IGNORED=1 JOB[cancel_ignored]=yes; job_write
     log "cancel requested after the changes were done (at ${S_ID[$i]}): not taken, the job finishes"
   fi
-  if [ "$CANCEL" = 1 ] && [ "${CANCEL_IGNORED:-0}" = 0 ]; then FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
+  if [ "$CANCEL" = 1 ] && [ "${CANCEL_IGNORED:-0}" = 0 ]; then
+    FAIL_CODE=cancelled; FAIL_MSG="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}${S_DB[$i]:+ ${S_DB[$i]}} (step $((i + 1)))"
+    # the background heartbeat starts sent by the steps before are ended below (as after a failure)
+    failed_at=$i; break
+  fi
   step_set "$i" running
   log "step $((i + 1))/${#S_ID[@]} ${S_ID[$i]}${S_NODE[$i]:+ [${S_NODE[$i]}]}${S_DB[$i]:+ [${S_DB[$i]}]}"
   FAIL_CODE="" FAIL_MSG=""
@@ -4688,10 +6309,14 @@ for i in "${!S_ID[@]}"; do
     # still run there is checked by the rollback first, as for a lost connection
     state_full
     if [ "$NO_RESULT" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
-      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+      lost_add "${LAST_ACTION%% *}" "$(last_call)"
     fi
     FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} could not be followed: $FAIL_MSG"
     FAIL_CODE=state_write_failed
+  elif [ "$CANCEL" = 1 ] && { [ "$FAIL_CODE" = cancelled ] || [ "$CANCEL_KILLED" = 1 ]; }; then
+    # ended by the cancel (a start it waited for was ended there): cancelled, also when the call that ended it got no
+    # answer (left_starting <node>:unknown; start_kill put the node in lost_nodes: the rollback checks it first)
+    FAIL_CODE=cancelled
   elif [ "$FAIL_CODE" = master_changed ]; then :
   elif [ "$FAIL_CODE" = master_start_stalled ]; then
     # the step's own finding: the old master did not become active (a status call without an answer counts as no
@@ -4701,21 +6326,30 @@ for i in "${!S_ID[@]}"; do
       why="got no answer"; [ "$TIMED_OUT" = 1 ] && why="got no answer in time"; [ "$CONN_LOST" = 1 ] && why="got no answer (the connection broke)"
       FAIL_MSG+="; the last call to ${LAST_ACTION%% *} (${LAST_ACTION#* }) $why"
     fi
+  elif [ "$UNSENT_NO_ANSWER" = 1 ]; then
+    # the node did not answer before anything was sent there: nothing can still run (no_answer, not no_response)
+    FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} before ${LAST_ACTION#* } was sent (nothing was started there): $FAIL_MSG"
   elif [ "$TIMED_OUT" = 1 ]; then
     if may_still_run "${LAST_ACTION#* }"; then FAIL_CODE=no_response; FAIL_MSG="no answer in time: $FAIL_MSG"
       # as for a broken connection: a later rollback checks first that the command no longer runs there
-      JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+      lost_add "${LAST_ACTION%% *}" "$(last_call)"
     else FAIL_CODE=no_answer; FAIL_MSG="no answer in time from ${LAST_ACTION%% *} (${LAST_ACTION#* }), taken as a lost connection: $FAIL_MSG"
     fi
+  elif [ "$CONN_LOST" = 1 ] && [ "${LAST_ACTION#* }" = watch ]; then
+    # the connection to a stopped node of the group, watched while the old master was not active, is gone (M-03):
+    # nothing of the job runs there, but the rollback cannot log in there again: blocked as well
+    FAIL_CODE=connection_lost; STOP_BLOCKED=1
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
   elif [ "$NO_RESULT" = 1 ] && [ "$MAY_HAVE_RUN" = 1 ] && may_still_run "${LAST_ACTION#* }"; then
     # a lost connection, or another ssh failure, under a command that may still run there (V6): blocked
     FAIL_CODE=connection_lost; [ "$CONN_LOST" = 1 ] || FAIL_CODE=ssh_failed
     STOP_BLOCKED=1
-    JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+    # added to what is there (the nodes started with the old master whose stop got no answer, fr_wait_master)
+    lost_add "${LAST_ACTION%% *}" "$(last_call)"
     FAIL_MSG="no result from ${LAST_ACTION%% *} while ${LAST_ACTION#* } ran; it may still be running there: $FAIL_MSG"
   elif [ "$NO_RESULT" = 1 ]; then
     # a quick command: rolled back; a node whose connection is gone keeps its lines for a later rollback
-    if [ "$CONN_LOST" = 1 ]; then FAIL_CODE=connection_lost; JOB[lost_nodes]="${LAST_ACTION%% *}"; JOB[lost_actions]="${LAST_ACTION} ${LAST_ARGS};"
+    if [ "$CONN_LOST" = 1 ]; then FAIL_CODE=connection_lost; lost_add "${LAST_ACTION%% *}" "$(last_call)"
     else FAIL_CODE=ssh_failed
     fi
   fi
@@ -4727,6 +6361,20 @@ for i in "${!S_ID[@]}"; do
   failed_at=$i
   break
 done
+RUN_DONE=1
+
+# stopped (a cancel or a failure) after background heartbeat starts of the full restart were sent and before their end
+# was read: they are ended now (left_starting; a node whose start could not be ended goes into lost_nodes, so a
+# rollback checks it first), so none runs unwatched and no undo stops a node while its start still runs. Not after
+# master_start_stalled: the old master is left as it is there (the nodes started with it were stopped)
+if [ "$failed_at" -ge 0 ] && [ ${#BG_PENDING[@]} -gt 0 ] && [ "$FAIL_CODE" != master_start_stalled ]; then
+  # (also with the job folder full: the start is ended all the same; left_starting may then not be written)
+  log "stopped: the heartbeat starts sent before (${!BG_PENDING[*]}) are ended unless they have ended"
+  ls0=${JOB[left_starting]:-}
+  bg_pending_kill
+  FAIL_MSG+="; the heartbeat starts sent before: $BGK_NOTE"
+  [ "${JOB[left_starting]:-}" = "$ls0" ] || FAIL_MSG+=" (left: ${JOB[left_starting]})"
+fi
 
 if [ "$failed_at" -lt 0 ]; then
   # the copies of the edited files (<file>.bak.<job>.<step>) stay for reference
@@ -4749,8 +6397,19 @@ if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ] || [ "$FA
 fi
 if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
-  # and calls rollback (the lock stays until then)
+  # and calls rollback (the lock stays until then). Reported as a stop without the automatic rollback: the changes
+  # so far and the command that may still run (remote_maybe_running)
+  report_stop "$failed_at"
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
+  # the job's connection to that node is gone (M-03: connection_lost): the rollback needs the passwords again there
+  if [ "$CONN_LOST" = 1 ]; then
+    RB_BLOCK_REASON=${RB_BLOCK_REASON:-connection_gone}
+    if [ "${LAST_ACTION#* }" = watch ]; then
+      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} (stopped by the job, watched while the old master was not active) broke, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked, the lock stays)"
+    else
+      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} broke while ${LAST_ACTION#* } may still run there, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked, the lock stays)"
+    fi
+  fi
   RB_BLOCK_REASON=${RB_BLOCK_REASON:-no_answer}
   finish rollback_blocked
 fi
@@ -4786,7 +6445,13 @@ if [ $rb = 0 ]; then
   [ "$FAIL_CODE" = cancelled ] && finish cancelled
   finish fail
 fi
-JOB[undone]=partly
+# nothing undone (cancelled, blocked or failed at its first undo): no
+JOB[undone]=partly; [ "$RB_DONE_N" = 0 ] && JOB[undone]=no
+if [ $rb = 3 ]; then
+  JOB[auto_rollback_result]=rollback_cancelled
+  rb_cancelled auto
+  finish rollback_cancelled
+fi
 [ -n "$RB_FAILS$RB_NOTE" ] && JOB[message]="$FAIL_MSG; could not undo${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
 if [ $rb = 2 ]; then
   JOB[auto_rollback_result]=rollback_blocked
@@ -4794,7 +6459,6 @@ if [ $rb = 2 ]; then
   finish rollback_blocked
 fi
 JOB[auto_rollback_result]=rollback_failed
-[ "$MODE" = apply ] && [ -n "$RB_FAILS" ] && JOB[error_action]="Undoing failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}). The rollback starts HA again with the setting files as they are now: the cause may be the changed settings. $(ap_copies_note). Then roll this job back again"
 JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
 finish rollback_failed
 }

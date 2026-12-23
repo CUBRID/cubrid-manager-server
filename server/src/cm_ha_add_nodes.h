@@ -17,7 +17,7 @@
  */
 
 /*
- * cm_ha_add_nodes.h - tasks that run the HA node-adding script ($CUBRID/share/cms/ha_add_nodes.sh)
+ * cm_ha_add_nodes.h - the task that runs the HA job script ($CUBRID/share/cms/ha_task.sh)
  */
 
 #ifndef _CM_HA_ADD_NODES_H_
@@ -26,17 +26,13 @@
 #include "json/json.h"
 
 #if !defined(WINDOWS)
-int ext_ha_check_ssh (Json::Value &request, Json::Value &response);
-int ext_ha_add_nodes (Json::Value &request, Json::Value &response);
-int ext_ha_apply_config (Json::Value &request, Json::Value &response);
-int ext_ha_add_nodes_status (Json::Value &request, Json::Value &response);
-int ext_ha_add_nodes_cancel (Json::Value &request, Json::Value &response);
+int ext_ha_task (Json::Value &request, Json::Value &response);
 
 #include <string>
 /* an HA job lock that refuses the general HA and database tasks on this host (see ha_job_lock_refuses ()) */
 struct ha_job_lock_info
 {
-  std::string owner, host, task, since, why;
+  std::string owner, host, task, job, since, why;
   bool local;
 };
 bool ha_job_lock_refuses (const std::string &ignore_uuid, ha_job_lock_info *info);

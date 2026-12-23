@@ -99,15 +99,8 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"getserverinfo", 0, ext_get_server_info, AU_ANY},
   {"force_logout", 0, ext_force_logout, AU_ADMIN},
 #if !defined(WINDOWS)
-  /* HA node adding: the work is done by $CUBRID/share/cms/ha_add_nodes.sh (cm_ha_add_nodes.cpp) */
-  {"ha_check_ssh", 0, ext_ha_check_ssh, AU_ADMIN},
-  {"ha_add_nodes", 0, ext_ha_add_nodes, AU_ADMIN},
-  {"ha_add_nodes_status", 0, ext_ha_add_nodes_status, AU_ADMIN},
-  {"ha_add_nodes_cancel", 0, ext_ha_add_nodes_cancel, AU_ADMIN},
-  /* applying changed HA settings to a running group: the same script (--mode apply) and the same jobs */
-  {"ha_apply_config", 0, ext_ha_apply_config, AU_ADMIN},
-  {"ha_apply_config_status", 0, ext_ha_add_nodes_status, AU_ADMIN},
-  {"ha_apply_config_cancel", 0, ext_ha_add_nodes_cancel, AU_ADMIN},
+  /* HA jobs (node adding, group restart): the work is done by $CUBRID/share/cms/ha_task.sh (cm_ha_add_nodes.cpp) */
+  {"ha_task", 0, ext_ha_task, AU_ADMIN},
 #endif
   {NULL, 0, NULL, 0}
 };

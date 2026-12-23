@@ -2059,6 +2059,7 @@ ut_ha_job_lock_check (nvplist *req, nvplist *res, char *_dbmt_error)
   nv_add_nvp (res, "lock_owner", info.owner.c_str ());
   nv_add_nvp (res, "lock_host", info.host.c_str ());
   nv_add_nvp (res, "lock_task", info.task.c_str ());
+  nv_add_nvp (res, "lock_job", info.job.c_str ());
   nv_add_nvp (res, "lock_since", info.since.c_str ());
   snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", ha_job_lock_note (info).c_str ());
   return ERR_WITH_MSG;
