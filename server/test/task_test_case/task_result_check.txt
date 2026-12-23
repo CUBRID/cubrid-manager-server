@@ -335,6 +335,10 @@ getdbmode
 setsysparam_cmconf
 setsysparam_nullconf,failure
 setsysparam_cubridconf
+
+// cas_mon_act_session counts the busy CAS of the running brokers. After
+// broker_restart above, the broker starts the CAS again and it is idle, so the
+// answer is 0 (CBRD-28648). Engines before CBRD-28648 left the entry busy.
 getdiagdata
 getdiagdata_optional
 killprocess
