@@ -141,7 +141,8 @@ namespace
   bool valid_ipv4 (const string &s)
   {
     struct in_addr a;
-    return s.size () <= 15 && s.find_first_not_of ("0123456789.") == string::npos && inet_pton (AF_INET, s.c_str (), &a) == 1;
+    return s.size () <= 15 && s.find_first_not_of ("0123456789.") == string::npos
+	   && inet_pton (AF_INET, s.c_str (), &a) == 1;
   }
 
   bool valid_fp (const string &s)
@@ -645,7 +646,8 @@ namespace
 	      }
 	    return false;
 	  }
-	if ((job["status"] == "running" || job["status"] == "interrupted") && job["action"] != "plan" && job["action"] != "cleanup")
+	if ((job["status"] == "running" || job["status"] == "interrupted") && job["action"] != "plan"
+	    && job["action"] != "cleanup")
 	  {
 	    *why = "job " + uuid + " stopped without finishing (interrupted); roll it back first";
 	    return true;
@@ -656,10 +658,10 @@ namespace
       {
 	/* rollback_blocked, or a job that stopped with its changes not undone or with the HA group stopped */
 	std::map<string, string> job = valid_uuid (uuid) ? key_values (state_of (jobs_root () + "/" + uuid, "job"))
-	  : std::map<string, string> ();
+				       : std::map<string, string> ();
 	*why = "job " + uuid + " stopped (" + (job["status"].empty () ? string ("rollback_blocked") : job["status"])
-	  + (job["error"].empty () ? string ("") : ": " + job["error"])
-	  + (job["group_down"] == "yes" ? string (", the HA group is stopped") : string ("")) + "); roll it back first";
+	       + (job["error"].empty () ? string ("") : ": " + job["error"])
+	       + (job["group_down"] == "yes" ? string (", the HA group is stopped") : string ("")) + "); roll it back first";
 	return !mine;
       }
     if (what == "starting" && time (NULL) - atol (a.c_str ()) < 60)
@@ -788,7 +790,8 @@ namespace
 	std::istringstream was (content);
 	string w, u, e, t;
 	was >> w >> u >> e >> t;
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + (t.empty () ? string ("") : " " + t) + "\n";
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL));
+	line += (t.empty () ? string ("") : " " + t) + "\n";
 	ftruncate (fd, 0);
 	pwrite (fd, line.data (), line.size (), 0);
       }
@@ -832,8 +835,8 @@ namespace
     const vector<string> *env;	/* NULL: the manager's environment */
     pid_t *detached;		/* detach_twice: the program's pid, or -1 when it could not be forked */
     int *exec_error;		/* detach_twice: 0 when the program started, else the errno of why not */
-    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), keep_fd2 (-1), keep_fd3 (-1), detach_twice (false), env (NULL),
-      detached (NULL), exec_error (NULL)
+    spawn_opts () : in_fd (-1), out_fd (-1), err_fd (-1), keep_fd (-1), keep_fd2 (-1), keep_fd3 (-1),
+      detach_twice (false), env (NULL), detached (NULL), exec_error (NULL)
     {
     }
   };
@@ -1434,7 +1437,8 @@ namespace
    * two requests that mark the same job at once do not write into one file (the last rename wins, both whole) */
   string status_tmp (const string &dir)
   {
-    return dir + "/job.tmp.status." + std::to_string ((long) getpid ()) + "." + std::to_string ((long) syscall (SYS_gettid));
+    long tid = (long) syscall (SYS_gettid);
+    return dir + "/job.tmp.status." + std::to_string ((long) getpid ()) + "." + std::to_string (tid);
   }
 
   /* a job that died after deciding its end: the job file gets that status (the rest of the file is already final) */
@@ -1469,7 +1473,7 @@ namespace
       {
 	string no = job["step_no"], name = job["step_name"];
 	return "during the rollback"
-	  + (no.empty () ? string ("") : ", step " + no + (name.empty () ? string ("") : " (" + name + ")"));
+	       + (no.empty () ? string ("") : ", step " + no + (name.empty () ? string ("") : " (" + name + ")"));
       }
     string run, fail, pend, last;
     for (const string &l : split (state_of (dir, "steps"), '\n'))
@@ -1561,22 +1565,25 @@ namespace
     /* a plan changes nothing; a cleanup only removes the databases the job kept (a second one removes the rest) */
     string act = job["action"];
     string tail = act == "plan" ? string ("; a plan changes nothing on the nodes")
-      : act == "cleanup" ? string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
-      : string ("; what it changed so far stays until it is rolled back");
+		  : act == "cleanup" ?
+		  string ("; a cleanup only removes the old database folders the job kept aside, some may be gone already")
+		  : string ("; what it changed so far stays until it is rolled back");
     string again = act == "plan" ? string ("Run the plan again.")
-      : act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") : action_of ("interrupted");
+		   : act == "cleanup" ? string ("Run the cleanup again: it removes the kept folders that are left.") :
+		   action_of ("interrupted");
     /* the job folder cannot be written (read-only, or its disk is full): the script could not record its end there
        either, so the message does not say it was killed, and the folder has to be writable before anything else */
     auto unwritable = [&] ()
     {
       job["message"] = "the job stopped without recording its end (its folder " + dir
-	+ " cannot be written: read-only or full) " + at + tail;
+		       + " cannot be written: read-only or full) " + at + tail;
       again[0] = (char) tolower ((unsigned char) again[0]);
       job["error_action"] = "Make " + dir + " writable again (free space on its disk, or a read-only mount), then " + again;
       /* not recorded, so each call marks it again: the end is the last write of its job file or log (not now) */
       struct stat st;
       time_t last = 0;
-      for (const char *f : { "/job", "/log" })
+      const char *files[] = { "/job", "/log" };
+      for (const char *f : files)
 	{
 	  if (stat ((dir + f).c_str (), &st) == 0 && st.st_mtime > last)
 	    {
@@ -1632,8 +1639,8 @@ namespace
   vector<string> ssh_env (const vector<string> &extra)
   {
     const char *drop[] = { "SSH_ASKPASS=", "SSH_ASKPASS_REQUIRE=", "SSH_AUTH_SOCK=", "DISPLAY=", "HA_ASKPASS_FIFO=", "HA_TASK_MODE=",
-      "LC_ALL=", "LANG=", "LANGUAGE="
-    };
+			   "LC_ALL=", "LANG=", "LANGUAGE="
+			 };
     vector<string> env;
     for (char **e = environ; e != NULL && *e != NULL; e++)
       {
@@ -1694,29 +1701,29 @@ namespace
   string common_ssh_config ()
   {
     return string ("Host *\n"
-	   "  IgnoreUnknown ChallengeResponseAuthentication\n"
-	   "  LogLevel INFO\n"
-	   "  CanonicalizeHostname no\n"
-	   "  ControlMaster no\n"
-	   "  BatchMode yes\n"
-	   "  PubkeyAuthentication no\n"
-	   "  GSSAPIAuthentication no\n"
-	   "  HostbasedAuthentication no\n"
-	   "  PasswordAuthentication no\n"
-	   "  KbdInteractiveAuthentication no\n"
-	   "  ChallengeResponseAuthentication no\n"
-	   "  ProxyJump none\n"
-	   "  StrictHostKeyChecking yes\n"
-	   "  GlobalKnownHostsFile /dev/null\n"
-	   "  UpdateHostKeys no\n"
-	   "  CheckHostIP no\n"
-	   "  ConnectTimeout 10\n"
-	   "  ServerAliveInterval 15\n"
-	   "  ServerAliveCountMax 12\n"
-	   "  ForwardAgent no\n"
-	   "  ForwardX11 no\n"
-	   "  ClearAllForwardings yes\n"
-	   "  EscapeChar none\n") + system_ssh_include ();
+		   "  IgnoreUnknown ChallengeResponseAuthentication\n"
+		   "  LogLevel INFO\n"
+		   "  CanonicalizeHostname no\n"
+		   "  ControlMaster no\n"
+		   "  BatchMode yes\n"
+		   "  PubkeyAuthentication no\n"
+		   "  GSSAPIAuthentication no\n"
+		   "  HostbasedAuthentication no\n"
+		   "  PasswordAuthentication no\n"
+		   "  KbdInteractiveAuthentication no\n"
+		   "  ChallengeResponseAuthentication no\n"
+		   "  ProxyJump none\n"
+		   "  StrictHostKeyChecking yes\n"
+		   "  GlobalKnownHostsFile /dev/null\n"
+		   "  UpdateHostKeys no\n"
+		   "  CheckHostIP no\n"
+		   "  ConnectTimeout 10\n"
+		   "  ServerAliveInterval 15\n"
+		   "  ServerAliveCountMax 12\n"
+		   "  ForwardAgent no\n"
+		   "  ForwardX11 no\n"
+		   "  ClearAllForwardings yes\n"
+		   "  EscapeChar none\n") + system_ssh_include ();
   }
 
   bool write_file (const string &path, const string &data, mode_t mode)
@@ -1867,7 +1874,8 @@ namespace
       {
 	return "";
       }
-    vector<string> mine = type == "ssh-rsa" ? vector<string> { "rsa-sha2-512", "rsa-sha2-256" } : vector<string> { type };
+    vector<string> mine = type == "ssh-rsa" ? vector<string> { "rsa-sha2-512", "rsa-sha2-256" } :
+			  vector<string> { type };
     string out;
     for (const string &m : mine)
       {
@@ -1892,7 +1900,10 @@ namespace
   /* an ssh failure before the login, by what ssh printed */
   void classify_ssh_error (node_result *r, const string &err)
   {
-    auto has = [&] (const char *s) { return err.find (s) != string::npos; };
+    auto has = [&] (const char *s)
+    {
+      return err.find (s) != string::npos;
+    };
     if (has ("Could not resolve hostname"))
       {
 	set_error (r, "name_unresolved", "the name cannot be resolved on this server");
@@ -1938,7 +1949,8 @@ namespace
       string out, err;
       vector<string> env = ssh_env ({ });
       double limit = (double) (deadline - now_ms ()) / 1000;
-      run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, target (*r) }, &env, NULL, &out, &err, limit > 12 ? 12 : limit < 1 ? 1 : limit);
+      run_cmd ({ t.keyscan, "-T", "10", "-p", r->port, target (*r) }, &env, NULL, &out, &err,
+	       limit > 12 ? 12 : limit < 1 ? 1 : limit);
       for (const string &line : split (out, '\n'))
 	{
 	  std::istringstream in (line);
@@ -2033,7 +2045,8 @@ namespace
     r->kh = kh;
     if (r->alg.empty ())
       {
-	set_error (r, "ssh_failed", "the confirmed host key is " + match->type + ", which this server's ssh settings do not allow;"
+	set_error (r, "ssh_failed", "the confirmed host key is " + match->type +
+		   ", which this server's ssh settings do not allow;"
 		   " check the node again and confirm the key shown then");
 	return;
       }
@@ -2107,8 +2120,8 @@ namespace
   bool master_alive (const ssh_tools &t, const string &ctl, double limit_sec)
   {
     vector<string> env = ssh_env ({ });
-    return run_cmd ({ t.ssh, "-F", "/dev/null", "-o", "ControlPath=" + ctl, "-O", "check", "ha_node" }, &env, NULL, NULL, NULL,
-		    limit_sec) == 0;
+    return run_cmd ({ t.ssh, "-F", "/dev/null", "-o", "ControlPath=" + ctl, "-O", "check", "ha_node" },
+		    &env, NULL, NULL, NULL, limit_sec) == 0;
   }
 
   void master_exit (const ssh_tools &t, const string &ctl)
@@ -2126,7 +2139,8 @@ namespace
    * is written once. A second reader after that means the server asked for something more (a one-time code, a
    * new password): nothing is answered and ssh is stopped. The password is wiped in every case.
    */
-  void master_login (const ssh_tools &t, const string &cfg, const string &dir, node_result *r, string &pw, long long deadline)
+  void master_login (const ssh_tools &t, const string &cfg, const string &dir, node_result *r, string &pw,
+		     long long deadline)
   {
     string fifo = dir + "/pw." + random_hex (8);
     int log_fd = open (r->log.c_str (), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -2138,8 +2152,8 @@ namespace
 	return;
       }
     vector<string> argv = { t.ssh, "-M", "-N", "-f", "-o", "ControlMaster=yes", "-o", "ControlPersist=yes", "-o", "BatchMode=no",
-      "-o", "PreferredAuthentications=" + r->auth, "-o", "NumberOfPasswordPrompts=1"
-    };
+			    "-o", "PreferredAuthentications=" + r->auth, "-o", "NumberOfPasswordPrompts=1"
+			  };
     if (r->auth == "password")
       {
 	argv.insert (argv.end (), { "-o", "PasswordAuthentication=yes" });
@@ -2282,7 +2296,8 @@ namespace
 	      }
 	  }
       }
-    else if (log.find ("Permission denied") != string::npos || log.find ("Too many authentication failures") != string::npos)
+    else if (log.find ("Permission denied") != string::npos
+	     || log.find ("Too many authentication failures") != string::npos)
       {
 	if (!given)
 	  {
@@ -2291,7 +2306,8 @@ namespace
 	else
 	  {
 	    /* ssh says the same for all of these; only the node's sshd log tells them apart */
-	    set_error (r, "auth_failed", "the node refused the login of " + r->user + ": a wrong password, a locked account (faillock),"
+	    set_error (r, "auth_failed", "the node refused the login of " + r->user +
+		       ": a wrong password, a locked account (faillock),"
 		       " an account that may not log in (AllowUsers, DenyUsers, pam_access), an expired password, or too many"
 		       " tries (MaxAuthTries)");
 	  }
@@ -2338,7 +2354,8 @@ namespace
   bool remove_control_dir (const ssh_tools &t, const string &d)
   {
     string prefix = cubrid_dir () + "/tmp/hs";
-    if (d.compare (0, prefix.size (), prefix) != 0 || d.find ('/', prefix.size ()) != string::npos || d.size () <= prefix.size ())
+    if (d.compare (0, prefix.size (), prefix) != 0 || d.find ('/', prefix.size ()) != string::npos
+	|| d.size () <= prefix.size ())
       {
 	return true;
       }
@@ -2439,7 +2456,8 @@ namespace
     while ((e = readdir (dp)) != NULL)
       {
 	string name = e->d_name;
-	if (name.size () == 10 && name.compare (0, 2, "hs") == 0 && name.find_first_not_of ("0123456789abcdef", 2) == string::npos)
+	if (name.size () == 10 && name.compare (0, 2, "hs") == 0
+	    && name.find_first_not_of ("0123456789abcdef", 2) == string::npos)
 	  {
 	    found.push_back (tmp + "/" + name);
 	  }
@@ -2491,7 +2509,8 @@ namespace
     string s = "# written by the manager for one run of ha_add_nodes; it holds no secret\n";
     for (const node_result &r : nodes)
       {
-	s += "Host " + r.host + "\n  HostName " + target (r) + "\n	Port " + r.port + "\n  User " + r.user + "\n  ControlPath " + r.ctl
+	s += "Host " + r.host + "\n  HostName " + target (r) + "\n	Port " + r.port + "\n  User " + r.user + "\n  ControlPath " +
+	     r.ctl
 	     + "\n  UserKnownHostsFile " + r.kh + "\n  HostKeyAlgorithms " + r.alg + "\n  HostKeyAlias " + r.alias + "\n";
       }
     return s + common_ssh_config ();
