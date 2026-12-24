@@ -813,6 +813,7 @@ namespace
     string db, node, kind;	/* kind: node | replica */
     string copy_log_path;	/* empty: -r only */
     bool applies = false;
+    bool hb_known = false;	/* the heartbeat list was read: node_state, applies and the processes are known */
     string node_state;
     hb_proc copylog, applylog;
     bool has_copylog = false, has_applylog = false;
@@ -849,8 +850,10 @@ namespace
     v["node_state"] = p.node_state.empty () ? Json::Value (Json::nullValue) : Json::Value (p.node_state);
     v["kind"] = p.kind;
     v["copy_log_path"] = p.copy_log_path.empty () ? Json::Value (Json::nullValue) : Json::Value (p.copy_log_path);
-    v["applies"] = p.applies;
-    if (p.has_copylog)
+    /* not known (the heartbeat list could not be read, or it does not show that node's state): no value, not "does not
+       apply" or "not running" */
+    v["applies"] = p.hb_known && !p.node_state.empty () ? Json::Value (p.applies) : Json::Value (Json::nullValue);
+    if (p.hb_known && p.has_copylog)
       {
 	Json::Value c;
 	c["state"] = p.copylog.state;
@@ -861,7 +864,7 @@ namespace
       {
 	v["copylogdb"] = Json::Value (Json::nullValue);
       }
-    if (p.has_applylog)
+    if (p.hb_known && p.has_applylog)
       {
 	Json::Value a;
 	a["state"] = p.applylog.state;
@@ -913,7 +916,8 @@ namespace
       }
     if (r.timed_out)
       {
-	add_error (errors, "all", "timeout", "applyinfo did not end in " + std::to_string (limit_ms / 1000) + " s and was stopped");
+	add_error (errors, "all", "timeout",
+		   "applyinfo did not end in " + std::to_string (limit_ms / 1000) + " s and was stopped");
       }
     if (r.exec_failed)
       {
@@ -1006,7 +1010,8 @@ namespace
 	else if (lower (t).find ("connect") != string::npos || lower (t).find ("server") != string::npos)
 	  {
 	    string code = conn_error_code (t, p.node);
-	    add_error (errors, code == "local_server_down" ? "applied" : code == "peer_server_down" ? "active" : "unknown", code, t);
+	    string sec = code == "local_server_down" ? "applied" : code == "peer_server_down" ? "active" : "unknown";
+	    add_error (errors, sec, code, t);
 	  }
 	else if (t.compare (0, 5, "Time:") == 0 || t.find ("previous error") != string::npos)
 	  {
@@ -1023,7 +1028,8 @@ namespace
       {
 	v["apply_delay"] = Json::Value (Json::nullValue);
 	got["apply_delay"] = false;
-	add_error (errors, "apply_delay", "apply_delay_dropped", "the copy log could not be read, so the apply delay is not meaningful");
+	add_error (errors, "apply_delay", "apply_delay_dropped",
+		   "the copy log could not be read, so the apply delay is not meaningful");
       }
 
     int want = 1 + (want_copied ? 2 : 0), have = (got["active"] ? 1 : 0);
@@ -1084,6 +1090,39 @@ namespace
     return true;
   }
 
+  /* the state of the pair's node and its log copy and apply processes from the heartbeat list (all=yes and one pair
+     alike); the applylogdb is the one on the pair's log copy folder (copy_log_path, else its copylogdb's folder) */
+  void fill_from_hb (const hb_info &hb, pair_spec *p)
+  {
+    p->hb_known = hb.ok;
+    std::map<string, string>::const_iterator ns = hb.node_state.find (lower (p->node));
+    p->node_state = ns == hb.node_state.end () ? "" : ns->second;
+    p->applies = (p->node_state == "master");
+    if (p->kind != "node")
+      {
+	return;
+      }
+    for (size_t k = 0; k < hb.copylog.size (); k++)
+      {
+	const hb_proc &c = hb.copylog[k];
+	if (c.db == p->db && same_node (c.node, p->node))
+	  {
+	    p->copylog = c;
+	    p->has_copylog = true;
+	  }
+      }
+    string path = !p->copy_log_path.empty () ? p->copy_log_path : (p->has_copylog ? p->copylog.path : "");
+    for (size_t k = 0; k < hb.applylog.size (); k++)
+      {
+	const hb_proc &a = hb.applylog[k];
+	if (a.db == p->db && !path.empty () && a.path == path)
+	  {
+	    p->applylog = a;
+	    p->has_applylog = true;
+	  }
+      }
+  }
+
   vector<pair_spec> pairs_of (const host_view &h, const string &db, bool include_replicas, const string &only_node)
   {
     vector<pair_spec> out;
@@ -1112,9 +1151,6 @@ namespace
 	p.db = db;
 	p.node = peers[i].first;
 	p.kind = peers[i].second;
-	std::map<string, string>::const_iterator ns = h.hb.node_state.find (lower (p.node));
-	p.node_state = ns == h.hb.node_state.end () ? "" : ns->second;
-	p.applies = (p.node_state == "master");
 	if (p.kind == "node")
 	  {
 	    /* the folder the engine uses: from the heartbeat list when its copylogdb runs, else <base>/<db>_<node> */
@@ -1124,21 +1160,11 @@ namespace
 		const hb_proc &c = h.hb.copylog[k];
 		if (c.db == db && same_node (c.node, p.node))
 		  {
-		    p.copylog = c;
-		    p.has_copylog = true;
 		    p.copy_log_path = c.path;
 		  }
 	      }
-	    for (size_t k = 0; k < h.hb.applylog.size (); k++)
-	      {
-		const hb_proc &a = h.hb.applylog[k];
-		if (a.db == db && a.path == p.copy_log_path)
-		  {
-		    p.applylog = a;
-		    p.has_applylog = true;
-		  }
-	      }
 	  }
+	fill_from_hb (h.hb, &p);
 	out.push_back (p);
       }
     return out;
@@ -1148,7 +1174,8 @@ namespace
   {
     Json::Value v;
     v["current_node"] = h.self;
-    v["current_node_state"] = h.hb.current_state.empty () ? Json::Value (Json::nullValue) : Json::Value (h.hb.current_state);
+    const string &cs = h.hb.current_state;
+    v["current_node_state"] = cs.empty () ? Json::Value (Json::nullValue) : Json::Value (cs);
     v["ha_mode"] = h.ha_mode;
     v["heartbeat"] = h.hb.ok ? "running" : "stopped";
     v["copy_log_base"] = h.copy_log_base;
@@ -1156,7 +1183,8 @@ namespace
   }
 
   /* run the pairs, PARALLEL at a time, each within pair_ms, all within total_ms (pairs not started by then: not_run) */
-  vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw, int pair_ms, int total_ms)
+  vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw, int pair_ms,
+				 int total_ms)
   {
     vector<Json::Value> res (pairs.size ());
     std::atomic<size_t> next (0);
@@ -1312,7 +1340,8 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
 	{
 	  if (!names[k].isString () || !valid_db_name (trim (names[k].asString ())))
 	    {
-	      return fail_resp (response, "db_names: not a database name: " + (names[k].isString () ? names[k].asString () : string ("(not text)")));
+	      string bad = names[k].isString () ? names[k].asString () : string ("(not text)");
+	      return fail_resp (response, "db_names: not a database name: " + bad);
 	    }
 	}
       if (request.isMember ("dbname"))
@@ -1388,7 +1417,7 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
   for (size_t i = 0; i < 3; i++)
     {
       /* detail=yes: copylogpath may be left out (-r only) */
-      if ((!request.isMember (keys[i]) || !request[keys[i]].isString ()) && !(detail && i == 0))
+      if ((!request.isMember (keys[i]) || !request[keys[i]].isString ()) && ! (detail && i == 0))
 	{
 	  return build_server_header (response, ERR_PARAM_MISSING,
 				      (string ("Parameter(") + keys[i] + ") missing in the request").c_str ());
@@ -1396,7 +1425,8 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
     }
   char err[DBMT_ERROR_MSG_SIZE] = { 0 };
   pair_spec p;
-  p.copy_log_path = request.isMember ("copylogpath") && request["copylogpath"].isString () ? request["copylogpath"].asString () : "";
+  bool has_path = request.isMember ("copylogpath") && request["copylogpath"].isString ();
+  p.copy_log_path = has_path ? request["copylogpath"].asString () : "";
   p.node = request["remotehostname"].asString ();
   p.db = request["dbname"].asString ();
   p.kind = "node";
@@ -1409,6 +1439,12 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
       return fail_resp (response, "invalid dbname or remotehostname");
     }
   string cubrid = env_or ("CUBRID", "");
+  /* detail=yes: the node's state and the log copy and apply processes from the heartbeat list, as with all=yes (not
+     read: no value) */
+  if (detail && !cubrid.empty ())
+    {
+      fill_from_hb (read_heartbeat (cubrid), &p);
+    }
   Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, raw);
   old_values (v, response);
   response["collected_at"] = std::to_string ((long long) time (NULL));
