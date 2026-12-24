@@ -483,5 +483,6 @@ typedef struct
 } T_STATDUMPD_INFO;
 
 std::vector<T_STATDUMPD_INFO> get_statdump_daemon_list (void);
+void restore_statdump_entries (void);
 
 #endif /* _CM_JOB_TASK_H_ */

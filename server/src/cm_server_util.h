@@ -440,6 +440,7 @@ bool is_absolute_path (const std::string &path);
 bool is_authorized_db_path (const char *path, const char *dbname, char *_dbmt_error);
 bool attempt_to_access_parent_dir (const char *path);
 bool is_allowed_script_env (const std::string &name);
+bool is_queryable_env_var (const std::string &name);
 std::string expand_env_path (const std::string &path);
 std::string extract_env_name (const std::string &env_entry);
 #if !defined (WINDOWS)

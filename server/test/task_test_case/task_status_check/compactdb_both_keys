@@ -1,0 +1,6 @@
+{"task":"compactdb",
+"token":"",
+"dbname":"compactdbtest",
+"verbose":"n",
+"input-class-file":"$CUBRID/tmp/compactdb_both_keys_class_file",
+"class-names":["_db_class"]}

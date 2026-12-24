@@ -1187,6 +1187,9 @@ main (int argc, char **argv)
       exit (1);
     }
 
+  /* before any thread that serves requests or runs auto jobs starts */
+  restore_statdump_entries ();
+
   start_auto_thread ();
 
   find_and_parse_cub_admin_version (cubrid_version_major, cubrid_version_minor, cubrid_version_build,

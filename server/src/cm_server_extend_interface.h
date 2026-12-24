@@ -64,8 +64,8 @@ int ext_get_broker_start_log (Json::Value &request, Json::Value &response);
 #if !defined (NDEBUG)
 /* sendmail, debug builds only */
 int ext_send_mail (Json::Value &request, Json::Value &response);
-bool ext_get_smtp_server_conf (std::string &host, unsigned short &port);
 #endif
+bool ext_get_smtp_server_conf (std::string &host, unsigned short &port);
 void ext_load_smtp_server_conf (void);
 int ext_exec_auto_mail (Json::Value &request, Json::Value &response);
 int ext_get_autojob_conf (Json::Value &request, Json::Value &response);

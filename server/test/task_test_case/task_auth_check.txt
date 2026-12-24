@@ -36,6 +36,10 @@ auth_admin_conf,success
 file_auto_conf,success
 // getautojobconf needs DBC, DBO or JOB, like setautojobconf (CBRD-27830)
 auth_autojobconf,success
+// getenvvarbyname needs ADMIN (CBRD-29005)
+auth_getenvvarbyname,success
+// automail needs DBC, DBO or JOB, like the settings it runs on (CBRD-28492)
+auth_automail,success
 // DB utility task paths: allowed_db_dirs (CBRD-27832)
 path_db_backup,success
 path_db_volume,success

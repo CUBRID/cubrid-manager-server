@@ -94,6 +94,7 @@
 #include "cm_text_encryption.h"
 #include "cm_stat.h"
 #include "cm_user.h"
+#include "cm_win_command_line.h"
 
 #include "openssl/rand.h"
 
@@ -243,6 +244,22 @@ namespace
     };
 
     return kAllowed;
+  }
+
+  /*
+   * queryable_env_var_names () - the environment variables getenvvarbyname
+   *   returns. Kept apart from every other list of environment variables,
+   *   so that widening one does not open the other.
+   */
+  const std::unordered_set <std::string> &queryable_env_var_names ()
+  {
+    static const std::unordered_set <std::string> kQueryable =
+    {
+      "CUBRID",
+      "CUBRID_DATABASES",
+    };
+
+    return kQueryable;
   }
 }
 
@@ -394,7 +411,7 @@ static T_FSERVER_TASK_INFO task_info[] =
     "getfolderswithkeyword", TS_GET_FOLDERS_WITH_KEYWORD, 0,DEF_TASK_FUNC (ts_get_folders_with_keyword),
     FSVR_SA_CS, AU_ANY
   },
-  {"getenvvarbyname", TS_GET_ENVVAR_BY_NAME, 0, DEF_TASK_FUNC (ts_get_envvar_by_name), FSVR_SA_CS, AU_ANY},
+  {"getenvvarbyname", TS_GET_ENVVAR_BY_NAME, 0, DEF_TASK_FUNC (ts_get_envvar_by_name), FSVR_SA_CS, AU_ADMIN},
   {"errortrace", TS_ERROR_TRACE, 0, DEF_TASK_FUNC (ts_error_trace), FSVR_SA_CS, AU_ANY},
   {"login", TS_LOGIN, 0, DEF_TASK_FUNC (ts_login), FSVR_SA_CS, AU_ANY},
   {"logout", TS_LOGOUT, 0, DEF_TASK_FUNC (ts_logout), FSVR_SA_CS, AU_ANY},
@@ -448,9 +465,6 @@ static int get_short_filename (char *ret_name, int ret_name_len,
 			       char *short_filename);
 static bool delete_directory (const std::string &path);
 bool attempt_to_access_parent_dir (const char *path);
-
-const std::string ALLOWED_ENV_VARS[] = {"CUBRID", "CUBRID_DATABASES"};
-const size_t ALLOWED_ENV_VARS_COUNT = sizeof (ALLOWED_ENV_VARS) / sizeof (ALLOWED_ENV_VARS[0]);
 
 /*
  * We allow $CUBRID on Linux and %CUBRID% on Windows.
@@ -3405,6 +3419,11 @@ _build_env_block (const char *const envp[])
  *             "KEY=" (no value) removes KEY from the child's environment
  * out_start_time (out, optional) : when non-NULL, filled in with the
  *            spawned child's process start time.
+ *
+ * The command line is built by build_win_command_line () (CBRD-29004), so
+ * that the child gets every argument back as it is. -1 is returned without
+ * running anything when it cannot be built: argv[0] is missing or holds a
+ * '"', or the command line is longer than CreateProcess () takes.
  */
 int
 run_child_env (const char *const argv[], int wait_flag, const char *stdin_file, char *stdout_file,
@@ -3414,8 +3433,9 @@ run_child_env (const char *const argv[], int wait_flag, const char *stdin_file, 
   STARTUPINFO start_info;
   PROCESS_INFORMATION proc_info;
   BOOL res;
-  int i, cmd_arg_len;
-  char cmd_arg[1024];
+  std::string command_line;
+  std::vector<char> cmd_arg;
+  WIN_CMDLINE_RESULT cmdline_result;
   BOOL inherit_flag = FALSE;
   HANDLE hStdIn = INVALID_HANDLE_VALUE;
   HANDLE hStdOut = INVALID_HANDLE_VALUE;
@@ -3436,10 +3456,18 @@ run_child_env (const char *const argv[], int wait_flag, const char *stdin_file, 
       *out_start_time = -1;
     }
 
-  for (i = 0, cmd_arg_len = 0; argv[i]; i++)
+  /* checked before any file is opened, so nothing is left to close on failure */
+  cmdline_result = build_win_command_line (argv, command_line);
+  if (cmdline_result != WIN_CMDLINE_OK)
     {
-      cmd_arg_len += sprintf (cmd_arg + cmd_arg_len, "\"%s\" ", argv[i]);
+      /* the arguments are not logged: they can hold a password */
+      LOG_ERROR ("run_child_env (): cannot build the command line of %s (%d)",
+		 (argv != NULL && argv[0] != NULL) ? argv[0] : "(null)", (int) cmdline_result);
+      return -1;
     }
+  /* lpCommandLine must be writable: CreateProcess () may change it */
+  cmd_arg.assign (command_line.begin (), command_line.end ());
+  cmd_arg.push_back ('\0');
 
   GetStartupInfo (&start_info);
   start_info.wShowWindow = SW_HIDE;
@@ -3509,7 +3537,7 @@ run_child_env (const char *const argv[], int wait_flag, const char *stdin_file, 
   /* env_block is an ANSI block from GetEnvironmentStrings (), so we must NOT pass
    * CREATE_UNICODE_ENVIRONMENT here. */
   res =
-	  CreateProcess (argv[0], cmd_arg, NULL, NULL, inherit_flag, CREATE_NO_WINDOW, env_block, NULL, &start_info,
+	  CreateProcess (argv[0], &cmd_arg[0], NULL, NULL, inherit_flag, CREATE_NO_WINDOW, env_block, NULL, &start_info,
 			 &proc_info);
 
   if (env_block != NULL)
@@ -4966,19 +4994,6 @@ isValidEnvChar (char c)
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c == '_');
 }
 
-bool
-isEnvVarAllowed (const std::string &var_name)
-{
-  for (size_t i = 0; i < ALLOWED_ENV_VARS_COUNT; ++i)
-    {
-      if (ALLOWED_ENV_VARS[i] == var_name)
-	{
-	  return true;
-	}
-    }
-  return false;
-}
-
 /*
  * has_stream_name () - Windows: a ':' anywhere but after the drive letter
  *   names an NTFS alternate data stream (cm.pass:x, cm.pass::$DATA), another
@@ -6129,6 +6144,24 @@ is_allowed_script_env (const std::string &name)
   const auto &allowed = allowed_script_env_names ();
 
   return allowed.find (name) != allowed.end ();
+}
+
+/*
+ * is_queryable_env_var () - whether getenvvarbyname may return the
+ *   environment variable 'name'. Only the names of
+ *   queryable_env_var_names () are; an empty name never is.
+ */
+bool
+is_queryable_env_var (const std::string &name)
+{
+  if (name.empty ())
+    {
+      return false;
+    }
+
+  const auto &queryable = queryable_env_var_names ();
+
+  return queryable.find (name) != queryable.end ();
 }
 
 std::string

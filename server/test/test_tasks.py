@@ -454,6 +454,9 @@ timeout_fallbacks = []
 # Placeholders whose value is only known once the run has started, see
 # start_kill_targets().
 runtime_vars = {}
+# "pid" of the response to the last request, None if it had none; see
+# check_statdump_procs().
+last_response = {"pid": None}
 # Whether the manager server is a debug build; asked by debug_build () on the
 # first "test_debug_only" request, None until then.
 DEBUG_BUILD = None
@@ -517,6 +520,11 @@ helper_procs = []
 #                                  "X-Fake-Auth: <user>:<password>" when it
 #                                  logged in (removed before sending). Only
 #                                  in task_sendmail_check
+#   "test_smtp_mail_no_text": ["<text>", ...]
+#                                  as "test_smtp_mail", but none of the mails
+#                                  may hold any of the texts: checks that a
+#                                  value went into the mail escaped, or not
+#                                  at all. Only in task_sendmail_check
 #   "test_build": "debug"|"release"
 #                                  send the request only to a manager server
 #                                  of that build; with the other it is not
@@ -924,11 +932,12 @@ def follow_job(name, data, token):
 
 
 def smtp_connection_mismatch(expected, before, mail_texts=None,
-                             mails_before=0):
+                             mails_before=0, mail_no_texts=None):
     """What is wrong with what the fake SMTP servers got, or None.
 
-    `expected` is the "test_smtp_connections" of the request and
-    `mail_texts` its "test_smtp_mail" (None: not checked); `before` and
+    `expected` is the "test_smtp_connections" of the request,
+    `mail_texts` its "test_smtp_mail" and `mail_no_texts` its
+    "test_smtp_mail_no_text" (None: not checked); `before` and
     `mails_before` are the counts when the request was sent.
     """
     if expected is not None:
@@ -943,16 +952,25 @@ def smtp_connection_mismatch(expected, before, mail_texts=None,
             for text in mail_texts:
                 if text not in mail:
                     return "a mail without %r" % text
+    if mail_no_texts is not None:
+        mails = fake_smtp.mails()[mails_before:]
+        if not mails:
+            return "the fake SMTP server took no mail"
+        for mail in mails:
+            for text in mail_no_texts:
+                if text in mail:
+                    return "a mail with %r" % text
     return None
 
 
 def send_one(name, req, token, expected="success", casefile="",
              must_be_sync=False, note_text=None, no_text=None, no_key=None,
              values=None, source_ip=None, file_modes=None,
-             smtp_connections=None, smtp_mail=None):
+             smtp_connections=None, smtp_mail=None, smtp_mail_no_text=None):
     req["token"] = token
     task = req.get("task", name)
     started = time.time()
+    last_response["pid"] = None
     smtp_before = fake_smtp.connections()
     smtp_mails_before = len(fake_smtp.mails())
     response = exec_task(cmsip, port, url, json.dumps(req), source_ip)
@@ -991,6 +1009,7 @@ def send_one(name, req, token, expected="success", casefile="",
                 flag_timeout_fallback(name, uuid, started)
             return {"task": task, "status": "failure"}
         data, body = final, final_body
+        last_response["pid"] = data.get("pid")
         if timed_out:
             # The final result is recorded as usual. Under --strict-timeout,
             # do_one_job() turns it into a failure once the case is judged and
@@ -1001,11 +1020,13 @@ def send_one(name, req, token, expected="success", casefile="",
                                  smtp_connection_mismatch(smtp_connections,
                                                           smtp_before,
                                                           smtp_mail,
-                                                          smtp_mails_before)),
+                                                          smtp_mails_before,
+                                                          smtp_mail_no_text)),
                    data.get("note", ""), expected, body,
                    quiet=(file_check or strict_timeout))
             flag_timeout_fallback(name, uuid, started)
             return data
+    last_response["pid"] = data.get("pid")
     # The raw body is kept verbatim: docs/api/*.md quote the server's own
     # formatting, so a re-serialized copy would not be comparable.
     record(name, casefile, task,
@@ -1013,7 +1034,8 @@ def send_one(name, req, token, expected="success", casefile="",
                          no_key, values, file_modes,
                          smtp_connection_mismatch(smtp_connections,
                                                   smtp_before, smtp_mail,
-                                                  smtp_mails_before)),
+                                                  smtp_mails_before,
+                                                  smtp_mail_no_text)),
            data.get("note", ""), expected, body, quiet=file_check)
     return data
 
@@ -1087,17 +1109,20 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_smtp = req.pop("test_smtp_connections", None)
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
+        req_smtp_mail_no_text = req.pop("test_smtp_mail_no_text", None)
         req_build = req.pop("test_build", None)
         if req_build not in (None, "debug", "release"):
             print("\033[31m%s: \"test_build\" must be \"debug\" or "
                   "\"release\".\033[0m" % taskfile)
             sys.exit(1)
-        if req_smtp_mail is not None and (
-                not isinstance(req_smtp_mail, list)
-                or not all(isinstance(t, str) for t in req_smtp_mail)):
-            print("\033[31m%s: \"test_smtp_mail\" must be a list of texts."
-                  "\033[0m" % taskfile)
-            sys.exit(1)
+        for key, texts in (("test_smtp_mail", req_smtp_mail),
+                           ("test_smtp_mail_no_text", req_smtp_mail_no_text)):
+            if texts is not None and (
+                    not isinstance(texts, list)
+                    or not all(isinstance(t, str) for t in texts)):
+                print("\033[31m%s: \"%s\" must be a list of texts."
+                      "\033[0m" % (taskfile, key))
+                sys.exit(1)
         if req_smtp is not None and (isinstance(req_smtp, bool)
                                      or not isinstance(req_smtp, int)
                                      or req_smtp < 0):
@@ -1109,7 +1134,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
             req_expected = "failure"
             req_note = "Undefined request - %s" % req.get("task")
             req_no_text = req_no_key = req_values = req_file_modes = None
-            req_smtp = req_smtp_mail = None
+            req_smtp = req_smtp_mail = req_smtp_mail_no_text = None
             undefined_in_release = True
         label = ("%s[%d]" % (name, index)) if isinstance(request, list) else name
         if req_build is not None and \
@@ -1128,7 +1153,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
-                        req_smtp_mail)
+                        req_smtp_mail, req_smtp_mail_no_text)
         if (req.get("task") == "login" and data.get("status") == "success"
                 and data.get("token")):
             case_tokens.append(data["token"])
@@ -1271,6 +1296,20 @@ SLEEP_LINE = re.compile(r"^sleep[ \t]+(\d+(?:\.\d+)?)$")
 # either restarts the manager server, see change_cm_conf().
 CM_CONF_LINE = re.compile(r"^cm_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
                           r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
+# "cm_restart" restarts the manager server and leaves cm.conf alone.
+CM_RESTART_LINE = re.compile(r"^cm_restart[ \t]*$")
+# "statdump_procs <db> <count>" checks the statdump processes of <db> on this
+# host, see check_statdump_procs().
+# "autojobs_conf <service>.<key>=<value>" writes a string member into
+# $CUBRID/conf/autojobs.conf directly, "autojobs_conf <service>.<key>"
+# removes it; see change_autojobs_conf().
+STATDUMP_PROCS_LINE = re.compile(r"^statdump_procs[ \t]+(\S+)[ \t]+(\d+)[ \t]*$")
+AUTOJOBS_CONF_LINE = re.compile(r"^autojobs_conf[ \t]+([A-Za-z_][A-Za-z_0-9]*)"
+                                r"\.([A-Za-z_][A-Za-z_0-9]*)"
+                                r"(?:[ \t]*=[ \t]*(\S+))?[ \t]*$")
+# "no_tmp_file <prefix>" checks that no file of $CUBRID/tmp starts with
+# <prefix>, see check_no_tmp_file().
+NO_TMP_FILE_LINE = re.compile(r"^no_tmp_file[ \t]+(\S+)[ \t]*$")
 
 
 def do_all_jobs(token):
@@ -1303,6 +1342,21 @@ def do_all_jobs(token):
             if conf:
                 # The restart ends every session, the runner's own as well.
                 token = change_cm_conf(conf.group(1), conf.group(2))
+                continue
+            if CM_RESTART_LINE.match(line):
+                token = restart_manager("cm_restart")
+                continue
+            procs = STATDUMP_PROCS_LINE.match(line)
+            if procs:
+                check_statdump_procs(line, procs.group(1), int(procs.group(2)))
+                continue
+            jobs = AUTOJOBS_CONF_LINE.match(line)
+            if jobs:
+                change_autojobs_conf(jobs.group(1), jobs.group(2), jobs.group(3))
+                continue
+            tmp_file = NO_TMP_FILE_LINE.match(line)
+            if tmp_file:
+                check_no_tmp_file(line, tmp_file.group(1))
                 continue
             name, expected, status_only, must_be_sync = parse_list_line(line)
             do_one_job(name, case_path(name), token, expected,
@@ -1541,6 +1595,32 @@ def make_loaddb_input(tmpdir):
                      "--CS-mode", "-u", "dba", "-O", tmpdir,
                      "--output-prefix", "test_loaddb", "demodb"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# checkdb_inputclassfile reads the list under $CUBRID_DATABASES, which is in
+# allowed_db_dirs of cm.conf by default. checkdb_inputclassfile_tmp asks for
+# the same list in $CUBRID/tmp, which is not, and must be refused although
+# the file is there.
+CHECKDB_CLASS_LIST = "test_checkdb_class_list"
+
+
+def checkdb_class_list_paths():
+    return [os.path.join(CUBRID_DATABASES, CHECKDB_CLASS_LIST),
+            os.path.join(CUBRID, "tmp", CHECKDB_CLASS_LIST)]
+
+
+def make_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        with open(path, "w") as f:
+            f.write("public.athlete\npublic.event\n")
+
+
+def remove_checkdb_class_lists():
+    for path in checkdb_class_list_paths():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def demodb_is_up():
@@ -2003,7 +2083,17 @@ def build_env():
     folder = os.path.join(tmpdir, "test_result_folder")
     if not os.path.isdir(folder):
         os.makedirs(folder)
+    # getfolderswithkeyword_multi: two folders and a file that "test_multi_*"
+    # matches. Both folders must be in the response, and the file must not
+    # (CBRD-29031).
+    for name in ("test_multi_folder_1", "test_multi_folder_2"):
+        folder = os.path.join(tmpdir, name)
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+    with open(os.path.join(tmpdir, "test_multi_file"), "w") as f:
+        f.write("not a folder\n")
     make_loaddb_input(CUBRID_DATABASES)
+    make_checkdb_class_lists()
     copy_extra_files()
     # Decoys for the log file name matching cases (CBRD-26446).
     make_name_match_decoys()
@@ -2022,7 +2112,7 @@ def build_env():
     wait_for_mon_data()
     start_kill_targets()
     if REPORT_BASE == SENDMAIL_SET:
-        # The SMTP servers sendmail is pointed at by "cm_conf smtp_server=..."
+        # The SMTP servers sendmail and automail are pointed at by "cm_conf smtp_server=..."
         # lines; a taken port stops the run (OSError).
         for warning in fake_smtp.start():
             print("\033[33mwarning: %s\033[0m" % warning)
@@ -2038,6 +2128,7 @@ def clean_env():
     remove_script_files()
     remove_copy_dirs()
     remove_createdb_dirs()
+    remove_checkdb_class_lists()
 
 
 def reset_leftovers():
@@ -2183,24 +2274,187 @@ def change_cm_conf(key, value):
     the next run, so a run that stops halfway does not leave the change
     behind; the list should still undo it at its end.
     """
-    if not local_env:
-        print("\033[31m%s: \"cm_conf\" needs the manager server on this host "
-              "(%s does not set one up).\033[0m" % (LIST_FILE, REPORT_BASE))
-        sys.exit(1)
+    require_local_manager("cm_conf")
     cubrid_home = os.environ["CUBRID"]
     set_cm_conf_entry(cubrid_home, key, value)
     if value is None:
         print("cm.conf: removed %s" % key)
     else:
         print("cm.conf: %s=%s" % (key, value))
-    cubrid_bin = os.path.join(cubrid_home, "bin", "cubrid")
+    return restart_manager("cm_conf")
+
+
+def change_autojobs_conf(service, key, value):
+    """Handle an "autojobs_conf" line of the list: write autojobs.conf directly.
+
+    Sets the string member `key` of the object `service` in
+    $CUBRID/conf/autojobs.conf to `value`, or removes it when value is None,
+    bypassing setautojobconf. That is how a list makes the file of an older
+    version, with a member the current setautojobconf would not store (for
+    example smtp_server of mail_config), and checks that the manager does
+    not use it. The manager reads the file on every request, so no restart
+    is needed. The file is replaced by a rename, as the manager writes it.
+    """
+    require_local_manager("autojobs_conf")
+    path = os.path.join(os.environ["CUBRID"], "conf", "autojobs.conf")
+    root = {}
+    if os.path.isfile(path):
+        with open(path, "r") as f:
+            text = f.read()
+        if text.strip():
+            try:
+                root = json.loads(text)
+            except ValueError:
+                print("\033[31m%s is not JSON; \"autojobs_conf\" cannot change it."
+                      "\033[0m" % path)
+                sys.exit(1)
+    if not isinstance(root, dict):
+        print("\033[31m%s is not a JSON object.\033[0m" % path)
+        sys.exit(1)
+    section = root.get(service)
+    if not isinstance(section, dict):
+        section = {}
+        root[service] = section
+    if value is None:
+        section.pop(key, None)
+        print("autojobs.conf: removed %s.%s" % (service, key))
+    else:
+        section[key] = value
+        print("autojobs.conf: %s.%s=%s" % (service, key, value))
+    partial = path + ".cmstest"
+    with open(partial, "w") as f:
+        json.dump(root, f, indent=2)
+        f.write("\n")
+    if os.path.isfile(path):
+        shutil.copymode(path, partial)
+    os.replace(partial, path)
+
+
+def require_local_manager(directive):
+    """Stop the run if the list uses a directive that needs the manager
+    server on this host in a set that does not set one up."""
+    if not local_env:
+        print("\033[31m%s: \"%s\" needs the manager server on this host "
+              "(%s does not set one up).\033[0m" % (LIST_FILE, directive, REPORT_BASE))
+        sys.exit(1)
+
+
+def restart_manager(directive):
+    """Restart the manager server with "cubrid manager stop" / "start".
+
+    Handles a "cm_restart" line of the list, and the restart of a "cm_conf"
+    line. The restart ends every session, the runner's own too, so this
+    returns the new token of the runner. The processes the manager server
+    started and left running (a statdump) are not touched: a "cm_restart"
+    line is how a list checks what the restarted server makes of them.
+    """
+    require_local_manager(directive)
+    cubrid_bin = os.path.join(os.environ["CUBRID"], "bin", "cubrid")
     run_service_cmd([cubrid_bin, "manager", "stop"], "manager stop")
     run_service_cmd([cubrid_bin, "manager", "start"], "manager start")
     if not wait_for_port() or not wait_for_manager():
-        print("\033[31mthe manager server did not start after changing "
-              "cm.conf.\033[0m")
+        print("\033[31mthe manager server did not start after %s.\033[0m"
+              % directive)
         sys.exit(1)
     return login_again()
+
+
+# How long "statdump_procs" waits for the count to settle: a statdump that
+# stop_statdump signaled takes a moment to exit.
+STATDUMP_PROCS_TIMEOUT = 10
+
+
+def statdump_workers(dbname):
+    """Pids of the statdump workers of dbname run by this user, sorted.
+
+    The dispatcher ("cubrid statdump") wipes its own arguments after it forks
+    the worker (hide_cmd_line_args () of the engine), so only the worker still
+    shows "statdump -i <interval> <db>[@host]": one statdump is one match.
+    """
+    pids = []
+    uid = os.geteuid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat("/proc/" + entry).st_uid != uid:
+                continue
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                args = [a.decode(errors="replace")
+                        for a in f.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if (len(args) == 5 and args[1] == "statdump" and args[2] == "-i"
+                and args[4].split("@")[0] == dbname):
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def check_statdump_procs(line, dbname, count):
+    """Handle a "statdump_procs <db> <count>" line of the list.
+
+    Passes when exactly <count> statdump workers of <db> run on this host. With
+    a count of 1 the statdump must also be the one seen by the previous
+    "statdump_procs <db> 1", and if the last response had a "pid", that pid.
+    That is how a list checks that a request after a manager restart answered
+    the statdump started before it, rather than running a second one. A count
+    of 0 forgets the statdump seen.
+    """
+    require_local_manager("statdump_procs")
+    deadline = time.time() + STATDUMP_PROCS_TIMEOUT
+    while True:
+        pids = statdump_workers(dbname)
+        if len(pids) == count or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+
+    key = "$STATDUMP_PID_" + dbname
+    note = ""
+    if len(pids) != count:
+        note = ("%d statdump process(es) of %s running %s, expected %d"
+                % (len(pids), dbname, pids, count))
+    elif count == 1:
+        pid = str(pids[0])
+        answered = last_response["pid"]
+        seen = runtime_vars.get(key)
+        if answered is not None and str(answered) != pid:
+            note = ("the last response answered pid %s, but the statdump of "
+                    "%s running is %s" % (answered, dbname, pid))
+        elif seen is not None and seen != pid:
+            note = ("the statdump of %s running is %s, not %s seen before"
+                    % (dbname, pid, seen))
+        else:
+            runtime_vars[key] = pid
+    elif count == 0:
+        runtime_vars.pop(key, None)
+
+    record(line, LIST_FILE, "statdump_procs",
+           "failure" if note else "success", note, "success")
+
+
+def check_no_tmp_file(line, prefix):
+    """Handle a "no_tmp_file <prefix>" line of the list.
+
+    Passes when no file of $CUBRID/tmp, where the manager writes its temporary
+    files, starts with <prefix>. A task that writes a temporary file of its
+    own (checkdb and compactdb write "class-names" to one) is followed by this
+    line after each way it ends, so that every one of them is seen to remove
+    the file.
+    """
+    require_local_manager("no_tmp_file")
+    tmp_dir = os.path.join(CUBRID, "tmp")
+    try:
+        left = sorted(name for name in os.listdir(tmp_dir)
+                      if name.startswith(prefix))
+        note = ""
+        if left:
+            note = "%d file(s) left in %s: %s" % (len(left), tmp_dir,
+                                                  ", ".join(left))
+    except OSError as e:
+        note = "cannot list %s: %s" % (tmp_dir, e)
+
+    record(line, LIST_FILE, "no_tmp_file",
+           "failure" if note else "success", note, "success")
 
 
 def login_again():

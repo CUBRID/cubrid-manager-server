@@ -124,19 +124,21 @@ Set `enforce` only when each client has a fixed IP address and does not share it
 - Behind a reverse proxy or a layer 4 load balancer, CMS sees the address of the proxy, and the check has no effect. CMS does not read `X-Forwarded-For` or the PROXY protocol.
 - An active man-in-the-middle logs in from its own address, so it is not detected. What the check detects is a token used somewhere other than where it was issued, such as a token leaked from a log or a client PC.
 
-### SMTP server of sendmail
+### SMTP server
 
-`smtp_server` in `cm.conf` is the only SMTP server the [sendmail](sendmail.md) task connects to:
+`smtp_server` in `cm.conf` is the only SMTP server the automatic mail report ([automail](setautojobconf.md)) and the [sendmail](sendmail.md) task connect to:
 
 ```
 smtp_server=smtp.example.com:587
 ```
 
 - The host is a host name or an IPv4 address, or an IPv6 address in `[]` (`[2001:db8::25]:587`). The port is 1 to 65535; without it, 25 is used.
-- There is no default: when `smtp_server` is not set, `sendmail` fails. A value in another form is written to the error log at startup and taken as not set; CMS still starts.
-- The value is read at startup; restart CMS to change it.
-- `sendmail` is built only in debug builds. A release build ignores `smtp_server` and writes that to the log at startup.
-- The automatic mail report (`automail`) does not use it: it sends through `smtp_server` of `mail_config` in `autojobs.conf`, in the same `host[:port]` form, where release builds take no port but 25 (see [setautojobconf](setautojobconf.md)).
+- There is no default: when `smtp_server` is not set, `automail` and `sendmail` fail without connecting, and the reason is written to the CMS log. A value in another form is written to the error log at startup and taken as not set; CMS still starts.
+- The value is read at startup; restart CMS to change it (a value changed by `setsysparam` takes effect after the restart).
+- Only an admin can set it, so any port is taken, in release builds too.
+- `sendmail` is built only in debug builds; `automail` is in both builds.
+- `smtp_server` of `mail_config` in `autojobs.conf`, used by `automail` of older versions, is ignored: `setautojobconf` does not store it, `getautojobconf` does not return it, and a value left in `autojobs.conf` is logged once as ignored.
+- The SMTP session is not encrypted: the login of the SMTP account (`AUTH PLAIN` / `AUTH LOGIN` are only base64) and the mail go over the network as they are. Use a relay on a network you trust.
 
 ### Reserved keys
 
@@ -382,7 +384,7 @@ document of their own yet.
 | **Interface Name** | **Connection Type** | **Permission** |
 | --- | --- | --- |
 | adddbmtuser_new | http | ADMIN |
-| automail | http | DBC, DBO, MON |
+| automail | http | DBC, DBO, JOB |
 | autoupdate | socket, http | ADMIN |
 | broker_changer | socket, http | DBC, DBO, BRK |
 | [checkdir](checkdir.md) | socket, http | any logged-in user |
@@ -398,7 +400,7 @@ document of their own yet.
 | getbrokerlog | http | any logged-in user |
 | getdberrorlog | http | any logged-in user |
 | [getdbmtuserinfo_new](getdbmtuserinfo_new.md) | http | DBC, DBO |
-| getenvvarbyname | socket, http | any logged-in user |
+| getenvvarbyname | socket, http | ADMIN |
 | geterrorlogfiles | socket, http | any logged-in user |
 | getfiletotallinenum | socket, http | any logged-in user |
 | getfolderswithkeyword | socket, http | any logged-in user |

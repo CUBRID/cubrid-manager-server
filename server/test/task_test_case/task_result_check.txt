@@ -18,6 +18,9 @@ startinfo
 getdbmtuserinfo
 userverify
 userverify_fail,failure
+userverify_user_too_long,failure
+userverify_user_2k,failure
+userverify_passwd_too_long,failure
 adddbmtuser
 adddbmtuser_existid,failure
 adddbmtuser_nullid,failure
@@ -97,6 +100,12 @@ restoredb
 // compactdb runs against a database of its own: create it, compact it, drop it.
 createdb_for_compactdb
 compactdb
+// target classes given by "class-names" or "input-class-file". The two keys
+// cannot be given together, and an input-class-file that does not exist fails.
+compactdb_classnames,success
+no_tmp_file compactdb_input_class
+compactdb_both_keys,failure
+compactdb_inputclassfile_nofile,failure
 deletedb_for_compactdb
 
 copydb
@@ -189,6 +198,29 @@ executecasrunner_optional
 /* db api related tasks */
 class
 classinfo
+// checkdb of the given tables only, on demodb, which has them. A system class
+// is given with the owner dba. The temporary file of "class-names" must be
+// gone after the request, whether it succeeds or fails.
+checkdb_classnames,success
+no_tmp_file checkdb_input_class
+checkdb_classnames_system,success
+// input-class-file under $CUBRID_DATABASES, in allowed_db_dirs by default
+checkdb_inputclassfile,success
+checkdb_classnames_noclass,failure
+no_tmp_file checkdb_input_class
+// refused before cubrid checkdb runs: input-class-file outside allowed_db_dirs
+// though the file is there ($CUBRID/tmp, cm.conf), one that does not exist, an
+// empty one, both keys, an empty class name (alone, or first in the list,
+// which used to be taken as no "class-names"), a newline in a class name
+checkdb_inputclassfile_tmp,failure
+checkdb_inputclassfile_conf,failure
+checkdb_inputclassfile_nofile,failure
+checkdb_inputclassfile_empty,failure
+checkdb_both_keys,failure
+checkdb_classnames_empty,failure
+checkdb_classnames_emptyfirst,failure
+checkdb_classnames_newline,failure
+no_tmp_file checkdb_input_class
 // gettriggerinfo moved up next to addtrigger, see above
 // optimizedb  # removed: duplicate of the earlier optimizedb; alatestdb is already deleted here
 updateattribute
@@ -243,6 +275,9 @@ checkfile
 analyzecaslog
 analyzecaslog_option_no
 analyzecaslog_nolist,failure
+analyzecaslog_too_many,failure
+analyzecaslog_duplicate,failure
+analyzecaslog_too_long,failure
 getadminloginfo
 getallsysparam
 getallsysparam_errorconf,failure
@@ -256,10 +291,31 @@ paramdump,success
 paramdump_nullname,failure
 statdump,success
 statdump_nullname,failure
+// start_statdump takes only a digits interval: " 5" is refused, though
+// the engine takes it, since such a statdump could not be restored after
+// a manager restart.
+start_statdump_bad_interval,failure
 // start_statdump must stay right before stop_statdump: stop fails with
 // "no statdump running" unless the background process was just started.
+// start_statdump_existing repeats the same request while it runs and must
+// get "launch":"existing" instead of a second statdump.
 start_statdump
+start_statdump_existing
 stop_statdump
+// restore_statdump_entries (): a statdump keeps running across a manager
+// restart, and the restarted manager takes it over. start_statdump answers
+// it as "existing" with its pid instead of running a second one, and
+// stop_statdump stops it right after a restart. statdump_procs checks the
+// processes on this host: the count, and that the pid does not change.
+start_statdump
+statdump_procs demodb 1
+cm_restart
+start_statdump_existing
+statdump_procs demodb 1
+cm_restart
+stop_statdump
+statdump_procs demodb 0
+stop_statdump_none,failure
 plandump
 plandump_nullname,failure
 
@@ -279,6 +335,10 @@ getdbmode
 setsysparam_cmconf
 setsysparam_nullconf,failure
 setsysparam_cubridconf
+
+// cas_mon_act_session counts the busy CAS of the running brokers. After
+// broker_restart above, the broker starts the CAS again and it is idle, so the
+// answer is 0 (CBRD-28648). Engines before CBRD-28648 left the entry busy.
 getdiagdata
 getdiagdata_optional
 killprocess
@@ -287,10 +347,29 @@ killprocess
 //broker_setparam
 
 getenvvarbyname
+getenvvarbyname_databases
+getenvvarbyname_notallowed,failure
+// one name not in the list fails the whole request: no value of the others
+getenvvarbyname_mixed,failure
+getenvvarbyname_empty,failure
+// no "envvar" at all (left out, or an empty array) is a missing parameter
+getenvvarbyname_noname,failure
+getenvvarbyname_emptyarray,failure
 copyfolder
 deletefolder
 
 getfolderswithkeyword
+getfolderswithkeyword_question,success
+getfolderswithkeyword_multi,success
+getfolderswithkeyword_empty,failure
+getfolderswithkeyword_too_long,failure
+getfolderswithkeyword_slash,failure
+getfolderswithkeyword_backslash,failure
+getfolderswithkeyword_colon,failure
+getfolderswithkeyword_parent,failure
+getfolderswithkeyword_lt,failure
+getfolderswithkeyword_quote,failure
+getfolderswithkeyword_ctrl,failure
 
 runscript
 

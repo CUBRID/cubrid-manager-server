@@ -1,0 +1,5 @@
+{"task":"getfolderswithkeyword",
+"token":"",
+"search_folder":"$CUBRID/tmp",
+"keyword":"test_r?sult_*",
+"test_value":{"folders.foldername":"test_result_folder"}}
