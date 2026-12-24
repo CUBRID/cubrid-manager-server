@@ -45,6 +45,7 @@
 #include "cm_user.h"
 #include "cm_session_ip.h"
 #include "cm_smtp_client.h"
+#include "cm_ha_add_nodes.h"
 
 #include <fstream>
 #include <sstream>
@@ -97,6 +98,10 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"getserverstatus", 0, ext_get_server_status, AU_ADMIN},
   {"getserverinfo", 0, ext_get_server_info, AU_ANY},
   {"force_logout", 0, ext_force_logout, AU_ADMIN},
+#if !defined(WINDOWS)
+  /* HA jobs (node adding, group restart): the work is done by $CUBRID/share/cms/ha_task.sh (cm_ha_add_nodes.cpp) */
+  {"ha_task", 0, ext_ha_task, AU_ADMIN},
+#endif
   {NULL, 0, NULL, 0}
 };
 

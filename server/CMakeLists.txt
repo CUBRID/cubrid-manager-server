@@ -209,7 +209,25 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_db_user_sql.cpp
   ${CMS_SRC_DIR}/cm_arg_limit.cpp
   ${CMS_SRC_DIR}/cm_win_command_line.cpp
+  ${CMS_SRC_DIR}/cm_ha_add_nodes.cpp
+  ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
   )
+
+# The HA node-adding script (one file, its modes chosen by arguments). The manager runs it from its installed place
+# only, and only when it is the file of this build: its sha256 is built into cub_manager (cm_ha_script_hash.h).
+set(CMS_HA_SCRIPT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/scripts CACHE PATH "Folder of the HA node-adding scripts")
+set(CMS_HA_SCRIPTS ha_task.sh)
+set(CMS_HA_SCRIPT_FILES "")
+foreach(script ${CMS_HA_SCRIPTS})
+  list(APPEND CMS_HA_SCRIPT_FILES ${CMS_HA_SCRIPT_DIR}/${script})
+endforeach()
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
+  COMMAND ${CMAKE_COMMAND} -DSCRIPT_DIR=${CMS_HA_SCRIPT_DIR} "-DSCRIPTS=${CMS_HA_SCRIPTS}"
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ha_script_hash.cmake
+  DEPENDS ${CMS_HA_SCRIPT_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ha_script_hash.cmake
+  VERBATIM)
 
 add_executable(cm_admin ${CM_ADMIN_SOURCES})
 target_compile_definitions(cm_admin PRIVATE
@@ -234,7 +252,7 @@ target_include_directories(cub_manager PRIVATE
 # comes along with libcubridcs; a standalone build has to ask for it.
 target_link_libraries(cub_manager PRIVATE
   ${CMS_CUBRID_LIBS} ${CMS_EXTERNAL_LIBS} ${CMS_OPENSSL_LIBS}
-  Threads::Threads ${CMAKE_DL_LIBS} rt)
+  Threads::Threads ${CMAKE_DL_LIBS} rt util)
 
 # The committed jsoncpp and libevent archives were built without -fPIC, so this has to
 # be a non-PIE executable - which is what the automake build produced as well.
@@ -249,13 +267,27 @@ endif()
 if(CMS_STANDALONE)
   set(CMS_BINDIR bin)
   set(CMS_CONFDIR conf)
+  set(CMS_SHAREDIR share)
 else()
   set(CMS_BINDIR ${CUBRID_BINDIR})
   set(CMS_CONFDIR ${CUBRID_CONFDIR})
+  set(CMS_SHAREDIR ${CUBRID_DATADIR})
 endif()
 
 install(TARGETS cm_admin cub_manager
   RUNTIME DESTINATION ${CMS_BINDIR} COMPONENT Manager)
+
+# The HA node-adding script ha_task.sh: the job on the server the manager is on, the node actions on every node
+# (--node, so every node needs this package), the watch that logs out of the nodes when the job ends (--watch), and
+# the ssh client's password prompt answered once (askpass).
+# Its folder and the file are writable by the owner only (755): the manager refuses a script that others can change.
+install(DIRECTORY DESTINATION ${CMS_SHAREDIR}/cms
+  DIRECTORY_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+  COMPONENT Manager)
+foreach(script ${CMS_HA_SCRIPTS})
+  install(PROGRAMS ${CMS_HA_SCRIPT_DIR}/${script}
+    DESTINATION ${CMS_SHAREDIR}/cms COMPONENT Manager)
+endforeach()
 
 file(GLOB CMS_CONF_FILES ${CMAKE_CURRENT_SOURCE_DIR}/cmserver/conf/*.conf
                          ${CMAKE_CURRENT_SOURCE_DIR}/cmserver/conf/*.pass)

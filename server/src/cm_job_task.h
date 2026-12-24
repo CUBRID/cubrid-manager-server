@@ -318,6 +318,7 @@ int ts2_start_broker (nvplist *in, nvplist *out, char *_dbmt_error);
 int ts2_stop_broker (nvplist *in, nvplist *out, char *_dbmt_error);
 int ts2_restart_broker_as (nvplist *in, nvplist *out, char *_dbmt_error);
 int ts_set_sysparam (nvplist *req, nvplist *res, char *_dbmt_error);
+int ut_ha_job_lock_check (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_get_all_sysparam (nvplist *req, nvplist *res, char *_dbmt_error);
 int tsCreateDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error);
 int tsDeleteDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error);
