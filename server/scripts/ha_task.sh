@@ -1774,6 +1774,15 @@ state_full() {
   STATE_WRITE_FAILED=1; rm -f "$RESERVE"
   log "a state file of the job could not be written: the disk of $JOB_DIR is full or read-only (the reserve was let go)"
 }
+# jd_full: the job folder cannot take the job's state or the nodes' answers any more (U15). A wait without a time limit
+# stops on it (it would ask on and never read an answer), and so does the run before its next step
+jd_full() { state_failed || ! job_dir_ok; }
+# job_tmp <name>: a temporary file of the job, in its folder; in $TMPDIR (/tmp) when that folder cannot be written, so
+# the calls that end the job (the lock's release) can still read their answers
+job_tmp() { if job_dir_ok; then mktemp "$JOB_DIR/$1.XXXXXX"; else mktemp "${TMPDIR:-/tmp}/ha_task.$UUID.$1.XXXXXX"; fi; }
+# JD_LOST: a node's answer was lost because the job folder could not take it (on_node); the checks end with
+# job_dir_no_room then, and the lock's release is asked once more
+JD_LOST=0
 declare -A JOB=()
 job_write() {   # swapped in only when the whole file was written (a full disk keeps the last good state)
   local k tmp="$JOB_DIR/job.tmp" ok try
@@ -1878,7 +1887,7 @@ run_bg() {   # run_bg <limit seconds> <interruptible 0|1> <command...> ; sets OU
   TIMED_OUT=0 CANCEL_KILLED=0
   # nothing changes once the undo log cannot be written (I4)
   if [ "$UNDO_FAILED" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; then OUT="the undo log cannot be written"; RC=1; return 1; fi
-  tmp=$(mktemp "$JOB_DIR/out.XXXXXX")
+  tmp=$(job_tmp out)
   # an asynchronous command gets /dev/null as stdin unless it is given one explicitly
   "$@" < "${RUN_IN:-/dev/null}" > "$tmp" 2>&1 &
   pid=$!
@@ -1998,8 +2007,8 @@ on_node() {
   LAST_ACTION="$host $1" LAST_ARGS="${*:2}"
   log "$host: $*"
   NO_RESULT=0 MAY_HAVE_RUN=0 CONN_LOST=0 UNSENT_NO_ANSWER=0
-  call=$(mktemp "$JOB_DIR/call.XXXXXX")
-  write_call "$call" "$@"
+  call=$(job_tmp call)
+  write_call "$call" "$@" 2>/dev/null || not_sent="the call could not be written: the job's folder $JOB_DIR cannot be written (its disk is full or read-only)"
   # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
   printf '%s\n' "$host $*" > "$JOB_DIR/inflight"
   local in=$call
@@ -2014,7 +2023,9 @@ on_node() {
     feeder=$!
     in=$fifo
   fi
-  if [ "$UNDO_FAILED" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; then
+  if [ -n "$not_sent" ]; then
+    RC=1; TIMED_OUT=0; CANCEL_KILLED=0; JD_LOST=1
+  elif [ "$UNDO_FAILED" = 1 ] && [ "$IN_ROLLBACK" = 0 ]; then
     RC=1; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the undo log cannot be written, so nothing more is changed (the list of changes may be incomplete)"
   elif [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then
     RUN_IN=$in run_bg "$limit" "$intr" bash "$NODE_SCRIPT_L" --node
@@ -2052,7 +2063,11 @@ on_node() {
     # the last meaningful line (not the markers of the node script)
     OUT=$(printf '%s\n' "$full" | grep -v '^[[:space:]]*$' | grep -v '^@@' | tail -1)
     [ -n "$OUT" ] || OUT="no result from $host"
-    if [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then MAY_HAVE_RUN=1
+    if ! job_dir_ok; then
+      # U15: the answer had nowhere to go (its file is in the job folder, and that disk is full or read-only); the
+      # command may have run there
+      MAY_HAVE_RUN=1 JD_LOST=1; OUT="the answer from $host was lost (the job's folder cannot be written)"
+    elif [ "${NODE_LOCAL[$host]:-0}" = 1 ]; then MAY_HAVE_RUN=1
     elif ! ssh_alive "$host"; then
       # 255 and no result and the master is gone: the connection broke (the command may have started)
       CONN_LOST=1; MAY_HAVE_RUN=1; OUT="the connection to $host broke: $OUT"
@@ -2263,6 +2278,11 @@ start_cmd() {
       start_kill "$h" "$tag" "${dbs[@]}"
       wait_clear; OUT="cancelled while $what ran on $h"; RC=130; CANCEL_KILLED=1; LAST_ACTION="$h $what"; LAST_ARGS="${*:2}"
       return 130
+    fi
+    # the job folder full (U15): the wait stops (state_write_failed); the start may still run there (lost_nodes)
+    if jd_full; then
+      wait_clear; NO_RESULT=1 MAY_HAVE_RUN=1 TIMED_OUT=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 LAST_NOT_SENT=0 LAST_ACTION="$h $what" LAST_ARGS="${*:2}"
+      OUT="the wait for $what on $h stopped (it may still run there)"; RC=1; return 1
     fi
     on_node "$h" 60 0 bg_result "$tag"; out=$OUT
     if [ "$out" = RUNNING ]; then wait_boot "$h" "${dbs[@]}"; sleep 2; continue; fi
@@ -3182,6 +3202,7 @@ action_for() {
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
+    job_dir_no_room) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), or make it writable again, then try again (nothing was changed)" ;;
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
     abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
     sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
@@ -3479,6 +3500,7 @@ st_convert_verify() {   # no time limit (D21: waiting_for promoted_active, the b
       fi
     fi
     cancel_now && { wait_clear; fail cancelled cancelled; return 1; }
+    jd_full && { wait_clear; NO_RESULT=0 TIMED_OUT=0; fail command_failed "the wait for ${waiting[*]} to become active here stopped"; return 1; }
     wait_boot "$L" "${waiting[@]}"
     sleep 2
   done
@@ -3827,9 +3849,9 @@ fr_specs() { local h; for h in $(existing_order); do fr_spec "$h"; printf ' '; d
 # wait_active <host> <db>... : waits without a time limit (D21: waiting_for master_active, the boot of the databases
 # there) until every database is active there: 0. 2 when a node of WA_WATCH (started with the old master) became
 # master or to-be-master (B-04: WA_TAKEOVER "<host> <state> <time>"; the caller stops it). 3 when the job's connection
-# to <host> or to a node of WA_WATCH is gone (wait_gone; WA_GONE_NODE). 130: cancelled. The watched nodes are looked at
-# every 2 s at most; a status that does not come back (time limit, no answer) is unknown, never "stopped", and is
-# looked at again, unless the connection to that node is gone.
+# to <host> or to a node of WA_WATCH is gone (wait_gone; WA_GONE_NODE). 130: cancelled. 4: the job folder full (U15).
+# The watched nodes are looked at every 2 s at most; a status that does not come back (time limit, no answer) is
+# unknown, never "stopped", and is looked at again, unless the connection to that node is gone.
 WA_WATCH=() WA_TAKEOVER="" WA_GONE_NODE=""
 # wa_check_watch: 0 nothing seen, 1 a watched node became master or to-be-master (WA_TAKEOVER), 3 the connection to a
 # watched node is gone (WA_GONE_NODE; WA_TAKEOVER as well when another one took the master over): every node is looked
@@ -3877,6 +3899,8 @@ wait_active() {
     [ ${#waiting[@]} -eq 0 ] && { rm -f "$f"; wait_clear; return 0; }
     # a cancel first (M01)
     cancel_now && { OUT="cancelled"; rm -f "$f"; wait_clear; return 130; }
+    # the job folder full (U15): 4, the wait stops
+    jd_full && { rm -f "$f"; wait_clear; return 4; }
     # no answer this time: unknown, asked again, unless the connection is gone (M-03)
     if [ "${hrc:-1}" != 0 ] && wait_gone "$h"; then
       WA_GONE_NODE=$h; OUT="the connection to $h broke while waiting for it to become active (the job cannot log in again)"; rm -f "$f"; wait_clear; return 3
@@ -3899,7 +3923,8 @@ wait_active() {
 # a node that took the master over) is stopped (heartbeat and cub_master), so none of them takes the master over
 # unwatched later (a restored node may lag); the old master is left as it is for the diagnosis (rc 3 in a run: its
 # heartbeat start not read yet is ended when the job stops, bg_pending_kill). OUT says what
-# happened; FR_STALL (job file: stalled_*) records it. 130: cancelled.
+# happened; FR_STALL (job file: stalled_*) records it. 130: cancelled. 4: the job folder full (U15), handled as a
+# cancel.
 # FR_ALSO_WATCH: the other nodes of the group, stopped now (U12): watched as well while the old master is not active;
 # one that became master or to-be-master on its own (a reboot: cubrid service start) is stopped with the others
 FR_ALSO_WATCH=() FR_MASTER_BGTAG=""   # FR_MASTER_BGTAG: the tag of the old master's background heartbeat start
@@ -3934,17 +3959,17 @@ fr_wait_master() {
   fi
   WA_WATCH=()
   [ $rc = 0 ] && { FR_MASTER_BGTAG=""; return 0; }
-  if [ $rc = 130 ]; then
-    # cancelled while waiting (M01, D21): the background heartbeat starts end (the old master's and those of the nodes
-    # started with it; what they left booting is in left_starting), the nodes started with it are stopped as well, so
-    # none of them runs unwatched
+  if [ $rc = 130 ] || [ $rc = 4 ]; then
+    # cancelled while waiting (M01, D21), or the job folder full (4, U15: the wait stops): the background heartbeat
+    # starts end (the old master's and those of the nodes started with it; what they left booting is in
+    # left_starting), the nodes started with it are stopped as well, so none of them runs unwatched
     for c in "$mh" "$@"; do [ -n "${FR_BGTAG[$c]:-}" ] && start_kill "$c" "hb.${FR_BGTAG[$c]}" "${dbs[@]}"; done
     FR_BGTAG=() FR_MASTER_BGTAG=""
     local unstopped=""
     for c in "$@"; do
       if on_node "$c" 600 0 ha_stop; then stopped+="${stopped:+ }$c"
       else
-        log "cancelled wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
+        log "stopped wait: $c: the stop of its HA failed ($(one_line "$OUT" | cut -c1-200))"; unstopped+="${unstopped:+ }$c"
         # no answer: the stop may still run there; a rollback checks that node first (lost_nodes)
         if [ "$TIMED_OUT" = 1 ] || [ "$NO_RESULT" = 1 ]; then
           lost_add "$c" "$c ha_stop"
@@ -3952,8 +3977,9 @@ fr_wait_master() {
       fi
     done
     JOB[stalled_stopped_nodes]=$stopped JOB[stalled_unstopped]=$unstopped; job_write
-    OUT="cancelled while $mh (the old master) was not active; the nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}"
-    return 130
+    OUT="while $mh (the old master) was not active; the nodes started with it were stopped (${stopped:-none})${unstopped:+, not $unstopped (their HA may still run)}"
+    if [ $rc = 4 ]; then OUT="the wait stopped $OUT"; else OUT="cancelled $OUT"; fi
+    return $rc
   fi
   if [ $rc = 2 ]; then
     set -- $WA_TAKEOVER; note="$1 became $2 at $3 $4 $when"; c=$1; set -- "${WA_WATCH_ALL[@]}"
@@ -4019,6 +4045,12 @@ bg_result() {
       start_kill "$h" "hb.$tag" "${D[@]}"
       wait_clear; OUT="cancelled while cubrid heartbeat start ran on $h"; RC=130; CANCEL_KILLED=1; LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
       return 130
+    fi
+    # the job folder full (U15): the wait stops (state_write_failed); the start is ended when the job stops
+    # (bg_pending_kill), or stays in lost_nodes when it cannot be ended
+    if jd_full; then
+      wait_clear; NO_RESULT=0 MAY_HAVE_RUN=0 TIMED_OUT=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 LAST_NOT_SENT=0 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
+      OUT="the wait for cubrid heartbeat start on $h stopped"; RC=1; return 1
     fi
     # its end read already by full_master_server (the node removes it once read): that one
     if [ "${FR_MASTER_HB_END_TAG:-}" = "$tag" ]; then out=$FR_MASTER_HB_END
@@ -4129,6 +4161,11 @@ st_full_master_server() {   # <no>: no time limit (D21: waiting_for master_serve
       fi
       wait_clear; fail cancelled "cancelled while waiting for the servers of ${D[*]} on $MASTER_HOST$how"; return 1
     fi
+    # the job folder full (U15): the wait stops (state_write_failed); its heartbeat start is ended when the job stops
+    if jd_full; then
+      wait_clear; NO_RESULT=0 MAY_HAVE_RUN=0 TIMED_OUT=0 CONN_LOST=0 LAST_ACTION="$MASTER_HOST ha_start_bg" LAST_ARGS=$tag
+      fail command_failed "the wait for the servers of ${D[*]} on $MASTER_HOST stopped"; return 1
+    fi
     # the heartbeat start ended with an error and the servers do not run: it failed (no wait for a start that is over)
     # (ha_start_result answers with a failure when the start failed, and its end is read once: its files go then)
     if [ -n "$tag" ] && [ -n "$missing" ]; then
@@ -4173,6 +4210,8 @@ st_full_wait_master() {
   FR_ALSO_WATCH=(); for i in $(existing_order); do [ "$i" = "$MASTER_HOST" ] || FR_ALSO_WATCH+=("$i"); done
   fr_wait_master "$MASTER_HOST" "$(join_by , "${D[@]}")" "${with[@]}"; rc=$?
   [ $rc = 130 ] && { fail cancelled "$OUT"; return 1; }
+  # the job folder full (U15): state_write_failed (the starts were ended there, start_kill)
+  [ $rc = 4 ] && { NO_RESULT=0 MAY_HAVE_RUN=0 TIMED_OUT=0 CONN_LOST=0 LAST_ACTION="$MASTER_HOST ha_start_bg" LAST_ARGS=$FR_MASTER_BGTAG; fail command_failed "$OUT"; return 1; }
   # M-03: the connection to the old master or to a watched node is gone: connection_lost (a heartbeat start may still
   # run there; a stopped node of the group cannot be looked at): the rollback is blocked until the passwords come again
   [ $rc = 3 ] && { fr_gone_flags; fail connection_lost "$OUT"; return 1; }
@@ -4199,7 +4238,7 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
     # active there now: a heartbeat start that fails after its servers came up stops the HA processes again
     # (us_hb_deactivate), so the active seen before its end is not enough. An end that full_master_server read was
     # over before that active. Not a cancel (130) or a lost connection (255)
-    if [ "$h" = "$MASTER_HOST" ] && [ "$RC" != 130 ] && [ "$RC" != 255 ]; then
+    if [ "$h" = "$MASTER_HOST" ] && [ "$RC" != 130 ] && [ "$RC" != 255 ] && ! jd_full; then
       local hbend db notact=""
       hbend=$(one_line "$OUT" | tail -c 300)
       if [ "${FR_MASTER_HB_END_TAG:-}" != "$TAG.$((i + 1))" ]; then
@@ -5775,7 +5814,10 @@ group_lock_free() {
   local h task=$JOB_KIND
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_abandoned "$h" && continue
-    if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; then
+    JD_LOST=0
+    # its answer lost to a full job folder (U15): asked once more, the answer then going to $TMPDIR (a free is done
+    # once: a line already gone answers GLOCK_FREE)
+    if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task" && ! { [ "$JD_LOST" = 1 ] && on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; }; then
       log "$h: the HA group lock could not be let go ($(one_line "$OUT" | cut -c1-200)); the next job lists it as stale"
       # shown with the job's end: the next job on that node lists it in stale_locks (clear_stale_locks takes it)
       [[ " ${JOB[lock_release_failed]:-} " == *" $h "* ]] || JOB[lock_release_failed]+="${JOB[lock_release_failed]:+ }$h"
@@ -6127,10 +6169,18 @@ if [ "$ACTION" = cleanup ]; then
   finish success
 fi
 
+# jd_check_fail <what>: a check that failed, or comes next, while the job folder cannot be written (U15: its state and
+# the nodes' answers have nowhere to go): job_dir_no_room, nothing was changed
+jd_check_fail() {
+  { [ "$JD_LOST" = 1 ] || jd_full; } || return 1
+  FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so $1 could not be done${FAIL_MSG:+: $FAIL_MSG}"
+  FAIL_CODE=job_dir_no_room
+}
 # plan and run share the checks
 S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
 steps_write
 if ! st_precheck; then
+  jd_check_fail "the check of this server"
   JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[case]=$CASE_NO
   step_set 0 failed "$FAIL_MSG"
   fill_fail 0
@@ -6156,10 +6206,12 @@ for i in "${!S_ID[@]}"; do
   # account or paths differ (S2): the preflights are not tried; the plan lists every difference, then the refusal
   if [ "${S_ID[$i]}" = preflight ] && [ ${#ENV_MISMATCH[@]} -gt 0 ]; then break; fi
   step_set "$i" running
-  if run_step "$i"; then
+  FAIL_CODE="" FAIL_MSG=""
+  if ! jd_check_fail "${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}" && run_step "$i"; then
     step_set "$i" done
     [ "${S_ID[$i]}" = node_check ] && nc_set "${S_NODE[$i]}" ok ""
   else
+    [ "$FAIL_CODE" = job_dir_no_room ] || jd_check_fail "${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}"
     [ -n "${S_NODE[$i]}" ] && nc_set "${S_NODE[$i]}" "$FAIL_CODE" "$FAIL_MSG"
     step_set "$i" failed "$FAIL_MSG"
     fill_fail "$i"
@@ -6281,7 +6333,8 @@ late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[
 failed_at=-1
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
-  if state_failed; then FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
+  # also after a step that went well: removed temporary files may have let small state writes through
+  if jd_full; then state_full; FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   # M07: a cancel that comes when only the tidying steps are left (the changes are all done) is not taken
   if [ "$CANCEL" = 1 ] && [ "${CANCEL_IGNORED:-0}" = 0 ] && late_steps_only "$i"; then
     CANCEL_IGNORED=1 JOB[cancel_ignored]=yes; job_write
