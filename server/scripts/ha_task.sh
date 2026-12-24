@@ -4047,9 +4047,11 @@ bg_result() {
       return 130
     fi
     # the job folder full (U15): the wait stops (state_write_failed); the start is ended when the job stops
-    # (bg_pending_kill), or stays in lost_nodes when it cannot be ended
+    # (bg_pending_kill), or stays in lost_nodes when it cannot be ended. In a rollback (group_start, no
+    # bg_pending_kill) it may still run there: lost_nodes, and the rollback is blocked
     if jd_full; then
-      wait_clear; NO_RESULT=0 MAY_HAVE_RUN=0 TIMED_OUT=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 LAST_NOT_SENT=0 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
+      local mhr=0; [ "$IN_ROLLBACK" = 1 ] && mhr=1
+      wait_clear; NO_RESULT=$mhr MAY_HAVE_RUN=$mhr TIMED_OUT=0 CONN_LOST=0 UNSENT_NO_ANSWER=0 LAST_NOT_SENT=0 LAST_ACTION="$h ha_start_bg" LAST_ARGS=$tag
       OUT="the wait for cubrid heartbeat start on $h stopped"; RC=1; return 1
     fi
     # its end read already by full_master_server (the node removes it once read): that one
@@ -5385,6 +5387,7 @@ rollback_all() {
     else
       ud=$FAIL_MSG; FAIL_CODE=$fc FAIL_MSG=$fm
       [ -n "$ud" ] || ud=$(out_cause "$OUT")
+      jd_full && ud="the job's folder cannot be written (its disk is full or read-only): $ud"
       ud=$(one_line "$ud" | cut -c1-300)
       # M02: group_start acts on every node; the node it failed on is the one to look at (not the old master's line)
       local fh=$h fcmd="$kind ${args//$'\t'/ }"
@@ -5401,6 +5404,8 @@ rollback_all() {
         blocked=1; dead[$h]="no answer to an earlier undo"; dead[$fh]=${dead[$h]}; held[$fh]=1
         if [ -z "$RB_BLOCK_NODE" ]; then
           RB_NOTE="undoing stopped on $fh: $fcmd did not finish in time or the connection broke"
+          # the job folder full (U15): the wait for it stopped (RB_JD_FULL: the advice says so)
+          jd_full && { RB_JD_FULL=1; RB_NOTE="undoing stopped on $fh: the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so $fcmd could not be followed"; }
           RB_BLOCK_NODE=$fh RB_BLOCK_CMD=$(last_cmd) RB_BLOCK_REASON=no_answer
           # the job's connection to that node is gone (M-03): the rollback needs the passwords again there
           [ "$CONN_LOST" = 1 ] && RB_BLOCK_REASON=connection_gone
@@ -5804,10 +5809,13 @@ group_lock() {
   return 0
 }
 # gl_refused_free: on a refusal, the lines taken here are let go; not on a rollback of a job that holds the lock (its
-# lines are the run's, and stay with that job until it is rolled back)
+# lines are the run's, and stay with that job until it is rolled back). The flags of the call that was refused are
+# kept (the failure's node, command and output are read from them after, fill_fail), not those of the releases
 gl_refused_free() {
   if [ "$ACTION" = rollback ] && rb_orig_held; then GL_TAKEN=(); return 0; fi
+  local sv=("$OUT" "$RC" "$TIMED_OUT" "$CANCEL_KILLED" "$NO_RESULT" "$MAY_HAVE_RUN" "$CONN_LOST" "$UNSENT_NO_ANSWER" "$LAST_NOT_SENT" "$LAST_ACTION" "$LAST_ARGS" "$JD_LOST")
   group_lock_free
+  OUT=${sv[0]} RC=${sv[1]} TIMED_OUT=${sv[2]} CANCEL_KILLED=${sv[3]} NO_RESULT=${sv[4]} MAY_HAVE_RUN=${sv[5]} CONN_LOST=${sv[6]} UNSENT_NO_ANSWER=${sv[7]} LAST_NOT_SENT=${sv[8]} LAST_ACTION=${sv[9]} LAST_ARGS=${sv[10]} JD_LOST=${sv[11]}
 }
 # group_lock_free: lets go of this job's lock line on its nodes (not on abandoned ones; only a line of this job)
 group_lock_free() {
@@ -5992,6 +6000,7 @@ finish() {   # finish <status>
       check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
       *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
     esac
+    [ "${RB_JD_FULL:-0}" = 1 ] && JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back again; other HA jobs stay locked until then"
     # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
     if group_down; then JOB[group_down]=yes; JOB[error_action]="$(group_down_note). ${JOB[error_action]}"; fi
   fi
