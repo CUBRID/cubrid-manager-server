@@ -3767,12 +3767,17 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
 	    }
 	  args.insert (args.end (), { pk[1], v });
 	}
-      string group = req_str (request, "ha_group", "cubrid"), port_id = req_str (request, "ha_port_id", "59901");
-      if (!valid_name (group) || !valid_port (port_id))
+      /* without ha_port_id the script takes the one of cubrid_ha.conf (a running HA group always does), else 59901 */
+      string group = req_str (request, "ha_group", "cubrid"), port_id = req_str (request, "ha_port_id");
+      if (!valid_name (group) || (!port_id.empty () && !valid_port (port_id)))
 	{
 	  return give_up ("invalid ha_group or ha_port_id");
 	}
-      args.insert (args.end (), { "--ha-group", group, "--ha-port-id", port_id });
+      args.insert (args.end (), { "--ha-group", group });
+      if (!port_id.empty ())
+	{
+	  args.insert (args.end (), { "--ha-port-id", port_id });
+	}
       if (req_str (request, "rollback_convert") == "yes")
 	{
 	  args.push_back ("--rollback-convert");

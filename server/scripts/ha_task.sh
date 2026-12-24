@@ -39,7 +39,8 @@
 #                                     $CUBRID_DATABASES; it has to be the same as this server's)
 #     --backup-path <path>            the backup goes under <path>/ha_add_nodes_backup (default <path>: $CUBRID_DATABASES)
 #     --remote-backup-path <path>     the same on the new nodes (default: their $CUBRID_DATABASES)
-#     --ha-group <name> --ha-port-id <port>   (single server) HA group name (default cubrid) and port (59901)
+#     --ha-group <name> --ha-port-id <port>   HA group name (single server; default cubrid) and port (single server:
+#                                     the setting, else 59901 without it; a running HA group uses its setting)
 #     --auto-rollback                 on failure or cancel, undo what the job changed (off: stop there and report)
 #     --rollback-convert              (with an undo) after the promotion, go back to a single server as well
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
@@ -1677,7 +1678,7 @@ usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-c
 
 ACTION=${1:-}
 shift || true
-JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID=59901 REPL_HOME="" BK_PATH="" RBK_PATH=""
+JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID="" REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
 CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
@@ -2343,7 +2344,15 @@ parse_inputs() {
   for s in "$REPL_HOME" "$BK_PATH" "$RBK_PATH"; do
     [ -z "$s" ] || valid_path "$s" || { fail usage "bad path $s"; return 1; }
   done
-  valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id"; return 1; }
+  # ha_port_id: in a running HA group the one of cubrid_ha.conf here, 59901 when it has none (what its heartbeat uses;
+  # a job adding nodes does not change it, so the port checks use it, not --ha-port-id); a single server becoming the
+  # master: --ha-port-id, else the setting, else 59901
+  local hpc hm
+  hpc=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_port_id)
+  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${hm,,} in on|yes|replica) HA_PORT_ID=${hpc:-59901} ;; esac
+  HA_PORT_ID=${HA_PORT_ID:-${hpc:-59901}}
+  valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id (or ha_port_id of cubrid_ha.conf)"; return 1; }
   case $NAME_RES in cubrid_hosts|os_hosts) ;; *) fail usage "bad --name-resolution $NAME_RES"; return 1 ;; esac
   for s in "${NODE_IP_ARG[@]}"; do
     h=${s%%=*} p=${s#*=}
