@@ -73,6 +73,7 @@
  {
   "task": "broker_setparam",
   "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
   "test_expect": "denied"
  },
  {
@@ -168,6 +169,7 @@
  {
   "task": "broker_setparam",
   "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
   "test_expect": "denied"
  },
  {
@@ -258,6 +260,7 @@
  {
   "task": "broker_setparam",
   "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
   "test_expect": "denied"
  },
  {
@@ -348,6 +351,7 @@
  {
   "task": "broker_setparam",
   "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
   "test_expect": "denied"
  },
  {
@@ -441,6 +445,12 @@
   "test_expect": "allowed"
  },
  {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
   "task": "stopbroker",
   "token": "$CASE_LOGIN_TOKEN",
   "test_expect": "success"
@@ -527,6 +537,12 @@
   "test_expect": "allowed"
  },
  {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
   "task": "logout",
   "token": "$CASE_LOGIN_TOKEN"
  },
@@ -600,6 +616,12 @@
   "token": "$CASE_LOGIN_TOKEN",
   "shardname": "authtest_noshard",
   "test_expect": "allowed"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
  },
  {
   "task": "logout",

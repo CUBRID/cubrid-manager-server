@@ -548,6 +548,14 @@ helper_procs = []
 #                                  exist. Only for sets that run on the CMS
 #                                  host; an empty object or a value that is
 #                                  neither octal nor "none" stops the run
+#   "test_confdata_file": "<path>"
+#                                  send the lines of this file on this host as
+#                                  "confdata" (removed before sending), for
+#                                  broker_setparam, which rewrites the whole
+#                                  file with it. The file must hold the same
+#                                  lines after the response; otherwise it is
+#                                  put back and the case fails. Only for sets
+#                                  that run on the CMS host
 #
 # Besides "success" and "failure", the verdict can be
 #   denied   refused by the authority check (the note below)
@@ -675,6 +683,27 @@ def file_mode_mismatch(modes):
         if got != int(want, 8):
             return "mode of %s is %04o, not %s" % (path, got, want)
     return None
+
+
+def split_conf_lines(content):
+    """The lines of a conf file, whether or not the last one ends in a newline."""
+    lines = content.decode(errors="replace").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def restore_changed_conf(path, content):
+    """Put a "test_confdata_file" back if its lines are not those of `content`.
+
+    Returns whether they had changed.
+    """
+    with open(path, "rb") as f:
+        if split_conf_lines(f.read()) == split_conf_lines(content):
+            return False
+    with open(path, "wb") as f:
+        f.write(content)
+    return True
 
 
 def judged_status(data, expected, note_text=None, no_text=None, body="",
@@ -1110,6 +1139,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
         req_smtp_mail_no_text = req.pop("test_smtp_mail_no_text", None)
+        req_confdata_file = req.pop("test_confdata_file", None)
         req_build = req.pop("test_build", None)
         if req_build not in (None, "debug", "release"):
             print("\033[31m%s: \"test_build\" must be \"debug\" or "
@@ -1150,10 +1180,19 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         resolve_nested_tokens(req, case_tokens)
         if req_sleep:
             time.sleep(float(req_sleep))
+        if req_confdata_file is not None:
+            with open(req_confdata_file, "rb") as f:
+                conf_content = f.read()
+            req["confdata"] = split_conf_lines(conf_content)
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
                         req_smtp_mail, req_smtp_mail_no_text)
+        if (req_confdata_file is not None
+                and restore_changed_conf(req_confdata_file, conf_content)):
+            record(label, taskfile, req.get("task", name), "conf changed",
+                   "%s was changed by the request; it is put back"
+                   % req_confdata_file, "conf unchanged", quiet=file_check)
         if (req.get("task") == "login" and data.get("status") == "success"
                 and data.get("token")):
             case_tokens.append(data["token"])

@@ -699,6 +699,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `"test_build": "debug"` / `"release"` | 그 빌드의 manager에만 요청을 보낸다. 다른 빌드면 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. 두 빌드에 모두 있지만 동작이 다른 task용이다 (debug 빌드에만 있는 task는 `test_debug_only`) |
 | `"test_needs_ipv6": true` | 이 요청은 IPv6 loopback (`::1`)이 있어야 한다. 가짜 SMTP 서버가 `::1`에 뜨지 못한 호스트에서는 요청을 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. `task_sendmail_check` 세트에서만 쓴다 (4.12) |
 | `"test_file_mode": {"<경로>": "<8진수>", ...}` | 응답을 받은 뒤 이 호스트의 각 파일(링크면 대상)의 모드가 그 값이어야 통과. 러너가 지우고 보낸다. 예: `{"$CUBRID/tmp/a.sh": "0755"}`. 거부된 쓰기가 파일을 그대로 두었는지, 새 파일의 모드를 확인할 때 쓴다. 모드 대신 `"none"`이면 그 경로가 없어야 통과(만들어지면 안 되는 파일). 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 빈 객체나 8진수도 `"none"`도 아닌 값은 오류로 실행을 멈춘다 |
+| `"test_confdata_file": "<경로>"` | 이 호스트의 파일을 읽어 각 줄을 `confdata`로 보낸다. 파일 전체를 다시 쓰는 `broker_setparam`에 쓴다. 응답을 받은 뒤 파일의 줄이 그대로여야 통과하고, 달라졌으면 원래 내용으로 되돌리고 실패로 기록한다. 러너가 지우고 보낸다. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 예: `"$CUBRID/conf/cubrid_broker.conf"` |
 | `"test_no_key": "<a.b.c>"` | 응답 JSON에 이 key 경로가 없어야 통과. 러너가 지우고 보낸다. `.`으로 key를 잇고, 경로 중간의 배열은 모든 원소를 찾는다(예: `userlist.user.@passwd`). 값이 무엇이든 key가 있으면 실패하므로 암호문 형태의 유출도 잡는다 |
 | `"test_value": {"<a.b.c>": <값>, ...}` | 응답 JSON의 각 key 경로 값이 `<값>`과 같아야 통과. 러너가 지우고 보낸다. 경로는 `test_no_key`와 같고, 경로 중간의 배열은 원소 하나라도 같으면 통과. JSON 타입까지 비교한다(`2`와 `"2"`, `true`와 `1`은 다르다). 기대값이 배열·객체이면 원소와 key까지 같은 방식으로 비교한다. 빈 객체(`{}`)는 아무것도 비교하지 않으므로 오류로 실행을 멈춘다. 예: `{"closed_sessions": 2}` |
 
@@ -743,7 +744,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `auth_autojobconf` | `_new` API 권한 하나씩 (mon, brk, var, dbc, dbo, job, admin)과 권한 없음 (`_new`로 mon만 준 뒤 `updatedbmtuser`로 `statusmonitorauth: none`, `auth_mixed_update`와 같은 방법. `_new`는 모두 no를 거부한다), 기존 API (세 권한 모두 none) | `getautojobconf` (`service: mail_config` 와 전체 조회)가 권한 없음·MON·BRK·VAR 사용자는 거부하고, DBC·DBO·JOB·ADMIN 사용자는 성공. 기존 API 사용자는 DBO·JOB이 기본 부여되므로 성공 (CBRD-27830) |
 | `auth_getenvvarbyname` | `_new` API, admin 외 권한 모두 yes | `getenvvarbyname`이 거부되고 응답에 값이 없음. admin은 성공 (CBRD-29005) |
 | `auth_automail` | `auth_autojobconf`와 같은 사용자 구성 | `automail`을 권한 없음·MON·BRK·VAR 사용자는 거부하고, DBC·DBO·JOB·ADMIN 사용자와 기존 API 사용자 (DBO·JOB 기본 부여)는 성공 (CBRD-28492). 먼저 admin으로 `mail_report`를 비워 automail 이 메일을 보내지 않게 한다. 대상 서버의 `mail_report`를 덮어쓴다 |
-| `auth_broker_control` | `_new` API 권한 하나씩 (dbc, dbo, brk, admin), 기존 API (`casauth`가 none, monitor, admin) | broker 제어 task 10개를 BRK가 없는 사용자는 거부하고, BRK·ADMIN 사용자는 통과 (CBRD-29402). `stopbroker`와 `startbroker`의 통과는 `brk` 사용자로 한 번만 실제로 실행해 확인하고, `broker_setparam`의 통과는 넣지 않음 (아래 참고) |
+| `auth_broker_control` | `_new` API 권한 하나씩 (dbc, dbo, brk, admin), 기존 API (`casauth`가 none, monitor, admin) | broker 제어 task 10개를 BRK가 없는 사용자는 거부하고, BRK·ADMIN 사용자는 통과 (CBRD-29402). `stopbroker`와 `startbroker`의 통과는 `brk` 사용자로 한 번만 실제로 실행해 확인하고, `broker_setparam`은 현재 `cubrid_broker.conf`의 내용을 그대로 다시 써서 확인 (아래 참고) |
 | `auth_db_operation` | `_new` API 권한 하나씩 (dbc, dbo, mon, brk, job) | `createuser`, `deleteuser`, `updateuser`, `killtransaction`, `executecasrunner`, `removecasrunnertmpfile`을 DBC·DBO 사용자는 통과, MON·BRK·JOB 사용자는 거부. `setautoaddvol`은 JOB 사용자도 통과 (CBRD-29402) |
 | `auth_admin_only` | `_new` API (admin 외 권한 모두 yes, mon만 yes, admin), 기존 API (세 권한 모두 admin) | `setloglevel`, `kill_process`, `set_mon_interval`은 ADMIN만 통과. `getadminloginfo`는 모든 사용자가 성공 (CBRD-29402) |
 | `auth_execautostart` | `_new` API (dbc, dbo, brk, dbo와 brk, admin), 기존 API (`casauth`가 none, admin) | BRK가 없는 DBC·DBO 사용자가 실행하면 등록된 broker를 건너뛴 이유가 응답의 `auto_start.brokers`에 있고, BRK도 있거나 ADMIN이면 없음. BRK만 있으면 거부 (CBRD-29402). 없는 broker (`authtest_nobroker`)를 등록해 broker가 실제로 시작되지 않음. 대상 서버의 `auto_start`를 덮어쓰고 마지막에 비운다 |
@@ -774,7 +775,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 - `stopbroker`, `startbroker`: 이 순서로 보내 broker를 다시 실행 상태로 돌린다. 앞뒤로 broker가 실행 중이라고 전제한다.
 - `shard_start`, `shard_stop`: `shardname`이 없으면 전체가 대상이므로 없는 이름 (`authtest_noshard`)을 넣는다.
 - `setloglevel`: `log_level`이 없으면 기본값으로 바뀌므로 범위를 벗어난 값 (99)을 넣는다.
-- `broker_setparam`: `confdata`가 없으면 `cubrid_broker.conf`를 빈 파일로 만들므로 거부만 확인한다. 통과는 설정 파일을 백업한 뒤 수동으로 확인한다. 거부가 회귀해 파일이 비면 다음 실행의 `prepare_confs()`가 되돌린다.
+- `broker_setparam`: `confdata`가 없으면 `cubrid_broker.conf`를 빈 파일로 만들므로, `test_confdata_file`로 현재 내용을 그대로 보낸다. 거부를 확인하는 요청도 같으므로 권한 검사가 회귀해도 내용이 바뀌지 않는다.
 
 환경 변수 케이스는 `${CUBRID_DATABASES}` 형식으로 보낸다. 러너는 요청을 보내기 전에 `$CUBRID_DATABASES`, `$CUBRID`를 실제 경로로 바꾸지만 `${...}`는 바꾸지 않으므로, 이 형식만 서버에 그대로 도달한다.
 `/`로 끝나는 경로는 Linux 기준이며, admin의 `setsysparam` 성공은 수동으로 확인한다.
