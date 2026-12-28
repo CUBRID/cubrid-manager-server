@@ -717,13 +717,13 @@ python3 test_tasks.py --dump <name> [<name> ...]
 
 | 케이스 | 사용자 | 확인하는 것 |
 | --- | --- | --- |
-| `auth_legacy_none` | 기존 API, 세 권한 모두 none | AU_ANY 조회는 성공, `createdb`·`adddbmtuser`(DBC)·`runscript`·`getadminloginfo`(ADMIN) 거부, 기본 부여된 DBO로 `removestatustemplate` 통과 |
-| `auth_legacy_dbcreate` | 기존 API, `dbcreate=admin` | `createdb` 통과, `getadminloginfo`와 사용자 관리 task 5개(AU_ADMIN) 거부 |
+| `auth_legacy_none` | 기존 API, 세 권한 모두 none | AU_ANY 조회는 성공, `createdb`·`adddbmtuser`(DBC)·`runscript`·`getserverstatus`(ADMIN) 거부, 기본 부여된 DBO로 `removestatustemplate` 통과 |
+| `auth_legacy_dbcreate` | 기존 API, `dbcreate=admin` | `createdb` 통과, `getserverstatus`와 사용자 관리 task 5개(AU_ADMIN) 거부 |
 | `auth_new_mon` | `_new` API, `mon`만 yes | MON task 통과, DBO·JOB 기본 부여 없음(`deletebroker`·`createdb`·`runsqlstatement`·`readprivatedata` 거부). `plandump`는 되지만 `plandrop: y`는 거부 |
 | `auth_mixed_update` | `_new` API로 만든 뒤 기존 API로 변경 | 변경한 항목만 `user_auth`에 반영, `user_auth=0`이면 AU_ANY task만 실행 |
 | `auth_deleted_user` | 기존 API | 사용자를 지우면 남은 토큰으로 task를 실행할 수 없음 |
 | `auth_setdbmtpasswd` | 기존 API 계정, `_new` API dbc만 yes | 자기 비밀번호는 변경, 다른 사용자 것은 거부, admin은 변경 가능, 변경 후에도 세션 유지, 새 비밀번호로만 로그인 |
-| `auth_new_admin` | `_new` API, `admin:yes` | 사용자 관리 task, `getadminloginfo`, 다른 사용자 비밀번호 변경 가능 |
+| `auth_new_admin` | `_new` API, `admin:yes` | 사용자 관리 task, `getserverstatus`, 다른 사용자 비밀번호 변경 가능 |
 | `file_protected_read` | admin | 보호 파일(cm.pass, cmdb.pass, conlist, autojobs.conf, autoexecquery.conf, SSL 키·인증서)을 `viewlog`·`getfiletotallinenum`·`errortrace`·`runsqlstatement`·`readprivatedata`·`getallsysparam`·`copyfolder`(src)로 읽지 못함. `./`, `//`, `..` 변형 포함. 옆의 일반 파일은 읽힘 |
 | `file_protected_write` | admin | `resetlog`·`writeandsaveconf`·`writeprivatedata`·`removelog`·`copyfolder`(dest)로 보호 파일을 쓰지 못함 |
 | `file_exec_write` | admin | `writeandsaveconf`가 실행 권한이 있는 기존 파일(0755, 0700, 그리고 owner·group·others 비트 하나씩만 있는 0744·0654·0645)과 실행 파일을 가리키는 심볼릭 링크를 `writing to an executable file is not allowed`로 거부하고, 파일의 내용(`viewlog`)과 모드(`test_file_mode`)가 그대로임. 실행 권한이 없는 기존 파일(0640)은 쓰이고 모드가 유지되며, 새 파일은 0644로 만들어짐. 새 파일의 모드는 CMS의 umask가 022(기본)라고 전제한다. umask 0에서 실행 권한 없이 만들어지는 것은 단위 테스트(`unit/test_file_write`)가 확인한다. 거부된 요청은 백업(`.bak`)을 만들지 않고, 0640 파일의 새 백업은 0640에 원래 내용을 가짐. 파일은 `build_env()`가 `$CUBRID/tmp`에 만든다(CBRD-27831) |
@@ -746,7 +746,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `path_db_autobackup` | admin | `addbackupinfo`, `setbackupinfo`가 `allowed_db_dirs` 밖과 `$CUBRID/bin`의 `path`를 거부. 없는 DB(`authtest_nodb`)의 계획이라 회귀해 등록되더라도 백업은 실행되지 않고, 앞뒤의 `deletebackupinfo`가 지움. 실행 시점 재검사(`aj_backupdb ()`)는 실행 시각을 기다려야 해서 넣지 않음 |
 | `resp_no_user_password` | admin | `getdbmtuserinfo`·`getdbmtuserinfo_new`와 사용자 관리 task 응답에 CMS 사용자 비밀번호(`@passwd`, 평문)가 없음 |
 | `resp_no_mail_password` | admin | `getautojobconf` 응답에 메일 비밀번호 key가 없음(`jobconf.password`, 전체 조회 시 `jobconf.mail_config.password`), 비밀번호 없이 `setautojobconf` 저장 가능. 대상 서버의 `mail_config`를 덮어쓴다(메일 off) |
-| `auth_internal_keys` | 기존 API, 권한 none | 최상위·중첩 객체·배열 안에 `_ID: admin`을 넣어 보내도 `getadminloginfo`가 거부됨 |
+| `auth_internal_keys` | 기존 API, 권한 none | 최상위·중첩 객체·배열 안에 `_ID: admin`을 넣어 보내도 `getenvvarbyname`이 거부됨 |
 | `auth_nested_task` | 기존 API, 권한 none | 최상위 `task`(`getcmsenv`, `login`, `keepalive`) 옆 중첩 객체에 `task: deletedbmtuser`를 넣어도 최상위 task만 실행되고 사용자는 지워지지 않음. 문자열이 아닌 `task`는 거부 |
 | `session_multi` | 기존 API | 같은 ID로 두 번 로그인하면 두 토큰 모두 동작, logout은 그 세션만 닫음, 사용자 삭제 시 남은 세션도 닫힘 |
 | `session_nested_token` | 기존 API | 세션 1의 토큰으로 보내는 `logout`의 중첩 객체 `a.token`에 세션 2의 토큰을 넣어도, 닫히는 것은 검증된 세션 1이고 세션 2는 계속 동작 |

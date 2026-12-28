@@ -53,10 +53,10 @@ Every task requires one of the permissions below, or only a login. The permissio
 
 | **Permission Name** | **Permission Description** |
 | --- | --- |
-| DBC | Database Creation - create, delete, rename and copy databases |
-| DBO | Database Operation - use database utilities and modify configuration files |
+| DBC | Database Creation - create, delete, rename and copy databases. Includes every permission of DBO |
+| DBO | Database Operation - use database utilities, manage database users, control HA and modify configuration files |
 | BRK | Broker - start, stop and configure brokers (including shard brokers) |
-| MON | Monitoring - change monitoring settings and status templates |
+| MON | Monitoring - start and stop statdump and change status templates. The monitoring interval (`set_mon_interval`) needs ADMIN |
 | JOB | Automation - set up automated jobs and read their settings |
 | VAR | Show Variable - no task requires it at present |
 | ADMIN | Administrator - runs every task, including CMS user management |
@@ -258,9 +258,9 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | **Interface Name** | **Connection Type** | **Permission** | **Support Version** |
 | --- | --- | --- | --- |
 | [userinfo](userinfo.md) | socket, http | any logged-in user |
-| [createuser](createuser.md) | socket, http | DBO |
-| [deleteuser](deleteuser.md) | socket, http | DBO |
-| [updateuser](updateuser.md) | socket, http | DBO |
+| [createuser](createuser.md) | socket, http | DBC, DBO |
+| [deleteuser](deleteuser.md) | socket, http | DBC, DBO |
+| [updateuser](updateuser.md) | socket, http | DBC, DBO |
 | [userverify](userverify.md) | socket, http | any logged-in user |
 
 ### CM User
@@ -281,7 +281,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | **Interface Name** | **Connection Type** | **Permission** | **Support Version** |
 | --- | --- | --- | --- |
 | [gettransactioninfo](gettransactioninfo.md) | socket, http | any logged-in user |
-| [killtransaction](killtransaction.md) | socket, http | DBC, DBO, MON |
+| [killtransaction](killtransaction.md) | socket, http | DBC, DBO |
 
 ### Trigger
 
@@ -302,7 +302,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [deletebackupinfo](deletebackupinfo.md) | socket, http | DBC, DBO, JOB |
 | [setbackupinfo](setbackupinfo.md) | socket, http | DBC, DBO, JOB |
 | [getautoaddvol](getautoaddvol.md) | socket, http | any logged-in user |
-| [setautoaddvol](setautoaddvol.md) | socket, http | DBC, DBO |
+| [setautoaddvol](setautoaddvol.md) | socket, http | DBC, DBO, JOB |
 | [getautoexecquery](getautoexecquery.md) | socket, http | any logged-in user |
 | [setautoexecquery](setautoexecquery.md) | socket, http | DBC, DBO, JOB |
 
@@ -343,7 +343,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [getautobackupdberrlog](getautobackupdberrlog.md) | socket, http | any logged-in user |
 | [getautoexecqueryerrlog](getautoexecqueryerrlog.md) | socket, http | any logged-in user |
 | [getautoaddvollog](getautoaddvollog.md) | socket, http | any logged-in user |
-| [getadminloginfo](getadminloginfo.md) | socket, http | ADMIN |
+| [getadminloginfo](getadminloginfo.md) | socket, http | any logged-in user |
 | [getlogfileinfo](getlogfileinfo.md) | socket, http | any logged-in user |
 | [analyzecaslog](analyzecaslog.md) | socket, http | any logged-in user |
 | [getcaslogtopresult](getcaslogtopresult.md) | socket, http | any logged-in user |
@@ -394,7 +394,7 @@ document of their own yet.
 | copyfolder | socket, http | DBC, DBO |
 | deletefolder | socket, http | DBC, DBO |
 | execautostart | http | DBC, DBO |
-| [executecasrunner](executecasrunner.md) | socket, http | DBC, DBO, BRK, MON |
+| [executecasrunner](executecasrunner.md) | socket, http | DBC, DBO |
 | [generatecert](generatecert.md) | socket, http | ADMIN (debug builds only) |
 | getaccesslogfiles | socket, http | any logged-in user |
 | [getautojobconf](getautojobconf.md) | http | DBC, DBO, JOB |
@@ -415,10 +415,10 @@ document of their own yet.
 | ha_copylogdb | socket, http | DBC, DBO |
 | isupdatesuccess | socket, http | ADMIN |
 | keepalive | socket, http | any logged-in user |
-| kill_process | socket, http | DBC, DBO |
+| kill_process | socket, http | ADMIN |
 | list_dir | socket, http | any logged-in user |
 | readprivatedata | http | DBC, DBO, BRK |
-| removecasrunnertmpfile | socket, http | DBC, DBO, BRK, MON |
+| removecasrunnertmpfile | socket, http | DBC, DBO |
 | removefiles | socket, http | DBC, DBO |
 | [rolechange](rolechange.md) | socket, http | DBC, DBO |
 | [runscript](runscript.md) | socket, http | ADMIN (debug builds only) |
@@ -426,7 +426,7 @@ document of their own yet.
 | [sendmail](sendmail.md) | http | DBC, DBO, MON (debug builds only) |
 | [setautojobconf](setautojobconf.md) | http | DBC, DBO, JOB |
 | setautostart | http | DBC, DBO, JOB |
-| setloglevel | http | DBC, DBO, MON |
+| setloglevel | http | ADMIN |
 | updateattribute | socket, http | DBC, DBO |
 | updatedbmtuser_new | http | ADMIN |
 | writeandsaveconf | socket, http | DBC, DBO |

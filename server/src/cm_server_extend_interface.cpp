@@ -75,7 +75,7 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
 {
   {"getsysdiskinfo", 0, ext_get_sys_diskinfo, AU_ANY},
   {"getprocstat", 0, ext_get_proc_info, AU_ANY},
-  {"setloglevel", 0, ext_set_log_level, AU_DBC | AU_DBO | AU_MON},
+  {"setloglevel", 0, ext_set_log_level, AU_ADMIN},
   {"setautostart", 0, ext_set_auto_start, AU_DBC | AU_DBO | AU_JOB},
   {"getautostart", 0, ext_get_auto_start, AU_ANY},
   {"getautojobconf", 0, ext_get_autojob_conf, AU_DBC | AU_DBO | AU_JOB},
