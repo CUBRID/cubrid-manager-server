@@ -608,7 +608,7 @@ namespace
   /* ------------------------------------------------------------ the job lock (shared with the script) */
 
   /*
-   * "starting <uuid> <epoch> <task>" (the manager reserves it for a job it is starting) or "running <uuid> <pid>
+   * "starting <uuid> <epoch> <job> <action>" (the manager reserves it for a job it is starting) or "running <uuid> <pid>
    * <pid start>" (the script writes it): running is in use while that script runs, starting for a minute (also for
    * the same job: a second request of it, as a double click, while the first one starts)
    */
@@ -654,7 +654,7 @@ namespace
    * reserve the lock for a new job; the script turns it into "running" when it starts.
    * 0: reserved, 1: another job holds it (*holder), -1: the lock file cannot be used (*holder)
    */
-  int lock_reserve (const string &uuid, string *holder, const string &task)
+  int lock_reserve (const string &uuid, string *holder, const string &job, const string &action)
   {
     string path = jobs_root () + "/lock";
     int fd = (mkdir_p (jobs_root ())) ? open (path.c_str (), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
@@ -669,8 +669,8 @@ namespace
     bool ok = !lock_in_use (content, &why);
     if (ok)
       {
-	/* row 42: the task goes on the line too (its job file may not be there yet) */
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + " " + task + "\n";
+	/* row 42: the job and the action go on the line too (its job file may not be there yet) */
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + " " + job + " " + action + "\n";
 	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15) */
 	ssize_t w = pwrite (fd, line.data (), line.size (), 0);
 	if (w != (ssize_t) line.size ())
@@ -736,10 +736,11 @@ namespace
     if (ours)
       {
 	std::istringstream was (content);
-	string w, u, e, t;
-	was >> w >> u >> e >> t;
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL));
-	line += (t.empty () ? string ("") : " " + t) + "\n";
+	string w, u, e, rest;
+	was >> w >> u >> e;
+	std::getline (was, rest);	/* the job and the action, kept */
+	rest = trim (rest);
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + (rest.empty () ? "" : " " + rest) + "\n";
 	ftruncate (fd, 0);
 	pwrite (fd, line.data (), line.size (), 0);
       }
@@ -3638,10 +3639,10 @@ ha_job (Json::Value &request, Json::Value &response)
   /* busy, with the job that holds this host's lock, so the screen can open it again */
   auto refuse_busy = [&] (const string &busy_why)
   {
-    string lc, w, lu, le, lt;
+    string lc, w, lu, le, lt, la;
     read_file (jobs_root () + "/lock", &lc);
     std::istringstream ls (lc);
-    ls >> w >> lu >> le >> lt;
+    ls >> w >> lu >> le >> lt >> la;
     if (valid_uuid (lu))
       {
 	std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
@@ -3654,13 +3655,16 @@ ha_job (Json::Value &request, Json::Value &response)
 	/* row 42: a job that is starting has no job file yet: its job is on the lock line (empty when unknown) */
 	o["job"] = w == "starting" ? (lt == "add_nodes" ? lt : string ("")) : hj["job"];
 	o["status"] = w == "starting" ? string ("starting") : hj["status"];
+	/* plan, run, rollback or cleanup, so the screen opens it as what it is (empty when unknown) */
+	string act = w == "starting" ? la : hj["action"];
+	o["action"] = (act == "plan" || act == "run" || act == "rollback" || act == "cleanup") ? act : string ("");
 	response["lock_owner"] = o;
       }
     response["error"] = "busy";
     response["error_action"] = action_of ("busy");
     return give_up ("busy: " + busy_why);
   };
-  int lr = lock_reserve (uuid, &why, job_kind);
+  int lr = lock_reserve (uuid, &why, job_kind, action);
   if (lr > 0)
     {
       return refuse_busy (why);
