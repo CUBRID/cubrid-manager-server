@@ -362,7 +362,16 @@ namespace
 	  }
 	if (io >= 0 && (p[io].revents & (POLLIN | POLLHUP | POLLERR)))
 	  {
-	    ssize_t k = read (po[0], buf, sizeof (buf));
+	    ssize_t k;
+	    while ((k = read (po[0], buf, sizeof (buf))) < 0 && errno == EINTR)
+	      {
+		;
+	      }
+	    if (k < 0)
+	      {
+		/* the output cannot be read on: what came so far is kept, and the error said (a line of its own: errors) */
+		r.err += string ("\nread: ") + strerror (errno) + "\n";
+	      }
 	    if (k <= 0)
 	      {
 		open_o = false;
@@ -374,7 +383,16 @@ namespace
 	  }
 	if (ie >= 0 && (p[ie].revents & (POLLIN | POLLHUP | POLLERR)))
 	  {
-	    ssize_t k = read (pe[0], buf, sizeof (buf));
+	    ssize_t k;
+	    while ((k = read (pe[0], buf, sizeof (buf))) < 0 && errno == EINTR)
+	      {
+		;
+	      }
+	    if (k < 0)
+	      {
+		/* the output cannot be read on: what came so far is kept, and the error said (a line of its own: errors) */
+		r.err += string ("\nread: ") + strerror (errno) + "\n";
+	      }
 	    if (k <= 0)
 	      {
 		open_e = false;
@@ -843,9 +861,9 @@ namespace
     return "unknown";
   }
 
-  Json::Value run_pair (const string &cubrid, const pair_spec &p, int limit_ms, bool raw)
+  /* what the pair has from the heartbeat list, also for a pair that did not run (not_run) */
+  void pair_fields (const pair_spec &p, Json::Value &v)
   {
-    Json::Value v;
     v["node"] = p.node;
     v["node_state"] = p.node_state.empty () ? Json::Value (Json::nullValue) : Json::Value (p.node_state);
     v["kind"] = p.kind;
@@ -875,6 +893,12 @@ namespace
       {
 	v["applylogdb"] = Json::Value (Json::nullValue);
       }
+  }
+
+  Json::Value run_pair (const string &cubrid, const pair_spec &p, int limit_ms, bool raw)
+  {
+    Json::Value v;
+    pair_fields (p, v);
     Json::Value errors (Json::arrayValue), unparsed (Json::arrayValue);
     const char *sec_names[] = { "applied", "replica", "copied_active", "copied_archive", "active", "copy_delay", "apply_delay" };
     for (size_t i = 0; i < sizeof (sec_names) / sizeof (sec_names[0]); i++)
@@ -1202,8 +1226,7 @@ namespace
 	  if (left < 1000)
 	    {
 	      Json::Value v;
-	      v["node"] = pairs[i].node;
-	      v["kind"] = pairs[i].kind;
+	      pair_fields (pairs[i], v);
 	      v["result"] = "not_run";
 	      Json::Value errors (Json::arrayValue);
 	      add_error (errors, "all", "not_run", "not started: the request's time limit was reached");
