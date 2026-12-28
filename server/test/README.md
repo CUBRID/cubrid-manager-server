@@ -743,6 +743,10 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `auth_autojobconf` | `_new` API 권한 하나씩 (mon, brk, var, dbc, dbo, job, admin)과 권한 없음 (`_new`로 mon만 준 뒤 `updatedbmtuser`로 `statusmonitorauth: none`, `auth_mixed_update`와 같은 방법. `_new`는 모두 no를 거부한다), 기존 API (세 권한 모두 none) | `getautojobconf` (`service: mail_config` 와 전체 조회)가 권한 없음·MON·BRK·VAR 사용자는 거부하고, DBC·DBO·JOB·ADMIN 사용자는 성공. 기존 API 사용자는 DBO·JOB이 기본 부여되므로 성공 (CBRD-27830) |
 | `auth_getenvvarbyname` | `_new` API, admin 외 권한 모두 yes | `getenvvarbyname`이 거부되고 응답에 값이 없음. admin은 성공 (CBRD-29005) |
 | `auth_automail` | `auth_autojobconf`와 같은 사용자 구성 | `automail`을 권한 없음·MON·BRK·VAR 사용자는 거부하고, DBC·DBO·JOB·ADMIN 사용자와 기존 API 사용자 (DBO·JOB 기본 부여)는 성공 (CBRD-28492). 먼저 admin으로 `mail_report`를 비워 automail 이 메일을 보내지 않게 한다. 대상 서버의 `mail_report`를 덮어쓴다 |
+| `auth_broker_control` | `_new` API 권한 하나씩 (dbc, dbo, brk, admin), 기존 API (`casauth`가 none, monitor, admin) | broker 제어 task 10개를 BRK가 없는 사용자는 거부하고, BRK·ADMIN 사용자는 통과 (CBRD-29402). `stopbroker`와 `startbroker`의 통과는 `brk` 사용자로 한 번만 실제로 실행해 확인하고, `broker_setparam`의 통과는 넣지 않음 (아래 참고) |
+| `auth_db_operation` | `_new` API 권한 하나씩 (dbc, dbo, mon, brk, job) | `createuser`, `deleteuser`, `updateuser`, `killtransaction`, `executecasrunner`, `removecasrunnertmpfile`을 DBC·DBO 사용자는 통과, MON·BRK·JOB 사용자는 거부. `setautoaddvol`은 JOB 사용자도 통과 (CBRD-29402) |
+| `auth_admin_only` | `_new` API (admin 외 권한 모두 yes, mon만 yes, admin), 기존 API (세 권한 모두 admin) | `setloglevel`, `kill_process`, `set_mon_interval`은 ADMIN만 통과. `getadminloginfo`는 모든 사용자가 성공 (CBRD-29402) |
+| `auth_execautostart` | `_new` API (dbc, dbo, brk, dbo와 brk, admin), 기존 API (`casauth`가 none, admin) | BRK가 없는 DBC·DBO 사용자가 실행하면 등록된 broker를 건너뛴 이유가 응답의 `auto_start.brokers`에 있고, BRK도 있거나 ADMIN이면 없음. BRK만 있으면 거부 (CBRD-29402). 없는 broker (`authtest_nobroker`)를 등록해 broker가 실제로 시작되지 않음. 대상 서버의 `auto_start`를 덮어쓰고 마지막에 비운다 |
 | `path_db_autobackup` | admin | `addbackupinfo`, `setbackupinfo`가 `allowed_db_dirs` 밖과 `$CUBRID/bin`의 `path`를 거부. 없는 DB(`authtest_nodb`)의 계획이라 회귀해 등록되더라도 백업은 실행되지 않고, 앞뒤의 `deletebackupinfo`가 지움. 실행 시점 재검사(`aj_backupdb ()`)는 실행 시각을 기다려야 해서 넣지 않음 |
 | `resp_no_user_password` | admin | `getdbmtuserinfo`·`getdbmtuserinfo_new`와 사용자 관리 task 응답에 CMS 사용자 비밀번호(`@passwd`, 평문)가 없음 |
 | `resp_no_mail_password` | admin | `getautojobconf` 응답에 메일 비밀번호 key가 없음(`jobconf.password`, 전체 조회 시 `jobconf.mail_config.password`), 비밀번호 없이 `setautojobconf` 저장 가능. 대상 서버의 `mail_config`를 덮어쓴다(메일 off) |
@@ -764,6 +768,13 @@ python3 test_tasks.py --dump <name> [<name> ...]
 `cm.conf`·`databases.txt` 케이스는 경로 끝에 `/`를 붙여(`$CUBRID/conf/cm.conf/`) 보낸다. 검사는
 같은 파일로 판정해 거부하고, 검사가 회귀해도 파일을 열 수 없어(`ENOTDIR`) 두 파일이 바뀌지 않는다.
 같은 이유로 `setsysparam`의 `confname: cmconf`·`databases`는 보내지 않는다(회귀하면 실제로 덮어씀).
+
+파라미터가 없어도 실행되는 task는 다음과 같이 보낸다 (CBRD-29402).
+
+- `stopbroker`, `startbroker`: 이 순서로 보내 broker를 다시 실행 상태로 돌린다. 앞뒤로 broker가 실행 중이라고 전제한다.
+- `shard_start`, `shard_stop`: `shardname`이 없으면 전체가 대상이므로 없는 이름 (`authtest_noshard`)을 넣는다.
+- `setloglevel`: `log_level`이 없으면 기본값으로 바뀌므로 범위를 벗어난 값 (99)을 넣는다.
+- `broker_setparam`: `confdata`가 없으면 `cubrid_broker.conf`를 빈 파일로 만들므로 거부만 확인한다. 통과는 설정 파일을 백업한 뒤 수동으로 확인한다. 거부가 회귀해 파일이 비면 다음 실행의 `prepare_confs()`가 되돌린다.
 
 환경 변수 케이스는 `${CUBRID_DATABASES}` 형식으로 보낸다. 러너는 요청을 보내기 전에 `$CUBRID_DATABASES`, `$CUBRID`를 실제 경로로 바꾸지만 `${...}`는 바꾸지 않으므로, 이 형식만 서버에 그대로 도달한다.
 `/`로 끝나는 경로는 Linux 기준이며, admin의 `setsysparam` 성공은 수동으로 확인한다.
