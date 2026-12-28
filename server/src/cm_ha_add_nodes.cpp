@@ -22,7 +22,7 @@
  * The work is done by $CUBRID/share/cms/ha_task.sh. The manager
  *   - checks the shape of the request (names, paths, ports),
  *   - checks that the script is the file of this build (sha256) and that nobody else can write it,
- *   - refuses as busy while another job's script runs on this host, and makes the job folder
+ *   - takes the job lock (busy while another job starts or runs on this host) and makes the job folder
  *     $CUBRID/tmp/ha_add_nodes/<uuid>,
  *   - logs in to every node with the OpenSSH client of this server: one ControlMaster per node. The password
  *     goes to ssh through a FIFO that ha_task.sh reads in its askpass mode, once, and is not kept anywhere after
@@ -607,7 +607,11 @@ namespace
 
   /* ------------------------------------------------------------ the job lock (shared with the script) */
 
-  /* "running <uuid> <pid> <pid start>" (the script writes it): in use while that script runs; free when it is gone */
+  /*
+   * "starting <uuid> <epoch> <task>" (the manager reserves it for a job it is starting) or "running <uuid> <pid>
+   * <pid start>" (the script writes it): running is in use while that script runs, starting for a minute (also for
+   * the same job: a second request of it, as a double click, while the first one starts)
+   */
   bool lock_in_use (const string &content, string *why)
   {
     std::istringstream in (content);
@@ -616,6 +620,11 @@ namespace
     if (what == "running" && !b.empty () && proc_start ((pid_t) atoi (a.c_str ())) == b)
       {
 	*why = "job " + uuid + " is running";
+	return true;
+      }
+    if (what == "starting" && time (NULL) - atol (a.c_str ()) < 60)
+      {
+	*why = "job " + uuid + " is starting";
 	return true;
       }
     return false;
@@ -639,6 +648,104 @@ namespace
 	  }
       }
     return true;
+  }
+
+  /*
+   * reserve the lock for a new job; the script turns it into "running" when it starts.
+   * 0: reserved, 1: another job holds it (*holder), -1: the lock file cannot be used (*holder)
+   */
+  int lock_reserve (const string &uuid, string *holder, const string &task)
+  {
+    string path = jobs_root () + "/lock";
+    int fd = (mkdir_p (jobs_root ())) ? open (path.c_str (), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
+    if (fd < 0)
+      {
+	*holder = "cannot open " + path + ": " + strerror (errno);
+	return -1;
+      }
+    flock (fd, LOCK_EX);
+    string content, why;
+    read_file (path, &content);
+    bool ok = !lock_in_use (content, &why);
+    if (ok)
+      {
+	/* row 42: the task goes on the line too (its job file may not be there yet) */
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + " " + task + "\n";
+	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15) */
+	ssize_t w = pwrite (fd, line.data (), line.size (), 0);
+	if (w != (ssize_t) line.size ())
+	  {
+	    int e = errno;
+	    ssize_t r = pwrite (fd, content.data (), content.size (), 0);
+	    if (r == (ssize_t) content.size ())
+	      {
+		ftruncate (fd, (off_t) content.size ());
+	      }
+	    *holder = "cannot write " + path + ": " + (w < 0 ? strerror (e) : "short write");
+	    flock (fd, LOCK_UN);
+	    close (fd);
+	    return -1;
+	  }
+	ftruncate (fd, (off_t) line.size ());
+      }
+    else
+      {
+	*holder = why;
+      }
+    flock (fd, LOCK_UN);
+    close (fd);
+    return ok ? 0 : 1;
+  }
+
+  /* a job that could not start: its reservation goes (not a line another job wrote since) */
+  void lock_release_if (const string &uuid)
+  {
+    string path = jobs_root () + "/lock";
+    int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+      {
+	return;
+      }
+    flock (fd, LOCK_EX);
+    string content;
+    read_file (path, &content);
+    if (content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0)
+      {
+	ftruncate (fd, 0);
+      }
+    flock (fd, LOCK_UN);
+    close (fd);
+  }
+
+  /*
+   * A long start (the database checks, the logins) must not let the reservation run out before the script takes
+   * the lock over: renews it. false when the lock is not this job's reservation any more.
+   */
+  bool lock_touch (const string &uuid)
+  {
+    string path = jobs_root () + "/lock";
+    int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+      {
+	return false;
+      }
+    flock (fd, LOCK_EX);
+    string content;
+    read_file (path, &content);
+    bool ours = content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0;
+    if (ours)
+      {
+	std::istringstream was (content);
+	string w, u, e, t;
+	was >> w >> u >> e >> t;
+	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL));
+	line += (t.empty () ? string ("") : " " + t) + "\n";
+	ftruncate (fd, 0);
+	pwrite (fd, line.data (), line.size (), 0);
+      }
+    flock (fd, LOCK_UN);
+    close (fd);
+    return ours;
   }
 
   /* ------------------------------------------------------------ starting programs */
@@ -3528,38 +3635,46 @@ ha_job (Json::Value &request, Json::Value &response)
     response["failure"] = f;
     return give_up_code ("job_dir_unwritable", what + (os_error != 0 ? string (": ") + strerror (os_error) : string ("")));
   };
-  /* another job's script runs on this host: refused at once (the script itself takes the lock when it starts, so of
-     two jobs started together one ends as busy there) */
-  string lc;
-  read_file (jobs_root () + "/lock", &lc);
-  if (lock_in_use (lc, &why))
+  /* busy, with the job that holds this host's lock, so the screen can open it again */
+  auto refuse_busy = [&] (const string &busy_why)
+  {
+    string lc, w, lu, le, lt;
+    read_file (jobs_root () + "/lock", &lc);
+    std::istringstream ls (lc);
+    ls >> w >> lu >> le >> lt;
+    if (valid_uuid (lu))
+      {
+	std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
+	char hn[256] = "";
+	gethostname (hn, sizeof (hn) - 1);
+	Json::Value o;
+	o["host"] = hn;
+	o["uuid"] = lu;
+	o["task"] = "ha_task";
+	/* row 42: a job that is starting has no job file yet: its job is on the lock line (empty when unknown) */
+	o["job"] = w == "starting" ? (lt == "add_nodes" ? lt : string ("")) : hj["job"];
+	o["status"] = w == "starting" ? string ("starting") : hj["status"];
+	response["lock_owner"] = o;
+      }
+    response["error"] = "busy";
+    response["error_action"] = action_of ("busy");
+    return give_up ("busy: " + busy_why);
+  };
+  int lr = lock_reserve (uuid, &why, job_kind);
+  if (lr > 0)
     {
-      /* the job that holds this host's lock, so the screen can open it again */
-      std::istringstream ls (lc);
-      string w, lu;
-      ls >> w >> lu;
-      if (valid_uuid (lu))
-	{
-	  std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
-	  char hn[256] = "";
-	  gethostname (hn, sizeof (hn) - 1);
-	  Json::Value o;
-	  o["host"] = hn;
-	  o["uuid"] = lu;
-	  o["task"] = "ha_task";
-	  o["job"] = hj["job"];
-	  o["status"] = hj["status"];
-	  response["lock_owner"] = o;
-	}
-      response["error"] = "busy";
-      response["error_action"] = action_of ("busy");
-      return give_up ("busy: " + why);
+      return refuse_busy (why);
+    }
+  if (lr < 0)
+    {
+      return give_up_job_dir (why, 0);	/* the lock file of the job folder: why already says which and how */
     }
   if (action == "plan" || action == "run")
     {
       if (mkdir (dir.c_str (), 0700) != 0)
 	{
 	  int e = errno;
+	  lock_release_if (uuid);
 	  return give_up_job_dir ("cannot create " + dir, e);
 	}
       string saved;
@@ -3571,6 +3686,7 @@ ha_job (Json::Value &request, Json::Value &response)
 	{
 	  int e = errno;
 	  remove_job_dir (dir);
+	  lock_release_if (uuid);
 	  return give_up_job_dir ("cannot write " + dir + "/args", e);
 	}
     }
@@ -3593,6 +3709,7 @@ ha_job (Json::Value &request, Json::Value &response)
 	      LOG_WARN ("ha_task: db_accounts[%u] is not an object: not used", (unsigned) i);
 	      continue;
 	    }
+	  lock_touch (uuid);	/* each check can take half a minute */
 	  string db = req_str (a, "db"), user = req_str (a, "user"), pw;
 	  if (a["password"].isString ())
 	    {
@@ -3626,6 +3743,7 @@ ha_job (Json::Value &request, Json::Value &response)
 	{
 	  int e = errno;
 	  remove_job_dir (dir);
+	  lock_release_if (uuid);
 	  return give_up_job_dir ("cannot write " + dir + "/pk_check", e);
 	}
     }
@@ -3673,6 +3791,7 @@ ha_job (Json::Value &request, Json::Value &response)
   /* C3: one login per node, the nodes side by side */
   login_set ls;
   string code, message;
+  lock_touch (uuid);
   bool in = login_all (dir, all, &ls, &code, &message);
   wipe_nodes (news);
   wipe_nodes (olds);
@@ -3691,12 +3810,18 @@ ha_job (Json::Value &request, Json::Value &response)
       {
 	remove_run_files (dir, ls.run);
       }
+    lock_release_if (uuid);
   };
   if (!in)
     {
       response["node_checks"] = node_checks_json (node_checks_text (ls.nodes));
       undo_start ();
       return give_up_code (code, message);
+    }
+  if (!lock_touch (uuid))
+    {
+      undo_start ();
+      return refuse_busy ("another job took the lock while this one was logging in to the nodes");
     }
   if (!write_file (dir + "/node_checks", node_checks_text (ls.nodes), 0600))
     {

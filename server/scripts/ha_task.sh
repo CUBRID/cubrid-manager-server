@@ -1897,10 +1897,15 @@ lock_edit() {   # lock_edit <function>: runs the function with the lock file con
   exec {lfd}>&-
   return $rc
 }
-lock_in_use() {   # 0 while the script of the job on the lock line runs (one that ended or died holds nothing)
+lock_in_use() {   # 0 when another job holds the lock: its script runs, or the manager reserved it for it under a minute ago
+  # (a script that ended or died holds nothing; this job's own reservation is taken over)
   local w u p t
   read -r w u p t <<< "$LOCKED"
-  [ "$w" = running ] && [ -n "$t" ] && [ "$(proc_start "$p")" = "$t" ]
+  case $w in
+    running) [ -n "$t" ] && [ "$(proc_start "$p")" = "$t" ] ;;
+    starting) [ "$u" != "$UUID" ] && [ $(( $(epoch) - p )) -lt 60 ] ;;
+    *) return 1 ;;
+  esac
 }
 lock_take_fn() {
   if lock_in_use; then return 1; fi
