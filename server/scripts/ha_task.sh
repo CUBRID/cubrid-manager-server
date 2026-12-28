@@ -2456,7 +2456,8 @@ st_precheck() {
   local mode db dbtxt="$CUBRID_DATABASES/databases.txt" i x
   mode=$(kv "$OUT" HA_MODE)
   read -ra UP_BEFORE <<< "$(kv "$OUT" SERVERS)"
-  case $mode in
+  # the value in any case, as the engine takes it
+  case ${mode,,} in
     on|yes)
       [ ${#DBS_ARG[@]} -eq 0 ] || { fail usage "--db is for a single server; here the databases are ha_db_list"; return 1; }
       NODE_LIST=$(kv "$OUT" HA_NODE_LIST); REPLICA_LIST=$(kv "$OUT" HA_REPLICA_LIST); SYNC_MODE=$(kv "$OUT" HA_SYNC)
@@ -3175,7 +3176,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
     # a new node must not be in an HA setup (another group would lose this node)
     local ham hnl hrl hb ham_on ni=${NODE_INFO[$h]}
     ham=$(kv "$ni" HA_MODE); hnl=$(kv "$ni" HA_NODE_LIST); hrl=$(kv "$ni" HA_REPLICA_LIST); hb=$(kv "$ni" HEARTBEAT)
-    case $ham in on|yes|replica|ON|YES|REPLICA) ham_on=1 ;; *) ham_on=0 ;; esac
+    case ${ham,,} in on|yes|replica) ham_on=1 ;; *) ham_on=0 ;; esac
     [ "$hb" = unknown ] && { fail precheck_failed "$h: cubrid heartbeat status did not answer in 30 s: whether HA runs there is unknown"; return 1; }
     if [ "$ham_on" = 1 ] || [ -n "$hnl" ] || [ -n "$hrl" ] || [ "$hb" = yes ]; then
       fail new_node_in_ha "$h: already set up for HA (ha_mode=${ham:-off}, ha_node_list=${hnl:-none}, ha_replica_list=${hrl:-none}, heartbeat running: $hb); a new node has to be a server without HA settings"
