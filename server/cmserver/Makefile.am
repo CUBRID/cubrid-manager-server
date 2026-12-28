@@ -90,3 +90,8 @@ cm_ha_script_hash.h: $(HA_SCRIPT_DIR)/ha_task.sh
 
 hascriptdir = ${prefix}/share/cms
 hascript_SCRIPTS = $(HA_SCRIPT_DIR)/ha_task.sh
+
+# The folder and the script writable by the owner only (755, as the CMake build installs them, whatever the umask):
+# the manager refuses a script that others can change, or one in a folder they can change
+install-data-hook:
+	chmod 755 "$(DESTDIR)$(hascriptdir)" "$(DESTDIR)$(hascriptdir)/ha_task.sh"
