@@ -1208,65 +1208,6 @@ node_clear() {
 
 node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
 
-# ---- the HA group lock: one line "<host> <uuid> <job> <epoch>" (job: add_nodes, of the task ha_task) in $CUBRID/tmp/ha_add_nodes/group_lock on every node
-# of a job (its own host too), written and read under flock. A job of any manager of the group takes it on all its
-# nodes at S1; the node itself does not judge the holder (the job asks the holder's host for its job state)
-glock_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes/group_lock"; }
-# glock <take|check|free|force> <host> <uuid> <job> [<old uuid>]: GLOCK_OK, GLOCK_FREE, GLOCK_HELD <line>
-node_glock() {
-  local op=$1 h=$2 u=$3 t=$4 old=${5:-} f cur fd
-  f=$(glock_file)
-  mkdir -p "${f%/*}" || return 1
-  exec {fd}>>"$f" || { echo "GLOCK_ERROR cannot open $f"; return 1; }
-  # M10: every write is checked; a lock that cannot be taken, written or emptied is an error, never GLOCK_OK
-  flock -x -w 30 "$fd" || { exec {fd}>&-; echo "GLOCK_ERROR cannot lock $f within 30 s"; return 1; }
-  cur=$(head -1 "$f" 2>/dev/null)
-  local rc=0
-  case $op in
-    take|check)
-      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        if [ "$op" = take ] && ! printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo "GLOCK_ERROR cannot write $f"; rc=1
-        else echo GLOCK_OK
-        fi
-      else echo "GLOCK_HELD $cur"
-      fi ;;
-    free)
-      if [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        if : > "$f" 2>/dev/null; then echo GLOCK_FREE; else echo "GLOCK_ERROR cannot empty $f"; rc=1; fi
-      elif [ -z "$cur" ]; then echo GLOCK_FREE; else echo "GLOCK_HELD $cur"; fi ;;
-    force)   # a stale lock of <old uuid> (its job ended; the user confirmed): taken over only if it is still that one
-      if [ -z "$cur" ] || [ "$(set -- $cur; echo "${2:-}")" = "$old" ] || [ "$(set -- $cur; echo "${2:-}")" = "$u" ]; then
-        if printf '%s %s %s %s\n' "$h" "$u" "$t" "$(date +%s)" > "$f" 2>/dev/null; then echo GLOCK_OK; else echo "GLOCK_ERROR cannot write $f"; rc=1; fi
-      else echo "GLOCK_HELD $cur"
-      fi ;;
-  esac
-  exec {fd}>&-
-  return $rc
-  return 0
-}
-# job_holds <job file>: the job holds its locks: its script runs, or it died without finishing (interrupted, no end
-# decided) until it is rolled back; a killed plan or cleanup changed nothing and holds nothing. An ended job holds none
-job_holds() {
-  local f=$1 st act pid ps
-  st=$(sed -n 's/^status=//p' "$f" 2>/dev/null); act=$(sed -n 's/^action=//p' "$f" 2>/dev/null)
-  pid=$(sed -n 's/^pid=//p' "$f" 2>/dev/null); ps=$(sed -n 's/^pid_start=//p' "$f" 2>/dev/null)
-  [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && return 0
-  { [ "$st" = running ] && [ -z "$(sed -n 's/^ending=//p' "$f")" ]; } || [ "$st" = interrupted ] || return 1
-  [ "$act" != plan ] && [ "$act" != cleanup ]
-}
-# job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:
-# STATUS= ACTION= ERROR= TASK= ALIVE=yes|no HELD=yes|no (HELD: job_holds)
-node_job_state() {
-  local d="$CUBRID/tmp/ha_add_nodes/$1" st act err task pid ps alive=no held=no
-  if [ ! -f "$d/job" ]; then printf 'STATUS=missing\nALIVE=no\nHELD=no\n'; return 0; fi
-  st=$(sed -n 's/^status=//p' "$d/job"); act=$(sed -n 's/^action=//p' "$d/job"); err=$(sed -n 's/^error=//p' "$d/job")
-  task=$(sed -n 's/^task=//p' "$d/job"); pid=$(sed -n 's/^pid=//p' "$d/job"); ps=$(sed -n 's/^pid_start=//p' "$d/job")
-  [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && alive=yes
-  # died after deciding its end (ending, written before it let go of the locks): that end, else interrupted
-  if [ "$st" = running ] && [ $alive = no ]; then st=$(sed -n 's/^ending=//p' "$d/job"); st=${st:-interrupted}; fi
-  job_holds "$d/job" && held=yes
-  printf 'STATUS=%s\nACTION=%s\nERROR=%s\nTASK=%s\nALIVE=%s\nHELD=%s\n' "${st:-unknown}" "$act" "$err" "$task" "$alive" "$held"
-}
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
 # node's database? applyinfo -a reads it as DBA without a password (AU_DISABLE_PASSWORDS), with or without the
 # folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>".
@@ -1453,10 +1394,6 @@ allowed() {
     remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p" || in_journal "$p"; } || return 1; done ;;
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
-    glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
-      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [ "$4" = add_nodes ] || return 1
-      [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
-    job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
     move_back) valid_path "$1" && [ "$2" = "$1.ha_add_nodes_$JOB" ] && { [ ! -e "$2" ] || is_d_path "$1" || is_copy_dir "$1" || in_journal "$1"; } ;;
     rmdir_empty) valid_path "$1" && { under_backup "$1" || [[ $1 == */ha_add_nodes_backup ]] || [ "$1" = "$(copy_base)" ] || is_d_path "$1" || holds_d_path "$1" || in_journal "$1"; } ;;
@@ -1523,8 +1460,6 @@ node_dispatch() {
     remove) node_remove "$@" ;;
     apply_rows) node_apply_rows "$@" ;;
     old_copies) node_old_copies "$@" ;;
-    glock) node_glock "$@" ;;
-    job_state) node_job_state "$@" ;;
     rmdir_empty) rmdir "$1" 2>/dev/null; true ;;
     mkdir) node_mkdir "$@" ;;
     restore) node_restore "$@" ;;
@@ -1585,7 +1520,7 @@ shift
 exec 4<&- 2>/dev/null
 
 # mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
-# the error and what to do, instead of status=running (its locks stay until the job is rolled back)
+# the error and what to do, instead of status=running
 mark_interrupted() {
   local a prev="" jd="" f st step name at tail act
   for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
@@ -1593,7 +1528,7 @@ mark_interrupted() {
   [ -n "$jd" ] && [ -f "$f" ] || return 0
   st=$(sed -n 's/^status=//p' "$f" | head -1)
   [ "$st" = running ] || return 0
-  # it had decided its end (ending) and let go of the locks, then died before writing it: that end
+  # it had decided its end (ending) and let go of the lock, then died before writing it: that end
   st=$(sed -n 's/^ending=//p' "$f" | head -1)
   if [ -n "$st" ]; then
     awk -v now="$(date +%s)" -v st="$st" '
@@ -1800,7 +1735,7 @@ ACTION=${1:-}
 shift || true
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID="" REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
-CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
+CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 RESTART_LATER=0 SERVICE_HB=yes REPL_SEC=300
@@ -1832,8 +1767,6 @@ while [ $# -gt 0 ]; do
     --node-ip) NODE_IP_ARG+=("$2"); shift 2 ;;
     --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
     --confirm-full-restart) CONFIRM_FULL=1; shift ;;
-    --clear-stale-locks) CLEAR_STALE=1; shift ;;
-    --take-over-lost-owner) TAKE_LOST=1; shift ;;
     --cms-port) CMS_PORT=$2; shift 2 ;;
     --restart-later) RESTART_LATER=1; shift ;;
     --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
@@ -1857,7 +1790,7 @@ fi
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
 [[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
 case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
-# the job (task ha_task): its name on the lock lines and in the job file
+# the job (task ha_task): its name in the job file
 JOB_KIND=add_nodes
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
@@ -1897,10 +1830,10 @@ state_full() {
 # stops on it (it would ask on and never read an answer), and so does the run before its next step
 jd_full() { state_failed || ! job_dir_ok; }
 # job_tmp <name>: a temporary file of the job, in its folder; in $TMPDIR (/tmp) when that folder cannot be written, so
-# the calls that end the job (the lock's release) can still read their answers
+# the calls that end the job can still read their answers
 job_tmp() { if job_dir_ok; then mktemp "$JOB_DIR/$1.XXXXXX"; else mktemp "${TMPDIR:-/tmp}/ha_task.$UUID.$1.XXXXXX"; fi; }
 # JD_LOST: a node's answer was lost because the job folder could not take it (on_node); the checks end with
-# job_dir_no_room then, and the lock's release is asked once more
+# job_dir_no_room then
 JD_LOST=0
 declare -A JOB=()
 job_write() {   # swapped in only when the whole file was written (a full disk keeps the last good state)
@@ -1964,18 +1897,10 @@ lock_edit() {   # lock_edit <function>: runs the function with the lock file con
   exec {lfd}>&-
   return $rc
 }
-lock_in_use() {   # 0 when another job holds the lock
-  # running: held while its script lives, and after it died without finishing (job_holds). Only that job's rollback passes
+lock_in_use() {   # 0 while the script of the job on the lock line runs (one that ended or died holds nothing)
   local w u p t
   read -r w u p t <<< "$LOCKED"
-  [ "$u" = "$UUID" ] && return 1
-  case $w in
-    running)
-      [ "$(proc_start "$p")" = "$t" ] && return 0
-      [[ $u =~ ^[0-9a-f]+$ ]] && job_holds "${JOB_DIR%/*}/$u/job" ;;
-    starting) [ $(( $(epoch) - p )) -lt 60 ] ;;
-    *) return 1 ;;
-  esac
+  [ "$w" = running ] && [ -n "$t" ] && [ "$(proc_start "$p")" = "$t" ]
 }
 lock_take_fn() {
   if lock_in_use; then return 1; fi
@@ -2501,8 +2426,6 @@ st_precheck() {
   local want_master=$MASTER_HOST
   MASTER_HOST=$L
   NODE_LOCAL[$L]=1
-  # S1: the HA group lock on every node of the job (run takes it, plan only looks)
-  if [ "$ACTION" = run ]; then group_lock take || return 1; else group_lock check || return 1; fi
   on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
   NODE_INFO[$L]=$OUT
   [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "cannot read which databases run here (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
@@ -3359,9 +3282,7 @@ action_for() {
     config_edit_failed) echo "Check the setting files and the room on the node" ;;
     rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
     rollback_cancelled) echo "The rollback was cancelled: what is in rollback_remaining was not undone. Roll this job back again to go on (what was undone is skipped)" ;;
-    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, \$CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs" ;;
-    lock_owner_unreachable) echo "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty \$CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid" ;;
-    stale_group_lock) echo "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends; then run again" ;;
     undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
     *) echo "See the message" ;;
   esac
@@ -5556,17 +5477,6 @@ old_records_json() {
   done
   printf ']'
 }
-# stale_locks_json: [{node, holder_host, uuid, task (ha_task), job, status}] of the plan
-stale_locks_json() {
-  local x f=() first=1
-  printf '['
-  for x in "${STALE_LOCKS[@]}"; do
-    tsplit "$x"
-    [ $first = 1 ] || printf ','; first=0
-    printf '{"node":%s,"holder_host":%s,"uuid":%s,"task":"ha_task","job":%s,"status":%s}' "$(json_str "${TF[0]}")" "$(json_str "${TF[1]}")" "$(json_str "${TF[2]}")" "$(json_str "${TF[3]}")" "$(json_str "${TF[4]}")"
-  done
-  printf ']'
-}
 json_arr() { local first=1 x; printf '['; for x in "$@"; do [ $first = 1 ] || printf ','; first=0; json_str "$x"; done; printf ']'; }
 
 diff_json() {   # diff_json "host<TAB>key<TAB>value<TAB>local value"... : [{"host","key","value","local_value"}]
@@ -5615,8 +5525,7 @@ write_plan() {
     for h in "${NEW_HOST[@]}"; do [ -n "${N_OTHERS_UP[$h]// /}" ] && [ "$START_HA" = 1 ] && { conf+=("confirm_new_node_db_restart"); break; }; done
     [ "$FULL_RESTART" = 1 ] && conf+=("confirm_full_restart")
     [ ${#OLDREC[@]} -gt 0 ] && conf+=("confirm_old_records_removal")
-    read -ra sc <<< "$(stale_confirms)"; conf+=("${sc[@]}")
-    printf '"confirm_required":%s,"stale_locks":%s,' "$(json_arr "${conf[@]}")" "$(stale_locks_json)"
+    printf '"confirm_required":%s,' "$(json_arr "${conf[@]}")"
     printf '"old_records":%s,"dba_password_needed":%s,' "$(old_records_json)" "$(json_arr "${OLDREC_DBS[@]}")"
     printf '"new_node_databases":['
     first=1
@@ -5792,124 +5701,6 @@ close_masters() {   # the job's ssh connections, one per node (the watcher close
   done
 }
 
-# ------------------------------------------------ the HA group lock (every node of the job, any manager of the group)
-# stale_confirms: the confirmations the plan's stale_locks need (clear_stale_locks: ended jobs; take_over_lost_owner:
-# lines whose holder's host does not answer)
-stale_confirms() {
-  local x c=0 o=0
-  for x in "${STALE_LOCKS[@]}"; do [ "${x##*$'\t'}" = owner_unreachable ] && o=1 || c=1; done
-  echo "$([ $c = 1 ] && echo clear_stale_locks) $([ $o = 1 ] && echo take_over_lost_owner)"
-}
-# owner_reach <host>: does the machine of a lock holder that cannot be asked answer on the network from here? Its ssh
-# port (the job's, else 22) and this manager's port (the nodes are taken to use the same one), 3 s each, as for an
-# abandoned node; a refused connection also answers. REACH_NOTE says what answered, or why nothing did
-owner_reach() {
-  local h=$1 a=$1 p ports=() i out rc
-  REACH_NOTE=""
-  [ -n "${GIVEN_IP[${h,,}]:-}" ] && a=${GIVEN_IP[${h,,}]}
-  for i in "${!EX_HOST[@]}"; do [ "${EX_HOST[$i]}" = "$h" ] && ports+=("${EX_PORT[$i]}"); done
-  for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$h" ] && ports+=("${NEW_PORT[$i]}"); done
-  [ ${#ports[@]} -gt 0 ] || ports=(22)
-  [[ $CMS_PORT =~ ^[0-9]{1,5}$ ]] && ports+=("$CMS_PORT")
-  for p in "${ports[@]}"; do
-    out=$(LC_ALL=C LANG=C timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$a" "$p" 2>&1 </dev/null); rc=$?
-    if [ $rc = 0 ]; then REACH_NOTE+="${REACH_NOTE:+, }port $p accepts connections"
-    elif [[ $out == *refused* ]]; then REACH_NOTE+="${REACH_NOTE:+, }port $p refuses connections"
-    fi
-  done
-  [ -n "$REACH_NOTE" ] && { REACH_NOTE="$a: $REACH_NOTE"; return 0; }
-  if [[ $out == *"not known"* ]] || [[ $out == *"resolve"* ]]; then REACH_NOTE="$h does not resolve here"
-  else REACH_NOTE="$a: no answer on port ${ports[*]}"; fi
-  return 1
-}
-# group_lock <take|check>: the lock line on every node of the job (this host too; abandoned nodes left out). A line of
-# another job is judged by that job's state on its host (job_state): held (job_holds: running, or interrupted) refuses
-# this job (busy, lock_owner); ended is "stale": the plan lists it
-# (stale_locks, confirm clear_stale_locks), run takes it over only with --clear-stale-locks. A holder that cannot be
-# asked (not a node of this job, no answer) counts as held while its machine answers on the network (owner_reach); when
-# it does not, the line is listed as stale with status owner_unreachable and taken over only with
-# --take-over-lost-owner (the machine is tried again right before). On a refusal the locks taken here are let go.
-group_lock() {
-  local op=$1 h line oh ou ot st x task=$JOB_KIND
-  STALE_LOCKS=()
-  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
-    is_abandoned "$h" && continue
-    REACH_NOTE=""
-    # M10: the node's own answer is the reason (the release of the lines taken so far must not replace it)
-    on_node "$h" 60 0 glock "$op" "$L" "$UUID" "$task" || { local gw; gw=$(one_line "$OUT" | cut -c1-200); gl_refused_free; fail precheck_failed "$h: cannot use the HA group lock: $gw"; return 1; }
-    if [[ $OUT == *GLOCK_OK* ]]; then [ "$op" = take ] && GL_TAKEN+=("$h"); continue; fi
-    line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1)
-    read -r oh ou ot _ <<< "$line"
-    st=unknown
-    if [[ " $L ${EX_HOST[*]} ${NEW_HOST[*]} " == *" $oh "* ]] && ! is_abandoned "$oh" && on_node "$oh" 60 0 job_state "$ou"; then st=$OUT; fi
-    # the holder cannot be asked: its machine is tried on the network (the job that ran there is lost with it)
-    if [ "$st" = unknown ] && ! owner_reach "$oh"; then
-      if [ "$op" = take ] && [ "$TAKE_LOST" = 1 ]; then
-        on_node "$h" 60 0 glock force "$L" "$UUID" "$task" "$ou"
-        [[ $OUT == *GLOCK_OK* ]] && { GL_TAKEN+=("$h"); log "$h: the HA group lock of job $ou was taken over: its host $oh does not answer ($REACH_NOTE; confirmed take_over_lost_owner)"; continue; }
-        line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1); read -r oh ou ot _ <<< "$line"; REACH_NOTE="the line changed"
-      else
-        log "$h: the HA group lock of job $ou: its host $oh does not answer ($REACH_NOTE)"
-        STALE_LOCKS+=("$h"$'\t'"$oh"$'\t'"$ou"$'\t'"$ot"$'\t'owner_unreachable)
-        continue
-      fi
-    fi
-    if [[ $st == *"HELD=no"* ]]; then
-      if [ "$op" = take ] && [ "$CLEAR_STALE" = 1 ]; then
-        on_node "$h" 60 0 glock force "$L" "$UUID" "$task" "$ou"
-        [[ $OUT == *GLOCK_OK* ]] && { GL_TAKEN+=("$h"); log "$h: the stale HA group lock of job $ou ($oh) was taken over (confirmed)"; continue; }
-        line=$(printf '%s\n' "$OUT" | sed -n 's/^GLOCK_HELD //p' | head -1); read -r oh ou ot _ <<< "$line"; st=unknown
-      else
-        STALE_LOCKS+=("$h"$'\t'"$oh"$'\t'"$ou"$'\t'"$ot"$'\t'"$(kv "$st" STATUS)")
-        continue
-      fi
-    fi
-    gl_refused_free
-    JOB[lock_owner_host]=$oh JOB[lock_owner_uuid]=$ou JOB[lock_owner_job]=$ot JOB[lock_owner_status]=$(kv "$st" STATUS)
-    [ "$st" = unknown ] && JOB[lock_owner_status]=unknown
-    fail busy "$h: another job holds the HA group lock: ha_task $ot $ou from $oh (${JOB[lock_owner_status]}${REACH_NOTE:+; $REACH_NOTE})"
-    return 1
-  done
-  if [ ${#STALE_LOCKS[@]} -gt 0 ] && [ "$op" = take ]; then
-    gl_refused_free
-    local lost="" ended=""
-    for x in "${STALE_LOCKS[@]}"; do
-      tsplit "$x"
-      if [ "${TF[4]}" = owner_unreachable ]; then lost+="${TF[0]} (job ${TF[2]} of ${TF[1]}) "; else ended+="${TF[0]} "; fi
-    done
-    if [ -n "$lost" ]; then
-      fail lock_owner_unreachable "the HA group lock of a job whose host does not answer remains on: ${lost}(confirm take_over_lost_owner to take it over)${ended:+; of ended jobs on: ${ended}(confirm clear_stale_locks)}"
-    else
-      fail stale_group_lock "the HA group lock of ended jobs remains on: ${ended}(confirm clear_stale_locks to take it over)"
-    fi
-    return 1
-  fi
-  return 0
-}
-# gl_refused_free: on a refusal, the lines taken here are let go. The flags of the call that was refused are
-# kept (the failure's node, command and output are read from them after, fill_fail), not those of the releases
-gl_refused_free() {
-  local sv=("$OUT" "$RC" "$TIMED_OUT" "$CANCEL_KILLED" "$NO_RESULT" "$MAY_HAVE_RUN" "$CONN_LOST" "$UNSENT_NO_ANSWER" "$LAST_NOT_SENT" "$LAST_ACTION" "$LAST_ARGS" "$JD_LOST")
-  group_lock_free
-  OUT=${sv[0]} RC=${sv[1]} TIMED_OUT=${sv[2]} CANCEL_KILLED=${sv[3]} NO_RESULT=${sv[4]} MAY_HAVE_RUN=${sv[5]} CONN_LOST=${sv[6]} UNSENT_NO_ANSWER=${sv[7]} LAST_NOT_SENT=${sv[8]} LAST_ACTION=${sv[9]} LAST_ARGS=${sv[10]} JD_LOST=${sv[11]}
-}
-# group_lock_free: lets go of this job's lock line on its nodes (not on abandoned ones; only a line of this job)
-group_lock_free() {
-  local h task=$JOB_KIND
-  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
-    is_abandoned "$h" && continue
-    JD_LOST=0
-    # its answer lost to a full job folder (U15): asked once more, the answer then going to $TMPDIR (a free is done
-    # once: a line already gone answers GLOCK_FREE)
-    if ! on_node "$h" 60 0 glock free "$L" "$UUID" "$task" && ! { [ "$JD_LOST" = 1 ] && on_node "$h" 60 0 glock free "$L" "$UUID" "$task"; }; then
-      log "$h: the HA group lock could not be let go ($(one_line "$OUT" | cut -c1-200)); the next job lists it as stale"
-      # shown with the job's end: the next job on that node lists it in stale_locks (clear_stale_locks takes it)
-      [[ " ${JOB[lock_release_failed]:-} " == *" $h "* ]] || JOB[lock_release_failed]+="${JOB[lock_release_failed]:+ }$h"
-    fi
-  done
-  GL_TAKEN=()
-}
-
 # undo_pending: the undo log has a change not undone yet
 undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 == "D" && ($2 in u) { delete u[$2]; n-- } END { exit !(n > 0) }' "$UNDO"; }
 # group_down: a full restart stopped the group and the old master was not seen active since, or a rollback's
@@ -5998,16 +5789,12 @@ rb_result() {
   return 0
 }
 
-# rb_not_started <status>: a rollback that failed before it undid anything (the group lock refused, a check failed)
-# leaves the job as it was: its file comes back with the reason added; the locks go as at every end
+# rb_not_started <status>: a rollback that failed before it undid anything (a check failed)
+# leaves the job as it was: its file comes back with the reason added; the lock goes as at every end
 rb_not_started() {
   local code=${JOB[error]:-$1} msg=${JOB[message]:-} act kvl k
-  # the job that held the group lock and refused this rollback (busy): kept apart from the job's own lock_owner_*
-  local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [job]=${JOB[lock_owner_job]:-} [status]=${JOB[lock_owner_status]:-})
   act=$(action_for "$code")
   [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
-  lock_edit lock_free_fn
-  [ ${#GL_TAKEN[@]} -gt 0 ] && group_lock_free
   local cf=${JOB[changed_files]:-}
   JOB=()
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
@@ -6016,13 +5803,13 @@ rb_not_started() {
   # the job's own message and action, kept once: a second rollback that does not start replaces the first one's reason
   [ -n "${JOB[rollback_not_started]:-}" ] || { JOB[message_before_rollback]=${JOB[message]:-}; JOB[action_before_rollback]=${JOB[error_action]:-}; }
   JOB[rollback_not_started]=$code JOB[rollback_not_started_message]=$msg
-  for k in host uuid job status; do JOB[rollback_lock_owner_$k]=${owner[$k]}; done
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
   # no room for the new file: the job's own file comes back as it was (a rename needs no room), not the rollback's
   job_write || mv -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/job" 2>/dev/null
   rm -f "$JOB_DIR/job.before_rollback"
   [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
+  lock_edit lock_free_fn
   close_masters
   log "the rollback did not start ($code: $msg): the job is left as it was"
   rm -f "$RESERVE"
@@ -6091,14 +5878,11 @@ finish() {   # finish <status>
   if [ ${#ABANDON[@]} -gt 0 ]; then
     JOB[error_action]="${JOB[error_action]:+${JOB[error_action]}. }What this job changed on ${ABANDON[*]} was not undone (listed in abandoned). If such a machine comes back, cubrid service start there starts HA with the job's settings (heartbeat in service= of [service] in cubrid.conf): before it starts again, remove heartbeat from service= there (or run cubrid heartbeat stop there at once), then put back the listed files by hand"
   fi
-  # the locks go at every end, first, the final state last: a status call that sees the job ended ends its ssh
-  # connections, and the group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
-  # is seen with that end (the watch, the manager, job_state), not as interrupted
+  # the lock goes at every end, first, the final state last. The end is decided before (ending): killed in between, the
+  # job is seen with that end (the watch, the manager), not as interrupted
   # no room for a new file: the line is added to the one there (a few bytes, usually in its last block), so the job
   # is not taken as killed (interrupted) after it ended
   JOB[ending]=$1; job_write || { printf 'ending=%s\n' "$1" >> "$JOB_DIR/job"; } 2>/dev/null || log "the end ($1) could not be written to the job file"
-  # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
-  { [ ${#GL_TAKEN[@]} -gt 0 ] || [ "$ACTION" = rollback ]; } && [ "${GL_SKIP_FREE:-0}" = 0 ] && group_lock_free
   lock_edit lock_free_fn
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
@@ -6133,7 +5917,7 @@ fi
 job_write
 log "$PROG $ACTION (job $UUID)"
 if ! lock_edit lock_take_fn; then
-  JOB[error]=busy; JOB[message]="another job holds the lock (roll back a stopped job first): $LOCKED"; JOB[error_action]=$(action_for busy)
+  JOB[error]=busy; JOB[message]="another job runs on this server: $LOCKED"; JOB[error_action]=$(action_for busy)
   [ "$ACTION" = rollback ] && finish fail
   job_write
   JOB[status]=fail; JOB[phase]=done; job_write
@@ -6181,10 +5965,6 @@ if [ "$ACTION" = rollback ]; then
       rm -f "$JOB_DIR/inflight"
     fi
   fi
-  # the group lock: this job's own lines pass; another job's on a node of this one refuses the rollback (a line of a
-  # job that ended is taken over: the rollback is what lets a stopped job's work go)
-  CLEAR_STALE=1
-  if ! group_lock take; then GL_SKIP_FREE=1; JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; fi
   if [ ${#ABANDON[@]} -gt 0 ]; then
     # M48: an abandoned node that another node of the job still reaches (its ssh or manager port answers or refuses)
     # is not gone: only this server lost it. Refused before anything is undone

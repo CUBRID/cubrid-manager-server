@@ -27,16 +27,6 @@
 
 #if !defined(WINDOWS)
 int ext_ha_task (Json::Value &request, Json::Value &response);
-
-#include <string>
-/* an HA job lock that refuses the general HA and database tasks on this host (see ha_job_lock_refuses ()) */
-struct ha_job_lock_info
-{
-  std::string owner, host, task, job, since, why;
-  bool local;
-};
-bool ha_job_lock_refuses (const std::string &ignore_uuid, ha_job_lock_info *info);
-std::string ha_job_lock_note (const ha_job_lock_info &info);
 #endif
 
 #endif /* _CM_HA_ADD_NODES_H_ */

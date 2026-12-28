@@ -22,7 +22,8 @@
  * The work is done by $CUBRID/share/cms/ha_task.sh. The manager
  *   - checks the shape of the request (names, paths, ports),
  *   - checks that the script is the file of this build (sha256) and that nobody else can write it,
- *   - takes the job lock and makes the job folder $CUBRID/tmp/ha_add_nodes/<uuid>,
+ *   - refuses as busy while another job's script runs on this host, and makes the job folder
+ *     $CUBRID/tmp/ha_add_nodes/<uuid>,
  *   - logs in to every node with the OpenSSH client of this server: one ControlMaster per node. The password
  *     goes to ssh through a FIFO that ha_task.sh reads in its askpass mode, once, and is not kept anywhere after
  *     the login,
@@ -606,50 +607,21 @@ namespace
 
   /* ------------------------------------------------------------ the job lock (shared with the script) */
 
-  /* "starting <uuid> <epoch>" or "running <uuid> <pid> <pid start>"; free when the holder is gone */
-  std::map<string, string> key_values (const string &text);
-  string state_of (const string &dir, const string &name);
-  bool valid_uuid (const string &u);
-  string jobs_root ();
-  bool write_file (const string &path, const string &data, mode_t mode);
-
-  bool job_holds (std::map<string, string> &job, bool alive);
-
-  /* running: held while the script lives, and after it died without finishing (job_holds). The job's own rollback (me)
-   * passes */
-  bool lock_in_use (const string &content, const string &me, string *why)
+  /* "running <uuid> <pid> <pid start>" (the script writes it): in use while that script runs; free when it is gone */
+  bool lock_in_use (const string &content, string *why)
   {
     std::istringstream in (content);
     string what, uuid, a, b;
     in >> what >> uuid >> a >> b;
-    bool mine = !uuid.empty () && uuid == me;
-    if (what == "running")
+    if (what == "running" && !b.empty () && proc_start ((pid_t) atoi (a.c_str ())) == b)
       {
-	if (proc_start ((pid_t) atoi (a.c_str ())) == b && !b.empty ())
-	  {
-	    *why = "job " + uuid + " is running";
-	    return true;
-	  }
-	if (mine || !valid_uuid (uuid))
-	  {
-	    return false;
-	  }
-	std::map<string, string> job = key_values (state_of (jobs_root () + "/" + uuid, "job"));
-	if (job_holds (job, false))
-	  {
-	    *why = "job " + uuid + " stopped without finishing (interrupted); roll it back first";
-	    return true;
-	  }
-	return false;
-      }
-    if (what == "starting" && time (NULL) - atol (a.c_str ()) < 60)
-      {
-	/* also for the job's own uuid: a second rollback or cleanup request while the first one is starting */
-	*why = mine ? "job " + uuid + " is starting" : "a job is starting";
+	*why = "job " + uuid + " is running";
 	return true;
       }
     return false;
   }
+
+  bool write_file (const string &path, const string &data, mode_t mode);
 
   bool mkdir_p (const string &path)
   {
@@ -667,115 +639,6 @@ namespace
 	  }
       }
     return true;
-  }
-
-  /*
-   * reserve the lock for a new job; the script turns it into "running" when it starts.
-   * 0: reserved, 1: another job holds it (*holder), -1: the lock file cannot be used (*holder)
-   */
-  int lock_reserve (const string &uuid, string *holder, string *prev, const string &task)
-  {
-    string path = jobs_root () + "/lock";
-    int fd = (mkdir_p (jobs_root ())) ? open (path.c_str (), O_RDWR | O_CREAT | O_CLOEXEC, 0600) : -1;
-    if (fd < 0)
-      {
-	*holder = "cannot open " + path + ": " + strerror (errno);
-	return -1;
-      }
-    flock (fd, LOCK_EX);
-    string content, why;
-    read_file (path, &content);
-    bool ok = !lock_in_use (content, uuid, &why);
-    if (ok)
-      {
-	*prev = content;	/* this job's own blocked/interrupted mark comes back if it cannot start */
-	/* row 42: the task goes on the line too (its job file may not be there yet) */
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + " " + task + "\n";
-	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15) */
-	ssize_t w = pwrite (fd, line.data (), line.size (), 0);
-	if (w != (ssize_t) line.size ())
-	  {
-	    int e = errno;
-	    ssize_t r = pwrite (fd, content.data (), content.size (), 0);
-	    if (r == (ssize_t) content.size ())
-	      {
-		ftruncate (fd, (off_t) content.size ());
-	      }
-	    *holder = "cannot write " + path + ": " + (w < 0 ? strerror (e) : "short write");
-	    flock (fd, LOCK_UN);
-	    close (fd);
-	    return -1;
-	  }
-	ftruncate (fd, (off_t) line.size ());
-      }
-    else
-      {
-	*holder = why;
-      }
-    flock (fd, LOCK_UN);
-    close (fd);
-    return ok ? 0 : 1;
-  }
-
-  void lock_release_if (const string &uuid, const string &prev)
-  {
-    string path = jobs_root () + "/lock";
-    int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-      {
-	return;
-      }
-    flock (fd, LOCK_EX);
-    string content;
-    read_file (path, &content);
-    if (content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0)
-      {
-	ftruncate (fd, 0);
-	std::istringstream was (prev);
-	string w, u;
-	was >> w >> u;
-	if (u == uuid && w == "running")
-	  {
-	    if (pwrite (fd, prev.data (), prev.size (), 0) != (ssize_t) prev.size ())
-	      {
-		LOG_WARN ("ha_task: cannot write back the lock line of job %s in %s: %s", uuid.c_str (), path.c_str (),
-			  strerror (errno));
-	      }
-	  }
-      }
-    flock (fd, LOCK_UN);
-    close (fd);
-  }
-
-  /*
-   * A long start (the database checks, the logins) must not let the reservation run out before the script takes
-   * the lock over: renews it. false when the lock is not this job's reservation any more.
-   */
-  bool lock_touch (const string &uuid)
-  {
-    string path = jobs_root () + "/lock";
-    int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
-    if (fd < 0)
-      {
-	return false;
-      }
-    flock (fd, LOCK_EX);
-    string content;
-    read_file (path, &content);
-    bool ours = content.compare (0, 9 + uuid.size (), "starting " + uuid) == 0;
-    if (ours)
-      {
-	std::istringstream was (content);
-	string w, u, e, t;
-	was >> w >> u >> e >> t;
-	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL));
-	line += (t.empty () ? string ("") : " " + t) + "\n";
-	ftruncate (fd, 0);
-	pwrite (fd, line.data (), line.size (), 0);
-      }
-    flock (fd, LOCK_UN);
-    close (fd);
-    return ours;
   }
 
   /* ------------------------------------------------------------ starting programs */
@@ -1405,24 +1268,12 @@ namespace
 
   /* what the user can do about an error, one line */
   /* the end of a job whose script is gone while its file still says running: the end it had decided (ending, written
-   * before it let go of the locks; it died before writing its status), else interrupted */
+   * before it let go of the lock; it died before writing its status), else interrupted */
   string ended_as (std::map<string, string> &job)
   {
     return job["ending"].empty () ? string ("interrupted") : job["ending"];
   }
 
-  /* the job holds its locks: its script runs (alive), or it died without finishing (interrupted, no end decided) until
-   * it is rolled back; a killed plan or cleanup changed nothing and holds nothing. An ended job holds none (the same
-   * as job_holds of ha_task.sh) */
-  bool job_holds (std::map<string, string> &job, bool alive)
-  {
-    if (alive)
-      {
-	return true;
-      }
-    string st = job["status"] == "running" ? ended_as (job) : job["status"];
-    return st == "interrupted" && job["action"] != "plan" && job["action"] != "cleanup";
-  }
 
   /* the temporary file a status or job list request writes the job file through: its own per process and thread, so
    * two requests that mark the same job at once do not write into one file (the last rename wins, both whole) */
@@ -1530,9 +1381,7 @@ namespace
       { "node_tool_missing", "Install the missing tool on the node (sha256sum is in coreutils), then try again." },
       { "remote_shell_failed", "Check the account's login shell on the node (a password that expired, or a shell that does not run commands), then try again." },
       { "job_dir_no_room", "Free room on the disk of $CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), then try again." },
-      { "busy", "Open the job named in lock_owner and wait until it ends, or roll it back if it stopped without finishing; then run again. If two jobs were started at the same time and both were refused as busy, start one of them again in a moment. If the host that ran that job is gone, the plan lists its lines in stale_locks as owner_unreachable once that host does not answer: run again with take_over_lost_owner=yes. By hand: on each node of the job, $CUBRID/tmp/ha_add_nodes/group_lock holds one line '<host> <job uuid> <job> <time>'; empty that file only where the line has that job's uuid, and only after making sure that job no longer runs." },
-      { "lock_owner_unreachable", "The host that ran the job holding the HA group lock does not answer (stale_locks with status owner_unreachable). If that machine is gone or its job will not go on, run again with take_over_lost_owner=yes (the host is tried again first; nothing is taken while it answers); lines of ended jobs need clear_stale_locks=yes too. By hand: empty $CUBRID/tmp/ha_add_nodes/group_lock on each listed node where the line has that job's uuid." },
-      { "stale_group_lock", "See stale_locks in the plan (the ended jobs whose HA group lock remains on the nodes), then run again with clear_stale_locks=yes to take it over." },
+      { "busy", "Open the job named in lock_owner and wait until it ends; then run again." },
       { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
     };
     for (auto &row : table)
@@ -3100,7 +2949,6 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
  */
 static int ha_job (Json::Value &request, Json::Value &response);
 static int ha_jobs (Json::Value &response);
-static int ha_force_unlock (Json::Value &request, Json::Value &response);
 static int ha_status (Json::Value &request, Json::Value &response);
 static int ha_cancel (Json::Value &request, Json::Value &response);
 
@@ -3108,7 +2956,7 @@ static int ha_cancel (Json::Value &request, Json::Value &response);
  * ha_task: the one task of HA jobs, by action:
  *   check_ssh                    a node's host key and login (ha_check_ssh above)
  *   plan, run                    job=add_nodes (required)
- *   status, cancel, rollback, cleanup, force_unlock
+ *   status, cancel, rollback, cleanup
  *                                uuid: the job is the one written in its folder (no job key)
  *   jobs                         this host's jobs and locks
  */
@@ -3131,10 +2979,6 @@ ext_ha_task (Json::Value &request, Json::Value &response)
   if (action == "jobs")
     {
       return ha_jobs (response);
-    }
-  if (action == "force_unlock")
-    {
-      return ha_force_unlock (request, response);
     }
   if (action == "plan" || action == "run")
     {
@@ -3161,220 +3005,12 @@ ext_ha_task (Json::Value &request, Json::Value &response)
       return ha_job (request, response);
     }
   response["error"] = "usage";
-  return fail_resp (response, "invalid action (check_ssh, plan, run, status, jobs, cancel, rollback, cleanup or force_unlock)");
+  return fail_resp (response, "invalid action (check_ssh, plan, run, status, jobs, cancel, rollback or cleanup)");
 }
 
 /*
- * The general HA and database tasks (ha_start, ha_stop, startdb, saving cubrid.conf, ...) ask this before they run.
- * Refused while (a) this host's job lock is held (the same test the jobs use: a job that runs here, or was killed
- * without finishing), or (b) this node's HA group lock has a line: a job of the group, run from this or another host.
- * A node cannot ask another host for its job's state, so a line an ended job could not remove (it could not reach this
- * node at its end) refuses too; ignore_uuid (the caller asked that job's host and it holds nothing) passes that one
- * line only, never (a).
- */
-bool
-ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
-{
-  string root = jobs_root (), ll, gl, why;
-  read_file (root + "/lock", &ll);
-  if (lock_in_use (ll, "", &why))
-    {
-      std::istringstream in (ll);
-      string w, u, a, lt;
-      in >> w >> u >> a >> lt;
-      std::map<string, string> job = valid_uuid (u) ? key_values (state_of (root + "/" + u, "job"))
-	: std::map<string, string> ();
-      char h[256] = "";
-      gethostname (h, sizeof (h) - 1);
-      info->owner = u;
-      info->host = h;
-      info->task = "ha_task";
-      info->job = w == "starting" ? lt : job["job"];
-      info->since = w == "starting" ? a : job["started_at"];
-      info->local = true;
-      info->why = why;
-      return true;
-    }
-  read_file (root + "/group_lock", &gl);
-  std::istringstream gs (gl);
-  string gh, gu, gt, ge;
-  gs >> gh >> gu >> gt >> ge;
-  if (gu.empty () || gu == ignore_uuid)
-    {
-      return false;
-    }
-  info->owner = gu;
-  info->host = gh;
-  info->task = "ha_task";
-  info->job = gt;
-  info->since = ge;
-  info->local = false;
-  info->why = "this node's HA group lock has a line of job " + gu + " (ha_task " + gt + ", run from " + gh + ")";
-  return true;
-}
-
-string
-ha_job_lock_note (const ha_job_lock_info &info)
-{
-  string n = "refused: an HA job holds the HA group lock: " + info.why + ". Wait until that job ends (every end of a "
-	     "job lets its locks go), or roll it back if it was killed without finishing (interrupted). ";
-  if (info.local)
-    {
-      return n + "If such a job cannot be rolled back, remove its lock with force_unlock (ha_task "
-	     "action=force_unlock uuid=" + info.owner + " confirm=yes on this host, or Force unlock in the web manager); "
-	     "then start HA and try again.";
-    }
-  return n + "If that job has ended and its line is still on this node (it could not reach this node at its end), "
-	 "roll that job back on " + info.host + " (its rollback removes the line), or remove the line with force_unlock of "
-	 "that job on this node (ha_task action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
-	 "web manager), or empty $CUBRID/tmp/ha_add_nodes/group_lock here after making sure that job no longer runs; "
-	 "then try again.";
-}
-
-/* the first line of a lock file, cleared under flock when its second word is uuid; true when it was */
-static bool
-clear_lock_line (const string &path, const string &uuid)
-{
-  int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
-  if (fd < 0)
-    {
-      return false;
-    }
-  flock (fd, LOCK_EX);
-  string content, w, u;
-  read_file (path, &content);
-  std::istringstream in (content);
-  in >> w >> u;
-  bool ours = u == uuid;
-  if (ours)
-    {
-      ftruncate (fd, 0);
-    }
-  flock (fd, LOCK_UN);
-  close (fd);
-  return ours;
-}
-
-/*
- * action=force_unlock (both tasks; uuid, confirm=yes): the way out when a job killed without finishing keeps its
- * locks and cannot be rolled back, or an ended job's HA group lock line is left on a node it could not reach. It
- * comes before HA is started by hand: while the lock is held the general HA tasks are refused
- * (ha_job_lock_refuses ()). Refused while the job's script runs. This host's lock line
- * of the job and its HA group lock line here are removed, and the job is marked force_unlocked (it holds nothing any
- * more; nothing of it is undone). No node is logged in to, so it works with a node down: the job's group lock lines
- * on the other nodes stay, and the next job of the group finds them, asks this host for the job's state
- * (force_unlocked, not held) and lists them as stale (stale_locks; confirm clear_stale_locks takes them over).
- */
-static int
-ha_force_unlock (Json::Value &request, Json::Value &response)
-{
-  string uuid = req_str (request, "uuid");
-  if (!valid_uuid (uuid))
-    {
-      return fail_resp (response, "invalid uuid");
-    }
-  string root = jobs_root (), dir = root + "/" + uuid, data = state_of (dir, "job");
-  if (data.empty ())
-    {
-      /* another node of the job (it ran from elsewhere): only this node's HA group lock line of it, which refuses
-         the general HA tasks here (ha_job_lock_refuses ()) */
-      string gl, gh, gu;
-      read_file (root + "/group_lock", &gl);
-      std::istringstream gs (gl);
-      gs >> gh >> gu;
-      if (gu != uuid)
-	{
-	  response["error"] = "no_such_job";
-	  return fail_resp (response, "no such job: " + uuid);
-	}
-      if (req_str (request, "confirm") != "yes")
-	{
-	  response["error"] = "confirm_required";
-	  response["lock_host"] = gh;
-	  return fail_resp (response, "this node only has the HA group lock line of job " + uuid + " (run from " + gh
-			    + "): make sure that job ended there and holds nothing (its status), then give confirm=yes");
-	}
-      bool glock = clear_lock_line (root + "/group_lock", uuid);
-      response["uuid"] = uuid;
-      response["job_status"] = "group_lock_line_removed";
-      response["lock_host"] = gh;
-      response["lock_removed"] = false;
-      response["group_lock_removed"] = glock;
-      return build_server_header (response, ERR_NO_ERROR, "none");
-    }
-  std::map<string, string> job = key_values (data);
-  if (!job["pid_start"].empty () && proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"])
-    {
-      response["error"] = "job_running";
-      return fail_resp (response, "the job is still running: " + uuid + " (cancel it and wait for its end first)");
-    }
-  /* row 389: a job that holds no HA lock here (a finished one) is not changed: there is nothing to remove */
-  {
-    string lc, gc, w1, u1, w2, u2;
-    read_file (root + "/lock", &lc);
-    read_file (root + "/group_lock", &gc);
-    std::istringstream l1 (lc), l2 (gc);
-    l1 >> w1 >> u1;
-    l2 >> w2 >> u2;
-    if (u1 != uuid && u2 != uuid)
-      {
-	response["error"] = "not_held";
-	return fail_resp (response, "job " + uuid + " holds no HA lock on this host (status " + job["status"]
-			  + "): there is nothing to remove");
-      }
-  }
-  /* M17: a rollback or cleanup of this job that is starting (its reservation line, under a minute old) */
-  {
-    string lc, w, lu, la;
-    read_file (root + "/lock", &lc);
-    std::istringstream ls (lc);
-    ls >> w >> lu >> la;
-    if (w == "starting" && lu == uuid && time (NULL) - atol (la.c_str ()) < 60)
-      {
-	response["error"] = "job_running";
-	return fail_resp (response, "a rollback or cleanup of this job is starting: " + uuid + " (wait for it)");
-      }
-  }
-  if (req_str (request, "confirm") != "yes")
-    {
-      response["error"] = "confirm_required";
-      return fail_resp (response, "force_unlock lets other HA jobs start although this job may have left changes: "
-			"check HA on every node by hand first, then give confirm=yes");
-    }
-  bool lock = clear_lock_line (root + "/lock", uuid), glock = clear_lock_line (root + "/group_lock", uuid);
-  string prev = job["status"], out;
-  std::istringstream in (data);
-  string line;
-  while (std::getline (in, line))
-    {
-      string k = line.substr (0, line.find ('='));
-      if (k != "status" && k != "group_down" && k != "phase" && k != "error_action")
-	{
-	  out += line + "\n";
-	}
-    }
-  out += "status=force_unlocked\nphase=done\ngroup_down=no\nforce_unlocked_from=" + prev
-    + "\nforce_unlocked_at=" + std::to_string ((long) time (NULL))
-    + "\nerror_action=The HA lock of this job was removed by force_unlock; nothing of the job was undone by it. "
-    "Its HA group lock lines on the other nodes ($CUBRID/tmp/ha_add_nodes/group_lock there) are taken over by the "
-    "next job with confirm clear_stale_locks, or removed with force_unlock of this job on each of those nodes. Start HA "
-    "by hand now where it should run\n";
-  if (!write_file (dir + "/job", out, 0600))
-    {
-      return fail_resp (response, string ("cannot write the job file: ") + strerror (errno));
-    }
-  response["uuid"] = uuid;
-  response["job_status"] = "force_unlocked";
-  response["previous_status"] = prev;
-  response["lock_removed"] = lock;
-  response["group_lock_removed"] = glock;
-  return build_server_header (response, ERR_NO_ERROR, "none");
-}
-
-/*
- * action=jobs (both tasks): the jobs of this host's manager that hold the HA lock (job_holds: running, or
- * interrupted), so the screen can open one again and roll it back; plus the HA group lock line on this host (a job of this or another node's manager) and the local
- * lock line.
+ * action=jobs (both tasks): the jobs of this host's manager whose script runs (they hold the lock), so the screen can
+ * open one again; plus the lock line.
  */
 static int
 ha_jobs (Json::Value &response)
@@ -3384,7 +3020,7 @@ ha_jobs (Json::Value &response)
   DIR *dp = opendir (root.c_str ());
   if (dp == NULL && errno != ENOENT)
     {
-      /* not an empty list: the jobs (and the locks they hold) cannot be seen */
+      /* not an empty list: the jobs cannot be seen */
       return fail_resp (response, "cannot read " + root + ": " + strerror (errno));
     }
   struct dirent *e;
@@ -3398,7 +3034,7 @@ ha_jobs (Json::Value &response)
       string jtext, jwhy;
       if (!read_state (root + "/" + u + "/job", &jtext, &jwhy))
 	{
-	  /* a job that cannot be read may hold the lock: not an empty list */
+	  /* a job that cannot be read may be running: not an empty list */
 	  closedir (dp);
 	  return fail_resp (response, jwhy);
 	}
@@ -3408,17 +3044,7 @@ ha_jobs (Json::Value &response)
 	{
 	  continue;	/* a folder whose script has not written its first state yet (or no job folder) */
 	}
-      bool alive = proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"] && !job["pid_start"].empty ();
-      if (st == "running" && !alive)
-	{
-	  st = ended_as (job);
-	  /* marked as status marks it (same condition): the list shows the same message and end */
-	  if (st == "interrupted" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
-	    {
-	      mark_interrupted (root + "/" + u, job);
-	    }
-	}
-      if (!job_holds (job, alive))
+      if (job["pid_start"].empty () || proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
 	{
 	  continue;
 	}
@@ -3441,24 +3067,11 @@ ha_jobs (Json::Value &response)
       closedir (dp);
     }
   response["jobs"] = list;
-  string gl, ll, lwhy;
-  if (!read_state (root + "/group_lock", &gl, &lwhy) || !read_state (root + "/lock", &ll, &lwhy))
+  string ll, lwhy;
+  if (!read_state (root + "/lock", &ll, &lwhy))
     {
       return fail_resp (response, lwhy);
     }
-  std::istringstream gs (gl);
-  string gh, gu, gt, ge;
-  gs >> gh >> gu >> gt >> ge;
-  Json::Value g;
-  if (!gu.empty ())
-    {
-      g["host"] = gh;
-      g["uuid"] = gu;
-      g["task"] = "ha_task";
-      g["job"] = gt;
-      g["since"] = atoi (ge.c_str ());
-    }
-  response["group_lock"] = g;
   response["lock"] = trim (ll);
   return build_server_header (response, ERR_NO_ERROR, "none");
 }
@@ -3471,7 +3084,6 @@ ha_job (Json::Value &request, Json::Value &response)
   vector<node_in> news, olds;
   string bad, why;
   int script_fd = -1;
-  string lock_prev;
   bool ok_new = read_nodes (request, "new_nodes", true, &news, &bad);
   bool ok_old = ok_new && read_nodes (request, "existing_nodes", false, &olds, &bad);
   vector<node_in> all;
@@ -3506,7 +3118,7 @@ ha_job (Json::Value &request, Json::Value &response)
   {
     const char *yes_no[] = { "confirm_master_restart", "confirm_other_db_restart",
       "confirm_new_node_db_restart", "confirm_full_restart", "restart_later", "confirm_old_records_removal",
-      "clear_stale_locks", "take_over_lost_owner", "rollback_convert", "start_ha", "overwrite_changed",
+      "rollback_convert", "start_ha", "overwrite_changed",
       "confirm_abandon_unchecked"
     };
     for (const char *k : yes_no)
@@ -3652,12 +3264,6 @@ ha_job (Json::Value &request, Json::Value &response)
       args.insert (args.end (), { "--service-heartbeat", shb });
       /* on failure or cancel, undo what the job changed (not after master_start_stalled, nor on top of a command that
          may still run: the plan's auto_rollback says so) */
-      /* the HA group lock of ended jobs left on nodes (the plan lists stale_locks): taken over when confirmed */
-      /* row 33: a plan takes nothing over, so it is not given there */
-      if (action == "run" && req_str (request, "clear_stale_locks") == "yes")
-	{
-	  args.push_back ("--clear-stale-locks");
-	}
       string ar = req_str (request, "auto_rollback", "no");
       if (ar != "yes" && ar != "no")
 	{
@@ -3922,48 +3528,38 @@ ha_job (Json::Value &request, Json::Value &response)
     response["failure"] = f;
     return give_up_code ("job_dir_unwritable", what + (os_error != 0 ? string (": ") + strerror (os_error) : string ("")));
   };
-  int lr = lock_reserve (uuid, &why, &lock_prev, job_kind);
-  if (lr > 0)
+  /* another job's script runs on this host: refused at once (the script itself takes the lock when it starts, so of
+     two jobs started together one ends as busy there) */
+  string lc;
+  read_file (jobs_root () + "/lock", &lc);
+  if (lock_in_use (lc, &why))
     {
-      /* the job that holds this host's lock, so the screen can open it again (and roll it back) */
-      string lc, w, lu;
-      read_file (jobs_root () + "/lock", &lc);
+      /* the job that holds this host's lock, so the screen can open it again */
       std::istringstream ls (lc);
-      string le, lt;
-      ls >> w >> lu >> le >> lt;
+      string w, lu;
+      ls >> w >> lu;
       if (valid_uuid (lu))
 	{
 	  std::map<string, string> hj = key_values (state_of (jobs_root () + "/" + lu, "job"));
-	  string hst = hj["status"];
-	  if (hst == "running" && proc_start ((pid_t) atoi (hj["pid"].c_str ())) != hj["pid_start"])
-	    {
-	      hst = ended_as (hj);
-	    }
 	  char hn[256] = "";
 	  gethostname (hn, sizeof (hn) - 1);
 	  Json::Value o;
 	  o["host"] = hn;
 	  o["uuid"] = lu;
-	  /* row 42: a job that is starting has no job file yet: its job is on the lock line (empty when unknown) */
 	  o["task"] = "ha_task";
-	  o["job"] = w == "starting" ? (lt == "add_nodes" ? lt : string ("")) : hj["job"];
-	  o["status"] = w == "starting" ? string ("starting") : hst;
+	  o["job"] = hj["job"];
+	  o["status"] = hj["status"];
 	  response["lock_owner"] = o;
 	}
       response["error"] = "busy";
       response["error_action"] = action_of ("busy");
       return give_up ("busy: " + why);
     }
-  if (lr < 0)
-    {
-      return give_up_job_dir (why, 0);	/* the lock file of the job folder: why already says which and how */
-    }
   if (action == "plan" || action == "run")
     {
       if (mkdir (dir.c_str (), 0700) != 0)
 	{
 	  int e = errno;
-	  lock_release_if (uuid, lock_prev);
 	  return give_up_job_dir ("cannot create " + dir, e);
 	}
       string saved;
@@ -3975,16 +3571,10 @@ ha_job (Json::Value &request, Json::Value &response)
 	{
 	  int e = errno;
 	  remove_job_dir (dir);
-	  lock_release_if (uuid, lock_prev);
 	  return give_up_job_dir ("cannot write " + dir + "/args", e);
 	}
     }
-  /* not kept in the job's arguments: a rollback does not inherit a run's confirmation. The manager's port is the one
-     tried on the host of a lock holder that cannot be asked (owner_unreachable) */
-  if ((action == "run" || action == "rollback") && req_str (request, "take_over_lost_owner") == "yes")
-    {
-      args.push_back ("--take-over-lost-owner");
-    }
+  /* not kept in the job's arguments: the manager's port, tried (besides ssh) on a node the rollback abandons */
   args.insert (args.end (), { "--cms-port", std::to_string (sco.iCMS_port) });
   sweep_control_dirs ();
   if (action == "plan" && request["db_accounts"].isArray ())
@@ -4003,7 +3593,6 @@ ha_job (Json::Value &request, Json::Value &response)
 	      LOG_WARN ("ha_task: db_accounts[%u] is not an object: not used", (unsigned) i);
 	      continue;
 	    }
-	  lock_touch (uuid);	/* each check can take half a minute */
 	  string db = req_str (a, "db"), user = req_str (a, "user"), pw;
 	  if (a["password"].isString ())
 	    {
@@ -4037,7 +3626,6 @@ ha_job (Json::Value &request, Json::Value &response)
 	{
 	  int e = errno;
 	  remove_job_dir (dir);
-	  lock_release_if (uuid, lock_prev);
 	  return give_up_job_dir ("cannot write " + dir + "/pk_check", e);
 	}
     }
@@ -4085,7 +3673,6 @@ ha_job (Json::Value &request, Json::Value &response)
   /* C3: one login per node, the nodes side by side */
   login_set ls;
   string code, message;
-  lock_touch (uuid);
   bool in = login_all (dir, all, &ls, &code, &message);
   wipe_nodes (news);
   wipe_nodes (olds);
@@ -4104,18 +3691,12 @@ ha_job (Json::Value &request, Json::Value &response)
       {
 	remove_run_files (dir, ls.run);
       }
-    lock_release_if (uuid, lock_prev);
   };
   if (!in)
     {
       response["node_checks"] = node_checks_json (node_checks_text (ls.nodes));
       undo_start ();
       return give_up_code (code, message);
-    }
-  if (!lock_touch (uuid))
-    {
-      undo_start ();
-      return give_up ("busy: another job took the lock while this one was logging in to the nodes");
     }
   if (!write_file (dir + "/node_checks", node_checks_text (ls.nodes), 0600))
     {
@@ -4294,7 +3875,7 @@ ha_status (Json::Value &request, Json::Value &response)
   if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"]
       && !job["ending"].empty ())
     {
-      status = job["ending"];	/* it died after deciding its end, before writing it (the locks were let go) */
+      status = job["ending"];	/* it died after deciding its end, before writing it (the lock was let go) */
       settle_ending (dir, job);
     }
   else if (status == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
@@ -4304,7 +3885,7 @@ ha_status (Json::Value &request, Json::Value &response)
       mark_interrupted (dir, job);
     }
   /* the watcher does this when the script ends, unless it died itself. Not while the script still runs: it writes
-     its end state before its last calls on the nodes (letting go of the locks) */
+     its end state before its last calls on the nodes (letting go of the lock) */
   if (status != "running" && (job["pid_start"].empty () || proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"]))
     {
       end_finished_masters (dir);
@@ -4522,20 +4103,7 @@ ha_status (Json::Value &request, Json::Value &response)
       response["failure"] = f;
     }
   response["undone"] = job["undone"];
-  /* a job killed without finishing keeps its locks until it is rolled back (job_holds); an ended job holds none */
-  response["lock_held"] = status == "interrupted" && job_holds (job, false);
   response["group_down"] = job["group_down"] == "yes";
-  if (!job["lock_owner_uuid"].empty ())
-    {
-      /* busy: the job that holds the HA group lock (open it to roll it back) */
-      Json::Value o;
-      o["host"] = job["lock_owner_host"];
-      o["uuid"] = job["lock_owner_uuid"];
-      o["task"] = "ha_task";
-      o["job"] = job["lock_owner_job"];
-      o["status"] = job["lock_owner_status"];
-      response["lock_owner"] = o;
-    }
   /* the automatic rollback: asked for (yes|no), and what it did (rolled_back, rollback_failed, rollback_blocked,
      rollback_cancelled, or not_run with the reason) */
   response["auto_rollback"] = job["auto_rollback"];
@@ -4581,9 +4149,7 @@ ha_status (Json::Value &request, Json::Value &response)
   response["old_records"] = olds;
   response["old_records_removed"] = removed;
   response["old_records_restored"] = job["old_records_restored"];
-  /* what the job could not tidy up at its end: the HA group lock line on these nodes (the next job lists it as
-     stale), and the backup files ("host:path;", remove by hand) */
-  response["lock_release_failed"] = job["lock_release_failed"];
+  /* what the job could not tidy up at its end: the backup files ("host:path;", remove by hand) */
   response["backup_left"] = job["backup_left"];
   /* files the job changed that were changed again after it ("host:path ..."; a rollback refused them, or with
      overwrite_changed kept them first as changed_kept "host:<path>.changed.<tag> ...") */
@@ -4624,27 +4190,10 @@ ha_status (Json::Value &request, Json::Value &response)
 						+ " ended before it wrote anything; the job is as it was: roll it back again";
 	}
     }
-  /* force_unlock: the state the job had before its lock was removed, and when */
   if (!job["rollback_not_started"].empty ())
     {
       response["rollback_not_started"] = job["rollback_not_started"];	/* the job is as it was: why the rollback did not start */
       response["rollback_not_started_message"] = job["rollback_not_started_message"];
-      if (!job["rollback_lock_owner_uuid"].empty ())
-	{
-	  /* busy: the job that held the HA group lock and refused the rollback (lock_owner stays the job's own) */
-	  Json::Value o;
-	  o["host"] = job["rollback_lock_owner_host"];
-	  o["uuid"] = job["rollback_lock_owner_uuid"];
-	  o["task"] = "ha_task";
-	  o["job"] = job["rollback_lock_owner_job"];
-	  o["status"] = job["rollback_lock_owner_status"];
-	  response["rollback_lock_owner"] = o;
-	}
-    }
-  if (!job["force_unlocked_from"].empty ())
-    {
-      response["force_unlocked_from"] = job["force_unlocked_from"];
-      response["force_unlocked_at"] = atoi (job["force_unlocked_at"].c_str ());
     }
   response["rollback_result"] = job["rollback_result"];
   response["rollback_warnings"] = job["rollback_warnings"];
