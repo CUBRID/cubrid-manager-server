@@ -24,9 +24,6 @@
 #   HA_TASK_MODE=askpass ha_task.sh <prompt>      SSH_ASKPASS for the manager's ssh logins (askpass mode)
 #
 #   ha_task.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
-#     --mode <add|restart>            add (default): the node adding job; restart: every node of the running HA group
-#                                     stops and starts again from the master (no file is changed, no node is added;
-#                                     the nodes are this server and --existing; run needs --confirm-full-restart)
 #     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
 #                                     master of its heartbeat list); when given it has to be that node
 #     --db <db>                       (single server only) a database to put into HA; repeat for more
@@ -1211,7 +1208,7 @@ node_clear() {
 
 node_remove() { local p; for p in "$@"; do rm -rf "$p"; done; }
 
-# ---- the HA group lock: one line "<host> <uuid> <job> <epoch>" (job: add_nodes or restart, of the task ha_task) in $CUBRID/tmp/ha_add_nodes/group_lock on every node
+# ---- the HA group lock: one line "<host> <uuid> <job> <epoch>" (job: add_nodes, of the task ha_task) in $CUBRID/tmp/ha_add_nodes/group_lock on every node
 # of a job (its own host too), written and read under flock. A job of any manager of the group takes it on all its
 # nodes at S1; the node itself does not judge the holder (the job asks the holder's host for its job state)
 glock_file() { printf '%s' "$CUBRID/tmp/ha_add_nodes/group_lock"; }
@@ -1448,7 +1445,7 @@ allowed() {
     apply_rows) [ $# -ge 2 ] && valid_name "$1" || return 1; shift; for p in "$@"; do valid_path "$p" || return 1; done ;;
     old_copies) [[ $1 == check || $1 == remove ]] && [ $# -ge 2 ] || return 1; shift; for p in "$@"; do valid_path "$p" && is_old_copy_path "$p" || return 1; done ;;
     glock) case $1 in take|check|free|force) ;; *) return 1 ;; esac
-      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [[ $4 =~ ^(add_nodes|restart)$ ]] || return 1
+      valid_name "$2" && [[ $3 =~ ^[0-9a-f]{8,64}$ ]] && [ "$4" = add_nodes ] || return 1
       [ $# -le 4 ] || [[ $5 =~ ^[0-9a-f]{8,64}$ ]] ;;
     job_state) [ $# -eq 1 ] && [[ $1 =~ ^[0-9a-f]{8,64}$ ]] ;;
     clear) [[ $1 == created || $1 == empty ]] && valid_path "$2" && { is_d_path "$2" || in_journal "$2"; } ;;
@@ -1797,7 +1794,7 @@ CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1
 CLEAR_STALE=0 GL_TAKEN=() STALE_LOCKS=() TAKE_LOST=0 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
-CONFIRM_FULL=0 RESTART_LATER=0 SERVICE_HB=yes REPL_SEC=300 MODE=add
+CONFIRM_FULL=0 RESTART_LATER=0 SERVICE_HB=yes REPL_SEC=300
 CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
@@ -1833,7 +1830,6 @@ while [ $# -gt 0 ]; do
     --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
     --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
-    --mode) MODE=$2; shift 2 ;;
     --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
     --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
     --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
@@ -1852,9 +1848,8 @@ fi
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
 [[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
 case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
-case $MODE in add|restart) ;; *) echo "$PROG: bad --mode (add or restart)" >&2; exit 2 ;; esac
 # the job (task ha_task): its name on the lock lines and in the job file
-JOB_KIND=add_nodes; [ "$MODE" = restart ] && JOB_KIND=restart
+JOB_KIND=add_nodes
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
@@ -2321,8 +2316,7 @@ bg_pending_kill() {   # the flags of the call that stopped the job are kept (the
   # after undo_write_failed no call is sent any more (on_node); reading an end and ending a start change nothing the
   # rollback would undo, so they are sent here
   local uf=$UNDO_FAILED; UNDO_FAILED=0
-  # the old master's servers were seen running (full_master_server) or it became active (full_wait_master, also in a
-  # restart, which has no full_master_server)
+  # the old master's servers were seen running (full_master_server) or it became active (full_wait_master)
   for i in "${!S_ID[@]}"; do case ${S_ID[$i]} in full_master_server|full_wait_master) [ "${S_STATE[$i]}" = done ] && ms_done=1 ;; esac; done
   for h in "${!BG_PENDING[@]}"; do
     t=${BG_PENDING[$h]}
@@ -2480,11 +2474,7 @@ parse_inputs() {
     valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --hosts-entry $s"; return 1; }
     GIVEN_IP[${h,,}]=$p
   done
-  if [ "$MODE" = restart ]; then
-    [ ${#NEW_HOST[@]} -eq 0 ] || { fail usage "--mode restart adds no node (no --new)"; return 1; }
-  else
-    case $ACTION in plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
-  fi
+  case $ACTION in plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
   local all=" " x
   for x in "${NEW_HOST[@]}" "${EX_HOST[@]}"; do
     [[ $all == *" $x "* ]] && { fail usage "$x is listed twice"; return 1; }
@@ -2560,7 +2550,7 @@ st_precheck() {
     MASTER_HOST=$(printf '%s\n' "$OUT" | sed -n 's/^[[:space:]]*Node \([^ ]*\) (priority [0-9]*, state master).*/\1/p' | head -1)
     [ -n "$MASTER_HOST" ] || { fail precheck_failed "no master in the heartbeat list here: $(printf '%s\n' "$OUT" | grep -E '^[[:space:]]*Node ' | tr -s ' ' | tr '\n' ';')"; return 1; }
     [[ " $(list_hosts "$NODE_LIST") " == *" $MASTER_HOST "* ]] || { fail precheck_failed "the master $MASTER_HOST is not in ha_node_list ($NODE_LIST)"; return 1; }
-    if [ "$LOCAL_STATE" = replica ] && [ "$MODE" = add ]; then
+    if [ "$LOCAL_STATE" = replica ]; then
       WARN+=("the backup source $L is a replica: the engine removes its archive logs freely (force_remove_log_archives=yes), so a long backup there can fail; for a large database run the job on the master or a slave")
     fi
   fi
@@ -2570,9 +2560,6 @@ st_precheck() {
   for i in "${!NEW_HOST[@]}"; do
     [ "${NEW_ROLE[$i]}" = slave ] && NEW_SLAVES+=("${NEW_HOST[$i]}") || NEW_REPLICAS+=("${NEW_HOST[$i]}")
   done
-  if [ "$MODE" = restart ] && [ "$LOCAL_STATE" = single ]; then
-    fail precheck_failed "this server does not run HA (ha_mode is off): there is no HA group to restart"; return 1
-  fi
   if [ "$LOCAL_STATE" = single ]; then
     [ ${#DBS_ARG[@]} -ge 1 ] || { fail usage "this server is not HA: give the databases to put into HA with --db"; return 1; }
     [ -z "$(kv "${NODE_INFO[$L]}" HA_NODE_LIST)" ] || { fail precheck_failed "cubrid_ha.conf already has ha_node_list; fix the HA settings by hand first"; return 1; }
@@ -2632,7 +2619,6 @@ st_precheck() {
   done
   # how HA runs here before the job (the rollback's HA check); a single server has none
   [ "$ACTION" = run ] && [ "$LOCAL_STATE" != single ] && ha_before_note "$L"
-  [ "$MODE" = restart ] && { CASE_NO=0; return 0; }
   # HA replicates only tables with a primary key. The manager checks with the database logins of the screen
   # (pk_check in the job folder: "db<TAB>ok|partial|failed<TAB>tables or message"); this script gets no password.
   local st rest
@@ -4051,7 +4037,7 @@ wait_active() {
 }
 
 # fr_wait_master <old master> <db,db> [<node started with it>...]: the one wait of every full start (the full
-# restart of node adding and of the group restart, and its undo group_start), without a time limit (D21). The old
+# restart of node adding, and its undo group_start), without a time limit (D21). The old
 # master starts first; nodes started with it (the new nodes: the old master waits in to-be-active for the log copies
 # of nodes it has none of) are watched while it is not active. 0: active. 2: a node started with it became master or
 # to-be-master (B-04); 3: the job's connection to the old master or to a watched node is gone (M-03; FR_GONE_NODE,
@@ -4216,8 +4202,6 @@ bg_result() {
 st_full_stop() {   # <no> <host>
   local no=$1 h=$2
   if [ -z "${JOB[full_down_at]:-}" ]; then
-    # a restart edits no file: the undo of its full restart starts the group again from the old master
-    [ "$MODE" = restart ] && undo_add "$no" "$MASTER_HOST" group_start "$(join_by , "${D[@]}")" $(fr_specs)
     JOB[full_down_at]=$(epoch); job_write
     log "full restart: service interruption starts (stop order: $(fr_stop_order | sed "s/ $//"))"
   fi
@@ -4372,7 +4356,7 @@ st_full_rest() {   # <no> <host>: the end of a background start, then what ran b
     [ "${S_NODE[$i]}" = "$h" ] || continue
     bg_result "$h" "$TAG.$((i + 1))" && continue
     # the old master became active (full_wait_master): a start that ended with an error, or whose end cannot be read any
-    # more, is taken as started (node adding and the group restart alike) when every database of the job is still
+    # more, is taken as started when every database of the job is still
     # active there now: a heartbeat start that fails after its servers came up stops the HA processes again
     # (us_hb_deactivate), so the active seen before its end is not enough. An end that full_master_server read was
     # over before that active. Not a cancel (130) or a lost connection (255)
@@ -4582,47 +4566,8 @@ group_start() {
   return 0
 }
 
-# ------------------------------------------------ G: restart the running HA group (--mode restart)
-# Every node stops (heartbeat, databases, broker, gateway, cub_master; the manager keeps running) and starts again from
-# the old master, so each process reads its setting files again. No file is changed and no node is added. The undo
-# (group_start) stops the nodes that run HA (the old master last) and starts the group again from the old master.
-
 lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 tsplit() { local l=$1; TF=(); while :; do TF+=("${l%%$'\t'*}"); [[ $l == *$'\t'* ]] || break; l=${l#*$'\t'}; done; }
-
-restart_build_steps() {
-  local h
-  for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, the databases, broker and cub_master" "$h" ""; done
-  step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
-  step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
-  for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the node" "$h" ""; done
-  for h in $(existing_order); do step_add S18 full_rest "Full restart: start the broker and other databases that ran before" "$h" ""; done
-  step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
-  for h in $(existing_order); do [ "$h" = "$MASTER_HOST" ] || step_add S19 verify "Check the node's replication from the master" "$h" ""; done
-}
-
-# the plan of a restart: the nodes, the stop and start order, what runs besides HA on each node (started again after)
-write_plan_restart() {
-  local tmp="$JOB_DIR/plan.tmp" first=1 x role so=() sa=() cr=(confirm_full_restart) sc=()
-  read -ra so <<< "$(fr_stop_order)"
-  sa=("$MASTER_HOST"); for x in $(existing_order); do [ "$x" = "$MASTER_HOST" ] || sa+=("$x"); done
-  read -ra sc <<< "$(stale_confirms)"; cr+=("${sc[@]}")
-  {
-    printf '{"job":"restart","local":{"host":%s,"state":%s},"master_host":%s,"db_names":%s,"full_restart":{"stop_order":%s,"start_order":%s,"nodes":[' \
-      "$(json_str "$L")" "$(json_str "$LOCAL_STATE")" "$(json_str "$MASTER_HOST")" "$(json_arr "${D[@]}")" "$(json_arr "${so[@]}")" "$(json_arr "${sa[@]}")"
-    for x in $(existing_order); do
-      role=slave; [ "$x" = "$MASTER_HOST" ] && role=master
-      [[ " $(list_hosts "$REPLICA_LIST") " == *" $x "* ]] && role=replica
-      [ $first = 1 ] || printf ','; first=0
-      printf '{"host":%s,"role":%s,"broker":%s,"manager":%s,"gateway":%s,"other_databases":%s}' "$(json_str "$x")" "$(json_str "$role")" \
-        "$([ "${FR_BROKER[$x]}" = 1 ] && echo true || echo false)" "$([ "${FR_MANAGER[$x]}" = 1 ] && echo true || echo false)" \
-        "$([ "${FR_GATEWAY[$x]}" = 1 ] && echo true || echo false)" "$(json_arr ${FR_OTHERS[$x]})"
-    done
-    printf ']},"confirm_required":%s,"env_mismatch":%s,"env_diffs":%s,"ha_param_diffs":%s,"warnings":%s,"auto_rollback":%s,"stale_locks":%s}\n' "$(json_arr "${cr[@]}")" \
-      "$(diff_json "${ENV_MISMATCH[@]}")" "$(diff_json "${ENV_DIFF[@]}")" "$(diff_json "${HA_DIFF[@]}")" "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)" "$(stale_locks_json)"
-  } > "$tmp"
-  mv -f "$tmp" "$JOB_DIR/plan"
-}
 
 # ------------------------------------------------ F: verify, cleanup
 
@@ -4875,7 +4820,6 @@ build_steps() {
   S_ID=() S_TITLE=() S_NODE=() S_DB=() S_STATE=() S_DETAIL=() S_STAGE=()
   step_add S1 precheck "Check this server" "" ""
   for h in "${EX_HOST[@]}"; do step_add S2 node_check "Check an existing node" "$h" ""; done
-  if [ "$MODE" = restart ]; then restart_build_steps; return 0; fi
   for h in "${NEW_HOST[@]}"; do step_add S2 node_check "Check a new node" "$h" ""; done
   step_add S3 preflight "Try the backup folder" "$L" ""
   for h in "${NEW_HOST[@]}"; do step_add S3 preflight "Try a transfer and the folders the restore writes" "$h" ""; done
@@ -5593,8 +5537,7 @@ AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and
 auto_rollback_json() {
   local grp=false why
   [ "$FULL_RESTART" = 1 ] && grp=true
-  if [ "$MODE" = restart ]; then why="undoing restarts the HA group from the old master again: the nodes that run HA stop (the old master last), then the old master starts first and the others after it; a restart changes no file, so none is put back"
-  elif [ "$grp" = true ]; then why="undoing a full restart stops every node of the HA group and starts it again (the same stop as the full restart)"
+  if [ "$grp" = true ]; then why="undoing a full restart stops every node of the HA group and starts it again (the same stop as the full restart)"
   else why="undoing stops the new nodes and puts the existing nodes' settings back with a reload; the running nodes keep running"
   fi
   printf '{"supported":true,"requested":%s,"rollback_restarts_group":%s,"rollback_effect":%s,"not_undone":[{"code":"master_start_stalled","why":%s},{"code":"rollback_blocked","why":%s},{"code":"connection_gone","why":%s},{"code":"state_write_failed","why":%s},{"code":"changed_after_job","why":%s}]}' \
@@ -6431,33 +6374,6 @@ if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
     nc_set "$h" node_env_mismatch "$(env_mismatch_msg "$h")"
   done
 fi
-if [ "$MODE" = restart ]; then
-  # restart: every node of the group stops and starts again from the old master; no file is changed
-  if [ "$CANCEL" = 1 ]; then
-    JOB[error]=cancelled JOB[message]="cancelled while the nodes were checked: nothing was changed on the nodes"
-    JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
-  fi
-  # M11: this server too (a restart has no preflight step)
-  sa_check "$L" $SA_L_SERVERS || { JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
-  FULL_RESTART=1
-  fr_collect
-  ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
-  build_steps
-  for i in "${!ki[@]}"; do
-    case ${ki[$i]} in precheck|node_check) S_STATE[$i]=${ks[$i]}; S_DETAIL[$i]=${kd[$i]} ;; esac
-  done
-  steps_write
-  write_plan_restart
-  if [ -n "$ENV_FAIL_MSG" ]; then
-    JOB[error]=node_env_mismatch; JOB[message]=$ENV_FAIL_MSG; JOB[error_action]=$(action_for node_env_mismatch); finish fail
-  fi
-  [ "$ACTION" = plan ] && finish success
-  if [ "$CONFIRM_FULL" != 1 ]; then
-    JOB[error]=confirm_full_restart
-    JOB[message]="every node of the HA group restarts (stop: $(fr_stop_order | sed "s/ $//"); start: $MASTER_HOST, then the others)"
-    JOB[error_action]=$(action_for confirm_full_restart); finish fail
-  fi
-else
 name_check
 archive_check
 fr_decide
@@ -6529,8 +6445,6 @@ if [ ${#OLDREC[@]} -gt 0 ]; then
 else
   dba_pw_wipe
 fi
-
-fi   # add mode
 
 # late_steps_only <index>: from that step on only tidying is left (cleanup)
 late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup) ;; *) return 1 ;; esac; done; return 0; }

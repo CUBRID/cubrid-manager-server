@@ -3095,9 +3095,7 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
 }
 
 /*
- * ha_task plan | run (job=add_nodes or restart) | rollback | cleanup:
- * job=restart: existing_nodes[] (every other node of this server's HA lists), confirm_full_restart (run), auto_rollback,
- *	     repl_verify_sec, clear_stale_locks, take_over_lost_owner; the keys of node adding are refused (usage)
+ * ha_task plan | run (job=add_nodes) | rollback | cleanup:
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
  *	     confirm_full_restart / restart_later (yes), service_heartbeat (yes|no),
@@ -3109,7 +3107,7 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
  * A node that cannot be logged in to fails the request itself: error (code), message, error_action and
  * node_checks[] (node, code, message, action) come with the failure, and no job is started.
  */
-static int ha_job (Json::Value &request, Json::Value &response, const string &job);
+static int ha_job (Json::Value &request, Json::Value &response);
 static int ha_jobs (Json::Value &response);
 static int ha_force_unlock (Json::Value &request, Json::Value &response);
 static int ha_status (Json::Value &request, Json::Value &response);
@@ -3118,7 +3116,7 @@ static int ha_cancel (Json::Value &request, Json::Value &response);
 /*
  * ha_task: the one task of HA jobs, by action:
  *   check_ssh                    a node's host key and login (ha_check_ssh above)
- *   plan, run                    job=add_nodes|restart (required)
+ *   plan, run                    job=add_nodes (required)
  *   status, cancel, rollback, cleanup, force_unlock
  *                                uuid: the job is the one written in its folder (no job key)
  *   jobs                         this host's jobs and locks
@@ -3150,10 +3148,10 @@ ext_ha_task (Json::Value &request, Json::Value &response)
   if (action == "plan" || action == "run")
     {
       string job = req_str (request, "job");
-      if (job != "add_nodes" && job != "restart")
+      if (job != "add_nodes")
 	{
 	  response["error"] = "usage";
-	  return fail_resp (response, "invalid or missing job (add_nodes or restart)");
+	  return fail_resp (response, "invalid or missing job (add_nodes)");
 	}
       /* D21: the wait for the old master has no time limit (a cancel ends it): its old limit is refused, not ignored */
       if (request.isMember ("master_active_idle_sec"))
@@ -3165,36 +3163,11 @@ ext_ha_task (Json::Value &request, Json::Value &response)
 	      return fail_resp (response, "invalid master_active_idle_sec (removed: the wait for the old master has no time limit, a cancel ends it)");
 	    }
 	}
-      if (job == "restart")
-	{
-	  /* the restart of a running group takes its nodes from this server's HA lists and changes no file: the keys
-	     of node adding are refused, not ignored. An empty value counts as not given; keys this task does not know
-	     are ignored as for every task */
-	  const char *not_for_restart[] = { "new_nodes", "master_host", "db_names", "db_name",
-	    "plan_uuid", "changed_keys", "restart_later", "confirm_node_restart", "confirm_master_restart",
-	    "confirm_other_db_restart", "confirm_new_node_db_restart", "confirm_old_records_removal", "dba_passwords",
-	    "db_accounts", "name_resolution", "hosts_entries", "start_ha", "service_heartbeat", "transfer_limit_mb_per_sec",
-	    "repl_log_home", "backup_path", "remote_backup_path", "ha_group", "ha_port_id", "rollback_convert"
-	  };
-	  for (const char *k : not_for_restart)
-	    {
-	      if (!request.isMember (k))
-		{
-		  continue;	/* request[k] on a missing key would add it (as null) */
-		}
-	      const Json::Value &v = request[k];
-	      if (!v.isNull () && !(v.isArray () && v.empty ()) && !(v.isString () && v.asString ().empty ()))
-		{
-		  response["error"] = "usage";
-		  return fail_resp (response, string ("invalid ") + k + " (not used by job restart)");
-		}
-	    }
-	}
-      return ha_job (request, response, job);
+      return ha_job (request, response);
     }
   if (action == "rollback" || action == "cleanup")
     {
-      return ha_job (request, response, "");
+      return ha_job (request, response);
     }
   response["error"] = "usage";
   return fail_resp (response, "invalid action (check_ssh, plan, run, status, jobs, cancel, rollback, cleanup or force_unlock)");
@@ -3500,10 +3473,10 @@ ha_jobs (Json::Value &response)
 }
 
 static int
-ha_job (Json::Value &request, Json::Value &response, const string &job_in)
+ha_job (Json::Value &request, Json::Value &response)
 {
   string action = req_str (request, "action");
-  string job_kind = job_in;	/* add_nodes | restart; a rollback or cleanup takes the one of its job (below) */
+  const string job_kind = "add_nodes";
   vector<node_in> news, olds;
   string bad, why;
   int script_fd = -1;
@@ -3600,17 +3573,9 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
   vector<string> args;
   if (action == "plan" || action == "run")
     {
-      if (job_kind == "add_nodes" && news.empty ())
+      if (news.empty ())
 	{
 	  return give_up ("invalid or missing new_nodes (at least one)");
-	}
-      if (job_kind == "restart")
-	{
-	  if (olds.empty ())
-	    {
-	      return give_up ("invalid or missing existing_nodes (the other nodes of the HA group)");
-	    }
-	  args.insert (args.end (), { "--mode", "restart" });
 	}
       uuid = new_uuid ();
       dir = jobs_root () + "/" + uuid;
@@ -3831,15 +3796,6 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
 	      args.push_back (line);
 	    }
 	}
-      /* the job of that folder: its saved arguments (one per line) have --mode restart for a restart */
-      job_kind = "add_nodes";
-      for (size_t i = 0; i + 1 < args.size (); i++)
-	{
-	  if (args[i] == "--mode" && args[i + 1] == "restart")
-	    {
-	      job_kind = "restart";
-	    }
-	}
       /* rollback: put back the copies from before the job also over files changed after it (changed_after_job);
 	 for this request only, never saved with the job's arguments */
       if (action == "rollback" && req_str (request, "overwrite_changed") == "yes")
@@ -3999,7 +3955,7 @@ ha_job (Json::Value &request, Json::Value &response, const string &job_in)
 	  o["uuid"] = lu;
 	  /* row 42: a job that is starting has no job file yet: its job is on the lock line (empty when unknown) */
 	  o["task"] = "ha_task";
-	  o["job"] = w == "starting" ? (lt == "add_nodes" || lt == "restart" ? lt : string ("")) : hj["job"];
+	  o["job"] = w == "starting" ? (lt == "add_nodes" ? lt : string ("")) : hj["job"];
 	  o["status"] = w == "starting" ? string ("starting") : hst;
 	  response["lock_owner"] = o;
 	}
