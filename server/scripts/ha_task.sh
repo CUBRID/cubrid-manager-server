@@ -220,28 +220,41 @@ replace_file() {   # replace_file <path> <tmp> : atomic, keeps the mode of the o
 }
 
 # node conf_edit <file> <tag> <section> <key> <value> [<section> <key> <value> ...]
+# Sections and keys found as conf_get reads them (as the engine does: any case, blanks and CRs around them dropped). Every
+# line of an edited key goes, in every copy of its section, and its new line takes the place of the first one (or ends
+# the first copy of the section, or a new section at the end): the only line of that key, so the value the engine reads.
+# The new file is read back (conf_get) before it takes the old one's place
 node_conf_edit() {
-  local file=$1 tag=$2 edits="" tmp
+  local file=$1 tag=$2 edits="" tmp s k v
   shift 2
   while [ $# -ge 3 ]; do edits+="$1"$'\t'"$2"$'\t'"$3"$'\n'; shift 3; done
   backup_once "$file" "$tag" || { echo "cannot keep a copy of $file"; return 1; }
   tmp="$file.tmp.$tag"
   [ -e "$file" ] || : > "$file"
   EDITS=$edits awk '
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function sec_name(s,  c) { s=substr(s, 2); sub(/\].*/, "", s); s=trim(s); c=substr(s, 1, 1)
+                               if (c == "@" || c == "%") s=c trim(substr(s, 2)); return c == "@" ? s : tolower(s) }
     BEGIN { n=split(ENVIRON["EDITS"], E, "\n"); m=0
-            for (i=1; i<=n; i++) { if (E[i] == "") continue; split(E[i], f, "\t"); m++; sec[m]=f[1]; key[m]=f[2]; val[m]=f[3] } }
-    function flush(s,   i) { for (i=1; i<=m; i++) if (sec[i] == s && !done[i]) { print key[i] "=" val[i]; done[i]=1 } }
-    { line=$0; t=line; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[/ { if (cur != "") flush(cur); cur=t; seen[t]=1; print line; next }
-    t !~ /^#/ && index(t, "=") > 0 {
-      k=substr(t, 1, index(t, "=")-1); gsub(/[ \t]+$/, "", k); hit=0
-      for (i=1; i<=m; i++) if (sec[i] == cur && key[i] == k) { if (!done[i]) { print k "=" val[i]; done[i]=1 }; hit=1 }
+            for (i=1; i<=n; i++) { if (E[i] == "") continue; split(E[i], f, "\t"); m++
+                                   sec[m]=f[1]; sn[m]=sec_name(f[1]); key[m]=f[2]; kn[m]=tolower(f[2]); val[m]=f[3] } }
+    function flush(s,   i) { for (i=1; i<=m; i++) if (sn[i] == s && !done[i]) { print key[i] "=" val[i]; done[i]=1 } }
+    { line=$0; t=trim(line) }
+    t ~ /^\[.*\]$/ { if (have) flush(cur); cur=sec_name(t); have=1; seen[cur]=1; print line; next }
+    have && t !~ /^#/ && index(t, "=") > 1 {
+      k=tolower(trim(substr(t, 1, index(t, "=")-1))); hit=0
+      for (i=1; i<=m; i++) if (sn[i] == cur && kn[i] == k) { if (!done[i]) { print key[i] "=" val[i]; done[i]=1 }; hit=1 }
       if (hit) next
     }
     { print line }
-    END { if (cur != "") flush(cur)
-          for (i=1; i<=m; i++) if (!done[i]) { if (!(sec[i] in seen)) { print ""; print sec[i]; seen[sec[i]]=1 } flush(sec[i]) } }
-  ' "$file" > "$tmp" && replace_file "$file" "$tmp"
+    END { if (have) flush(cur)
+          for (i=1; i<=m; i++) if (!done[i]) { if (!(sn[i] in seen)) { print ""; print sec[i]; seen[sn[i]]=1 } flush(sn[i]) } }
+  ' "$file" > "$tmp" || { rm -f "$tmp"; echo "cannot write $tmp"; return 1; }
+  while IFS=$'\t' read -r s k v; do
+    [ -n "$k" ] || continue
+    [ "$(conf_get "$tmp" "$s" "$k")" = "$v" ] || { rm -f "$tmp"; echo "$file would not read back with $k=$v in $s"; return 1; }
+  done <<< "$edits"
+  replace_file "$file" "$tmp"
 }
 
 # node dbtxt_put <tag> <db> <vol> <hosts> <log> [<lob>] : the databases.txt line of <db>
