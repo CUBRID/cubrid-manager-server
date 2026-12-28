@@ -217,7 +217,7 @@ ha_mode_norm() {
 # [common] while HA stays on; the engine takes the user from getlogin, here the account)
 ha_host_mode() {
   local f="$CUBRID/conf/cubrid_ha.conf" h m="" v
-  h=$(hostname 2>/dev/null) && [ -n "$h" ] || return 0
+  h=$(uname -n 2>/dev/null) && [ -n "$h" ] || return 0
   v=$(conf_get "$f" "[%$h|*]" ha_mode); [ -z "$v" ] || m=$v
   v=$(conf_get "$f" "[%$h|$(id -un)]" ha_mode); [ -z "$v" ] || m=$v
   printf '%s' "$m"
@@ -1756,7 +1756,7 @@ ha_mode_norm() {
 # [common] while HA stays on; the engine takes the user from getlogin, here the account)
 ha_host_mode() {
   local f="$CUBRID/conf/cubrid_ha.conf" h m="" v
-  h=$(hostname 2>/dev/null) && [ -n "$h" ] || return 0
+  h=$(uname -n 2>/dev/null) && [ -n "$h" ] || return 0
   v=$(conf_get "$f" "[%$h|*]" ha_mode); [ -z "$v" ] || m=$v
   v=$(conf_get "$f" "[%$h|$(id -un)]" ha_mode); [ -z "$v" ] || m=$v
   printf '%s' "$m"
@@ -2582,7 +2582,7 @@ st_precheck() {
       [ -z "$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)" ] || { fail precheck_failed "cubrid.conf sets ha_mode in [@$db]; remove it first"; return 1; }
     done
     # once HA is on, an ha_mode in this host's section of cubrid_ha.conf wins over [common], which the job sets
-    [ -z "$(ha_host_mode)" ] || { fail precheck_failed "cubrid_ha.conf sets ha_mode in the section of this host ([%$(hostname)|...]), which wins over [common] once HA is on; the job sets ha_mode in [common] only: move it to [common] or remove it first"; return 1; }
+    [ -z "$(ha_host_mode)" ] || { fail precheck_failed "cubrid_ha.conf sets ha_mode in the section of this host ([%$(uname -n)|...]), which wins over [common] once HA is on; the job sets ha_mode in [common] only: move it to [common] or remove it first"; return 1; }
     NODE_LIST="$HA_GROUP@$L"; REPLICA_LIST=""; SYNC_MODE=sync
     OTHERS_UP=() SINGLES=()
     for x in "${UP_BEFORE[@]}"; do [[ " ${D[*]} " == *" $x "* ]] || OTHERS_UP+=("$x"); done
