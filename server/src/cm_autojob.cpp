@@ -1196,8 +1196,22 @@ aj_execquery_get_exec_time (autoexecquery_node *c,
   switch (c->period)
     {
     case AEQT_ONE:
-      sscanf (d->detail, "%d/%d/%d", & (exec_tm->tm_year), & (exec_tm->tm_mon),
-	      & (exec_tm->tm_mday));
+      if (sscanf (d->detail, "%d/%d/%d", & (exec_tm->tm_year), & (exec_tm->tm_mon),
+		  & (exec_tm->tm_mday)) != 3
+	  || !is_valid_calendar_date (exec_tm->tm_year, exec_tm->tm_mon, exec_tm->tm_mday))
+	{
+	  /*
+	   * mktime () would move a date that does not exist (2027/02/29) to
+	   * another day and the query would run then: an entry written
+	   * before setautoexecquery checked it, or edited by hand
+	   */
+	  if (c->log_cnt++ < MAX_LOG_LINE)
+	    {
+	      LOG_ERROR ("invalid date (aj_execquery_get_exec_time DB = %s): QID (%s) #%d, detail1 = %s",
+			 c->dbname, c->query_id, c->line_num, d->detail);
+	    }
+	  return 0;
+	}
       exec_tm->tm_year -= 1900;    /* year : since 1900 */
       exec_tm->tm_mon -= 1;    /* month : zero based month */
       break;

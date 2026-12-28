@@ -2124,7 +2124,7 @@ is_autoexecquery_period (const string &period)
  *   period (in): ONE, DAY, WEEK or MONTH, already checked
  *   token (in): one date, without a comma
  *
- *   ONE: YYYY/MM/DD. DAY: EVERYDAY. WEEK: SUN, MON, TUE, WED, THU, FRI or
+ *   ONE: YYYY/MM/DD of a date that exists. DAY: EVERYDAY. WEEK: SUN, MON, TUE, WED, THU, FRI or
  *   SAT. MONTH: a day of the month, 1 to 31.
  */
 static bool
@@ -2134,15 +2134,18 @@ is_autoexecquery_date_token (const string &period, const string &token)
 
   if (period == "ONE")
     {
-      int year, month, day, matched_len = 0;
+      int year, month, day;
 
-      if (token.find_first_not_of ("0123456789/") != string::npos
-	  || sscanf (token.c_str (), "%d/%d/%d%n", &year, &month, &day, &matched_len) != 3
-	  || (size_t) matched_len != token.length ())
+      /* YYYY/MM/DD exactly, as the documents say */
+      if (token.length () != 10 || token[4] != '/' || token[7] != '/'
+	  || token.find_first_not_of ("0123456789", 0) != 4
+	  || token.find_first_not_of ("0123456789", 5) != 7
+	  || token.find_first_not_of ("0123456789", 8) != string::npos
+	  || sscanf (token.c_str (), "%d/%d/%d", &year, &month, &day) != 3)
 	{
 	  return false;
 	}
-      return year >= 1900 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+      return is_valid_calendar_date (year, month, day);
     }
   if (period == "DAY")
     {

@@ -31,7 +31,7 @@ The task fails, and autoexecquery.conf is not changed, when a value of the reque
 * period: one of ONE, DAY, WEEK and MONTH.
 * detail and query_string: not empty, and without a control character other than a tab.
 * the date field of detail (the word before the time): one or more dates of period, separated by
-  commas without a space: YYYY/MM/DD for ONE, EVERYDAY for DAY, SUN to SAT for WEEK and 1 to 31
+  commas without a space: YYYY/MM/DD of a date that exists (not 2027/02/29) for ONE, EVERYDAY for DAY, SUN to SAT for WEEK and 1 to 31
   for MONTH.
 * the line of a query must be shorter than 4352 bytes (MAX_JOB_CONFIG_FILE_LINE_LENGTH), with
   query_string of at most 4095 bytes.
