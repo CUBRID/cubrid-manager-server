@@ -204,6 +204,16 @@ conf_pairs() {
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
 }
 
+# ha_mode as the engine takes it (sysprm_load_and_init_internal): cubrid.conf's ([@<db>] first, when a database is
+# given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode, if it has one, wins
+ha_mode_of() {
+  local m="" h
+  [ -n "${1:-}" ] && m=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$1]" ha_mode)
+  [ -n "$m" ] || m=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${m,,} in on|yes|replica) h=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$h" ] || m=$h ;; esac
+  printf '%s' "$m"
+}
+
 # keep path.bak.<tag> (or an empty path.new.<tag> marker when there was no file), then write the new content.
 # The undo looks at which of the two exists.
 backup_once() {
@@ -434,8 +444,9 @@ node_info() {
   rel=$("$CUBRID/bin/cubrid_rel" 2>/dev/null </dev/null | grep -m1 CUBRID)
   echo "REL=$rel"
   echo "VERSION=$(printf '%s' "$rel" | sed -n 's/.*(\([0-9][0-9.]*\)[-)].*/\1/p')"
-  echo "HA_MODE=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)"
+  echo "HA_MODE=$(ha_mode_of)"
   local f="$CUBRID/conf/cubrid_ha.conf"
+  echo "HA_CONF_MODE=$(conf_get "$f" "[common]" ha_mode)"
   echo "HA_NODE_LIST=$(conf_get "$f" "[common]" ha_node_list)"
   echo "HA_REPLICA_LIST=$(conf_get "$f" "[common]" ha_replica_list)"
   echo "HA_DB_LIST=$(conf_get "$f" "[common]" ha_db_list)"
@@ -1231,12 +1242,11 @@ node_job_state() {
 # folder: "ROW <path> <path of the row>", "NOROW <path>" ("Can't generate the applied info ..."), or "UNKNOWN <path> <first line>".
 # "NOHA <path>": ha_mode is not on for <db> here (a single server becoming the master): no applylogdb keeps a position
 # then, and applyinfo -a refuses such a server ("not configured for HA"), so it is not asked. Judged by this node's
-# cubrid.conf, which applyinfo itself reads for that refusal, not by the message (written in the server's language)
+# settings as applyinfo itself reads them for that refusal (ha_mode_of), not by the message (written in the server's language)
 node_apply_rows() {
   local db=$1 p q out c st cs hm
   shift
-  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)
-  [ -n "$hm" ] || hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  hm=$(ha_mode_of "$db")
   case ${hm,,} in
     ""|off|no) for p in "$@"; do echo "NOHA $p"; done; return 0 ;;
   esac
@@ -1707,6 +1717,16 @@ conf_pairs() {
                   else { sub(/[;#].*/, "", v); v=trim(v); if (v == "\"\"" || v == "\047\047") v="" }
                   if (!(k in seen)) order[++n]=k; seen[k]=trim(v) }
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
+}
+
+# ha_mode as the engine takes it (sysprm_load_and_init_internal): cubrid.conf's ([@<db>] first, when a database is
+# given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode, if it has one, wins
+ha_mode_of() {
+  local m="" h
+  [ -n "${1:-}" ] && m=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$1]" ha_mode)
+  [ -n "$m" ] || m=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  case ${m,,} in on|yes|replica) h=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$h" ] || m=$h ;; esac
+  printf '%s' "$m"
 }
 
 
@@ -2396,7 +2416,7 @@ parse_inputs() {
   # master: --ha-port-id, else the setting, else 59901
   local hpc hm
   hpc=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_port_id)
-  hm=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
+  hm=$(ha_mode_of)
   case ${hm,,} in on|yes|replica) HA_PORT_ID=${hpc:-59901} ;; esac
   HA_PORT_ID=${HA_PORT_ID:-${hpc:-59901}}
   valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id (or ha_port_id of cubrid_ha.conf)"; return 1; }
@@ -3519,16 +3539,19 @@ st_convert_config() {
   mapfile -t -O ${#args[@]} args < <(service_args "$L")
   on_node "$L" 60 0 conf_edit "$CUBRID/conf/cubrid.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "cubrid.conf: $OUT"; return 1; }
   undo_add "$no" "$L" undo_file "$CUBRID/conf/cubrid_ha.conf" "$TAG.$no"
-  on_node "$L" 60 0 conf_edit "$CUBRID/conf/cubrid_ha.conf" "$TAG.$no" "[common]" ha_port_id "$HA_PORT_ID" \
-    "[common]" ha_node_list "$NODE_LIST" "[common]" ha_db_list "$(join_by , "${D[@]}")" "[common]" ha_copy_sync_mode sync \
-    || { fail config_edit_failed "cubrid_ha.conf: $OUT"; return 1; }
+  args=("[common]" ha_port_id "$HA_PORT_ID" "[common]" ha_node_list "$NODE_LIST" "[common]" ha_db_list "$(join_by , "${D[@]}")"
+        "[common]" ha_copy_sync_mode sync)
+  # an ha_mode in cubrid_ha.conf wins over cubrid.conf's once HA is on (ha_mode_of): set there too
+  [ -n "$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode)" ] && args+=("[common]" ha_mode on)
+  on_node "$L" 60 0 conf_edit "$CUBRID/conf/cubrid_ha.conf" "$TAG.$no" "${args[@]}" || { fail config_edit_failed "cubrid_ha.conf: $OUT"; return 1; }
   undo_add "$no" "$L" undo_file "$CUBRID_DATABASES/databases.txt" "$TAG.$no"
   local db
   for db in "${D[@]}"; do
     on_node "$L" 60 0 dbtxt_put "$TAG.$no" "$db" "${DB_VOL[$db]}" "$L" "${DB_LOG[$db]}" "${DB_LOB[$db]}" || { fail config_edit_failed "databases.txt: $OUT"; return 1; }
     DB_HOSTS[$db]=$L
   done
-  [ "$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)" = on ] || { fail config_edit_failed "cubrid.conf did not read back with ha_mode=on"; return 1; }
+  # as the engine will take it: cubrid.conf, then cubrid_ha.conf
+  [ "$(ha_mode_of)" = on ] || { fail config_edit_failed "cubrid.conf and cubrid_ha.conf did not read back with ha_mode=on (as the engine reads them: $(ha_mode_of))"; return 1; }
   # the names last (cub_master restarts in S6 and reads them)
   hosts_step "$no" "$L" - 0 0 || return 1
 }
@@ -3594,10 +3617,15 @@ st_new_config() {   # <no> <host> <role>
   # the HA settings of this server (ha_port_id, ha_apply_max_mem_size, ...) with the final lists, in the same order
   args=()
   while IFS=$'\t' read -r k v; do
-    case $k in ha_node_list|ha_replica_list|ha_db_list|ha_copy_sync_mode|ha_copy_log_base|"") continue ;; esac
+    # ha_mode is the node's own (its role); in cubrid_ha.conf it would win over cubrid.conf's (ha_mode_of)
+    case $k in ha_node_list|ha_replica_list|ha_db_list|ha_copy_sync_mode|ha_copy_log_base|ha_mode|"") continue ;; esac
     args+=("[common]" "$k" "$v")
   done < <(conf_pairs "$CUBRID/conf/cubrid_ha.conf" "[common]")
   args+=("[common]" ha_node_list "$(final_node_list)" "[common]" ha_db_list "$(join_by , "${D[@]}")")
+  # the node's own cubrid_ha.conf has an ha_mode: it gets the role's too
+  if [ -n "$(kv "${NODE_INFO[$h]}" HA_CONF_MODE)" ]; then
+    if [ "$role" = slave ]; then args+=("[common]" ha_mode on); else args+=("[common]" ha_mode replica); fi
+  fi
   [ -n "$(final_replica_list)" ] && args+=("[common]" ha_replica_list "$(final_replica_list)")
   [ -n "$(final_sync)" ] && args+=("[common]" ha_copy_sync_mode "$(final_sync)")
   [ "${N_HOME[$h]}" != "$cubdb" ] && args+=("[common]" ha_copy_log_base "${N_HOME[$h]}")
