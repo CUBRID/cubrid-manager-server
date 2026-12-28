@@ -67,6 +67,9 @@ using namespace std;
 
 #define MIN_PASSWD_LENGTH 4
 
+/* execautostart: the result of a broker that the user may not start */
+#define AUTO_START_BROKER_NO_AUTH "skipped: starting a broker requires the BRK authority"
+
 
 static T_EXTEND_TASK_INFO ext_task_info[] =
 {
@@ -895,6 +898,32 @@ int ext_exec_brokers_auto_start (const Json::Value &autobrokers,  Json::Value &r
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
+/*
+ * report_skipped_brokers_auto_start () - write to the response and autojobs.log
+ *   that the brokers of auto_start were not started, because the user has no
+ *   AU_BRK. Nothing is written when no broker is registered.
+ */
+static void
+report_skipped_brokers_auto_start (const Json::Value &autobrokers, Json::Value &response)
+{
+  if (!autobrokers.isArray ())
+    {
+      return;
+    }
+
+  for (unsigned int i = 0; i < autobrokers.size (); i++)
+    {
+      if (!autobrokers[i].isString ())
+	{
+	  continue;
+	}
+
+      const string bname = autobrokers[i].asString ();
+      ext_autojobs_log ("brokers", bname.c_str (), AUTO_START_BROKER_NO_AUTH);
+      response[EXT_JOBS_AUTO_START]["brokers"][bname] = AUTO_START_BROKER_NO_AUTH;
+    }
+}
+
 string format_time (string str_time)
 {
   string::iterator itor;
@@ -1558,7 +1587,15 @@ int ext_exec_auto_start (Json::Value &request, Json::Value &response)
       return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
     }
 
-  ext_exec_brokers_auto_start (autojobs["brokers"], response);
+  /* the task needs DBC or DBO, but only a user with BRK may start a broker */
+  if (dbmt_user_has_auth (request["_ID"].asString ().c_str (), AU_BRK))
+    {
+      ext_exec_brokers_auto_start (autojobs["brokers"], response);
+    }
+  else
+    {
+      report_skipped_brokers_auto_start (autojobs["brokers"], response);
+    }
   ext_exec_dbs_auto_start (autojobs["databases"], response);
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);

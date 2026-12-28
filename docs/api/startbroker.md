@@ -2,7 +2,7 @@
 
 The startbroker interface starts all brokers of databases.
 
-Permissions required to run this task: one of DBC, DBO, BRK
+Permissions required to run this task: BRK
 
 ## Request JSON Syntax
 
