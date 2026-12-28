@@ -258,6 +258,17 @@ cmd_deluser (int argc, const char *in_argv[])
       }
   }
 
+  /*
+   * as tsDeleteDBMTUser (): a new user of the same id must not reuse the
+   * stored passwords. After the block of cmdb.pass, so that the two locks
+   * are not held at once
+   */
+  if (auto_conf_execquery_delete_by_owner (dbmt_user_name) != AUTO_CONF_DELETE_OK)
+    {
+      fprintf (stderr, "WARNING: CMS user '%s' was deleted, but deleting its auto execution queries "
+	       "from autoexecquery.conf failed; delete them by hand, or they keep running\n", dbmt_user_name);
+    }
+
   retval = E_SUCCESS;
   goto clean_return;
 

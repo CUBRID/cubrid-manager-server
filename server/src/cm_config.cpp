@@ -993,13 +993,14 @@ enum AUTOEXECQUERY_CONF_FIELD
  *   be read to the end or the temp file cannot be written, the conf file is
  *   left as it is.
  *
- *   return: 0 on success, -1 on failure
+ *   return: AUTO_CONF_DELETE_OK, also when there is no autoexecquery.conf,
+ *           or AUTO_CONF_DELETE_FAILED
  *   field_no (in): AUTOEXECQUERY_CONF_FIELD_DB_UID or AUTOEXECQUERY_CONF_FIELD_OWNER
  *   target (in): the value of the entries to delete
  *   caller (in): the name of the caller, for the log
  *   task_code (in): the task code for the temp file name
  */
-static int
+static T_AUTO_CONF_DELETE_RESULT
 delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD field_no, const char *target, const char *caller,
 				   int task_code)
 {
@@ -1020,25 +1021,33 @@ delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD field_no, const char
       scan_format = "%*s %*s %*s %*s %63s";
       break;
     default:
-      return -1;
+      return AUTO_CONF_DELETE_FAILED;
     }
 
   file_resource_guard guard (*cm_auto_conf_mutex (), FID_LOCK_AUTO_CONF);
   if (!guard.ok ())
     {
-      return -1;
+      LOG_ERROR ("%s (): failed to lock autoexecquery.conf", caller);
+      return AUTO_CONF_DELETE_FAILED;
     }
 
   conf_get_dbmt_file (FID_AUTO_EXECQUERY_CONF, conf_file_path);
   if ((conf_file = fopen (conf_file_path, "r")) == NULL)
     {
-      return -1;
+      if (errno == ENOENT)
+	{
+	  /* no autoexecquery.conf: no entry to delete */
+	  return AUTO_CONF_DELETE_OK;
+	}
+      LOG_ERROR ("%s (): failed to open '%s'", caller, conf_file_path);
+      return AUTO_CONF_DELETE_FAILED;
     }
   gen_tempfile_path (tmpfile_path, sco.dbmt_tmp_dir, "DBMT_task_ac_del_user", task_code, PATH_MAX);
   if ((tmpfile = fopen (tmpfile_path, "w")) == NULL)
     {
       fclose (conf_file);
-      return -1;
+      LOG_ERROR ("%s (): failed to open the temp file '%s'", caller, tmpfile_path);
+      return AUTO_CONF_DELETE_FAILED;
     }
 
   strbuf = NULL;
@@ -1086,25 +1095,27 @@ delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD field_no, const char
 		 "rewriting '%s'; leaving '%s' untouched",
 		 caller, tmpfile_path, conf_file_path, conf_file_path);
       unlink (tmpfile_path);
-      return -1;
+      return AUTO_CONF_DELETE_FAILED;
     }
 
   if (move_file (tmpfile_path, conf_file_path) < 0)
     {
-      return -1;
+      LOG_ERROR ("%s (): failed to move '%s' to '%s'", caller, tmpfile_path, conf_file_path);
+      return AUTO_CONF_DELETE_FAILED;
     }
 
-  return 0;
+  return AUTO_CONF_DELETE_OK;
 }
 
 /*
  * auto_conf_execquery_delete_by_dbuser () - delete the auto execution
  *   queries run as a DB user, after deleteuser drops the user
  *
- *   return: 0 on success, -1 on failure
+ *   return: AUTO_CONF_DELETE_OK, also when there is no autoexecquery.conf,
+ *           or AUTO_CONF_DELETE_FAILED
  *   target_db_uid (in): the DB user name
  */
-int
+T_AUTO_CONF_DELETE_RESULT
 auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
 {
   return delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD_DB_UID, target_db_uid,
@@ -1120,10 +1131,11 @@ auto_conf_execquery_delete_by_dbuser (const char *target_db_uid)
  *   run its own query with the password of the deleted one. It would also
  *   keep running, and no other user can see it with getautoexecquery.
  *
- *   return: 0 on success, -1 on failure
+ *   return: AUTO_CONF_DELETE_OK, also when there is no autoexecquery.conf,
+ *           or AUTO_CONF_DELETE_FAILED
  *   owner (in): the CMS user id
  */
-int
+T_AUTO_CONF_DELETE_RESULT
 auto_conf_execquery_delete_by_owner (const char *owner)
 {
   return delete_execquery_entries_by_field (AUTOEXECQUERY_CONF_FIELD_OWNER, owner,

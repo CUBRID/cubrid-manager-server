@@ -2492,6 +2492,7 @@ tsDeleteDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
   char *dbmt_id;
   int i, retval, usr_index;
   char file[PATH_MAX];
+  T_AUTO_CONF_DELETE_RESULT delete_result;
 
   if ((dbmt_id = nv_get_val (req, "targetid")) == NULL)
     {
@@ -2546,7 +2547,7 @@ tsDeleteDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
    * After the sessions, so that no request of the user writes its entries
    * again. A new user of the same id must not reuse their stored passwords.
    */
-  auto_conf_execquery_delete_by_owner (dbmt_id);
+  delete_result = auto_conf_execquery_delete_by_owner (dbmt_id);
 
   /* add dblist */
   retval = ut_get_dblist (res, 0);
@@ -2557,6 +2558,17 @@ tsDeleteDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
 
   _tsAppendDBMTUserList (res, &dbmt_user, _dbmt_error);
   dbmt_user_free (&dbmt_user);
+
+  if (delete_result != AUTO_CONF_DELETE_OK)
+    {
+      /* the user itself is deleted: warn, as ts_update_user () does */
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"WARNING: CMS user '%s' was deleted, but deleting its auto execution queries "
+		"from autoexecquery.conf failed (lock timeout or file I/O error); "
+		"delete them by hand, or they keep running", dbmt_id);
+      nv_update_val (res, "note", _dbmt_error);
+      ut_error_log (req, _dbmt_error);
+    }
 
   return ERR_NO_ERROR;
 }
