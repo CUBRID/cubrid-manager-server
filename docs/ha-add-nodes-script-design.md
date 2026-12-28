@@ -161,6 +161,7 @@
 
 - `ha_group`·`ha_port_id`는 요청 키로 받음. `ha_group`은 화면에서 숨겨도 기본값이 쓰임. CMS는 요청에 `ha_port_id`가 있을 때만 `--ha-port-id`를 스크립트에 넘김. HA에서 시작하는 케이스는 그룹 이름을 M의 값으로, `ha_port_id`를 L의 cubrid_ha.conf 값으로 씀.
 - 이미 HA인지는 L의 cubrid.conf `[common]` `ha_mode`(`on`·`yes`·`replica`)로 봄. 두 설정 값은 엔진처럼 읽음(`;`·`#` 뒤 주석과 따옴표를 떼고, 섹션·키는 대소문자를 가리지 않음).
+- 설정 파일을 고칠 때(`conf_edit`)도 같은 규칙으로 섹션과 키를 찾음. 같은 섹션이 여러 번 나와도 고치는 키의 줄은 하나만 남기고(대소문자가 다른 옛 줄도 지움) 새 값을 씀. 고친 내용을 다시 읽어 확인한 뒤에야 원래 파일을 바꿈.
 
 - 노드 원소의 키는 `host`, `ssh_port`, `os_user`, `os_password`, `hostkey_sha256`이고, `new_nodes` 원소에만 `role`(`slave`/`replica`)이 더 있음. 본문의 "포트·계정·지문"은 이 키들을 줄여 부른 것임.
 - `existing_nodes` = L 설정의 `ha_node_list`에서 L(과 새 노드)을 뺀 노드 + `ha_replica_list`에서 L을 뺀 노드. 케이스 3·4는 M이 L이라 빠지고, 케이스 5·6은 M이 들어감(M이 원격이므로).
