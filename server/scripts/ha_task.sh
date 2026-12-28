@@ -6194,6 +6194,22 @@ jd_check_fail() {
   FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so $1 could not be done${FAIL_MSG:+: $FAIL_MSG}"
   FAIL_CODE=job_dir_no_room
 }
+# jd_after_checks: the checks went well but the job folder cannot be written now (U15: their answers came while there
+# was room, or went to $TMPDIR): nothing was changed yet, so job_dir_no_room on the last check, not state_write_failed at
+# the first change (T-0022)
+jd_after_checks() {
+  local k lc=-1
+  for k in "${!S_ID[@]}"; do case ${S_ID[$k]} in precheck|node_check|preflight) lc=$k ;; esac; done
+  [ "$lc" -ge 0 ] && { [ "$JD_LOST" = 1 ] || jd_full; } || return 0
+  FAIL_CODE=job_dir_no_room
+  FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so the job cannot go on after the checks (nothing was changed)"
+  step_set "$lc" failed "$FAIL_MSG"
+  # no call failed: the failure names no command (not the last check's call, which went well)
+  LAST_ACTION="" LAST_ARGS="" OUT=""
+  fill_fail "$lc"
+  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE")
+  finish fail
+}
 # plan and run share the checks
 S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
 steps_write
@@ -6238,6 +6254,7 @@ for i in "${!S_ID[@]}"; do
     finish fail
   fi
 done
+jd_after_checks
 if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
   ENV_FAIL_MSG=$(env_mismatch_msg)
   for r in "${ENV_MISMATCH[@]}"; do
@@ -6349,6 +6366,8 @@ fi   # add mode
 # late_steps_only <index>: from that step on only tidying is left (cleanup)
 late_steps_only() { local k; for (( k=$1; k<${#S_ID[@]}; k++ )); do case ${S_ID[$k]} in cleanup) ;; *) return 1 ;; esac; done; return 0; }
 failed_at=-1
+# before the first change: a job folder that filled since the checks refuses the job (nothing was changed yet)
+[ "$ACTION" = run ] && jd_after_checks
 for i in "${!S_ID[@]}"; do
   case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
   # also after a step that went well: removed temporary files may have let small state writes through
