@@ -741,10 +741,22 @@ set_query_period_details (query_period_details **details, char *conf_item)
   query_period_details *head = NULL;
   char *saveptr;
 
+  /*
+   * the node is malloc ()ed, so *details holds garbage until set here. A date field
+   * of no token (e.g. ",") must leave it NULL, not a pointer
+   * aj_execquery_handler () would follow
+   */
+  *details = NULL;
+
   token = STRTOK (conf_item, delim, &saveptr);
   while (token != NULL)
     {
-      *details = (query_period_details *) malloc (sizeof (query_period_details));
+      query_period_details *d = (query_period_details *) malloc (sizeof (query_period_details));
+      if (d == NULL)
+	{
+	  break;
+	}
+      *details = d;
       strncpy ((*details)->detail, token, DETAIL_LEN - 1);
       (*details)->detail[DETAIL_LEN - 1] = '\0';
       (*details)->next = head;
@@ -1102,6 +1114,11 @@ aj_load_execquery_conf (ajob *p_aj)
 
       //Tools-822, use a link list to store period_details.
       set_query_period_details (& (c->detail1), conf_item[6]);
+      if (c->detail1 == NULL)
+	{
+	  LOG_WARN ("autoexecquery.conf line %d (DB = %.64s, QID = %.64s): no date in detail, the query is not run",
+		    line_num, conf_item[0], conf_item[1]);
+	}
 
       snprintf (c->detail2, sizeof (c->detail2) - 1, "%s", conf_item[7]);
       snprintf (c->query_string, sizeof (c->query_string), "%s",
