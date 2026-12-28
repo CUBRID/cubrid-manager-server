@@ -3935,6 +3935,13 @@ ha_job (Json::Value &request, Json::Value &response)
     {
       /* the watcher could not be started, or it ended before the script wrote a state: nothing runs */
       undo_start ();
+      /* a cleanup writes its first state only once it holds the lock: another job took it first */
+      string lc;
+      read_file (jobs_root () + "/lock", &lc);
+      if (spawned && action == "cleanup" && lock_in_use (lc, &why))
+	{
+	  return refuse_busy (why);
+	}
       return fail_resp (response, spawned ? "the script ended before it wrote its first state"
 			: string ("cannot start ") + script_path () + (exec_error != 0 ? string (": ") + strerror (exec_error) : string ("")));
     }
