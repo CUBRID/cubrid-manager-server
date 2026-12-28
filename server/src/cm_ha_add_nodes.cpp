@@ -3166,10 +3166,11 @@ ext_ha_task (Json::Value &request, Json::Value &response)
 
 /*
  * The general HA and database tasks (ha_start, ha_stop, startdb, saving cubrid.conf, ...) ask this before they run.
- * Refused while (a) this host's job lock is held (the same test the jobs use; a job that runs here, or stopped holding
- * the lock), or (b) this node's HA group lock has a line: a job of the group, run from this or another host. A node
- * cannot ask another host for its job's state, so a line an ended job left behind refuses too; ignore_uuid (the
- * caller asked that job's host and it holds nothing) passes that one line only, never (a).
+ * Refused while (a) this host's job lock is held (the same test the jobs use: a job that runs here, or was killed
+ * without finishing), or (b) this node's HA group lock has a line: a job of the group, run from this or another host.
+ * A node cannot ask another host for its job's state, so a line an ended job could not remove (it could not reach this
+ * node at its end) refuses too; ignore_uuid (the caller asked that job's host and it holds nothing) passes that one
+ * line only, never (a).
  */
 bool
 ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
@@ -3215,16 +3216,17 @@ ha_job_lock_refuses (const string &ignore_uuid, ha_job_lock_info *info)
 string
 ha_job_lock_note (const ha_job_lock_info &info)
 {
-  string n = "refused: an HA job holds the HA group lock: " + info.why + ". Wait until that job ends, or roll it back if "
-	     "it stopped without finishing. ";
+  string n = "refused: an HA job holds the HA group lock: " + info.why + ". Wait until that job ends (every end of a "
+	     "job lets its locks go), or roll it back if it was killed without finishing (interrupted). ";
   if (info.local)
     {
-      return n + "If the job cannot be rolled back, remove its lock first with force_unlock (ha_task "
+      return n + "If such a job cannot be rolled back, remove its lock with force_unlock (ha_task "
 	     "action=force_unlock uuid=" + info.owner + " confirm=yes on this host, or Force unlock in the web manager); "
 	     "then start HA and try again.";
     }
-  return n + "If that job has ended and only its line is left on this node, remove the line with force_unlock of that "
-	 "job on this node (ha_task action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
+  return n + "If that job has ended and its line is still on this node (it could not reach this node at its end), "
+	 "roll that job back on " + info.host + " (its rollback removes the line), or remove the line with force_unlock of "
+	 "that job on this node (ha_task action=force_unlock uuid=" + info.owner + " confirm=yes, or Force unlock in the "
 	 "web manager), or empty $CUBRID/tmp/ha_add_nodes/group_lock here after making sure that job no longer runs; "
 	 "then try again.";
 }
@@ -3255,7 +3257,8 @@ clear_lock_line (const string &path, const string &uuid)
 
 /*
  * action=force_unlock (both tasks; uuid, confirm=yes): the way out when a job killed without finishing keeps its
- * locks and its rollback cannot finish. It comes before HA is started by hand: while the lock is held the general HA tasks are refused
+ * locks and cannot be rolled back, or an ended job's HA group lock line is left on a node it could not reach. It
+ * comes before HA is started by hand: while the lock is held the general HA tasks are refused
  * (ha_job_lock_refuses ()). Refused while the job's script runs. This host's lock line
  * of the job and its HA group lock line here are removed, and the job is marked force_unlocked (it holds nothing any
  * more; nothing of it is undone). No node is logged in to, so it works with a node down: the job's group lock lines
