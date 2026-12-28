@@ -555,7 +555,8 @@ helper_procs = []
 #                                  file with it. The file must hold the same
 #                                  lines after the response; otherwise it is
 #                                  put back and the case fails. Only for sets
-#                                  that run on the CMS host
+#                                  that run on the CMS host; --dump refuses a
+#                                  case that has it
 #
 # Besides "success" and "failure", the verdict can be
 #   denied   refused by the authority check (the note below)
@@ -1419,9 +1420,17 @@ def dump_one(name, token):
 
     Used to capture actual response values, e.g. to verify or update the API
     documentation. The stale token in the case file is replaced with `token`.
+
+    A case with "test_confdata_file" is refused before anything is sent: only
+    do_one_job() fills confdata in and puts the file back, and without confdata
+    broker_setparam empties cubrid_broker.conf.
     """
     request = load_task(case_path(name))
     reqs = request if isinstance(request, list) else [request]
+    if any("test_confdata_file" in req for req in reqs):
+        print("\033[31m%s: a case with \"test_confdata_file\" cannot be "
+              "dumped, it would overwrite the conf file.\033[0m" % name)
+        sys.exit(1)
     for req in reqs:
         req["token"] = token
         response = exec_task(cmsip, port, url, json.dumps(req))
