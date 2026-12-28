@@ -1969,7 +1969,6 @@ run_bg() {   # run_bg <limit seconds> <interruptible 0|1> <command...> ; sets OU
   return $RC
 }
 
-ssh_node() { ssh -F "$SSH_CONFIG" -T "$@"; }
 # ssh60 <host> <remote command>: timeout 60 ssh with the output through a file, printed after it ends. A command that
 # goes through the shared connection (ControlMaster) hands it its stdout: a $(...) on ssh itself waits until the shared
 # connection dies (about 3 minutes on a node that went silent), not the 60 s (AUDITOR 8-1). stdin is the caller's
@@ -4491,7 +4490,6 @@ group_start() {
 }
 
 lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
-tsplit() { local l=$1; TF=(); while :; do TF+=("${l%%$'\t'*}"); [[ $l == *$'\t'* ]] || break; l=${l#*$'\t'}; done; }
 
 # ------------------------------------------------ F: verify, cleanup
 
@@ -5902,6 +5900,8 @@ if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
     case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|rb_down_at|master_start_at|auto_rollback|auto_rollback_result|auto_rollback_note|undone|old_records|old_records_tables|old_records_result|run_warnings) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
+  # a cleanup that cannot take the lock puts the job back as it was
+  [ "$ACTION" = cleanup ] && JOB_BEFORE=$(cat "$JOB_DIR/job" 2>/dev/null)
   # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
   # (and the command a killed job had in flight: every call on a node rewrites that file)
   if [ "$ACTION" = rollback ]; then
@@ -5924,6 +5924,12 @@ log "$PROG $ACTION (job $UUID)"
 if ! lock_edit lock_take_fn; then
   JOB[error]=busy; JOB[message]="another job runs on this server: $LOCKED"; JOB[error_action]=$(action_for busy)
   [ "$ACTION" = rollback ] && finish fail
+  if [ "$ACTION" = cleanup ] && [ -n "${JOB_BEFORE:-}" ]; then
+    log "the cleanup did not start: ${JOB[message]}"
+    printf '%s\n' "$JOB_BEFORE" > "$JOB_DIR/job.tmp.cleanup" && mv -f "$JOB_DIR/job.tmp.cleanup" "$JOB_DIR/job"
+    rm -f "$RESERVE"
+    exit 1
+  fi
   job_write
   JOB[status]=fail; JOB[phase]=done; job_write
   rm -f "$RESERVE"

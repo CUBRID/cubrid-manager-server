@@ -1375,12 +1375,6 @@ namespace
   }
 
   /* what the user can do about an error, one line */
-  /* the end of a job whose script is gone while its file still says running: the end it had decided (ending, written
-   * before it let go of the lock; it died before writing its status), else interrupted */
-  string ended_as (std::map<string, string> &job)
-  {
-    return job["ending"].empty () ? string ("interrupted") : job["ending"];
-  }
 
 
   /* the temporary file a status or job list request writes the job file through: its own per process and thread, so
@@ -1503,7 +1497,7 @@ namespace
   }
 
   /* a job whose script and watcher are gone without finishing: the job file is marked interrupted (where it stopped,
-   * what to do), as the watcher does when only the script died. status and the job list both show it so */
+   * what to do), as the watcher does when only the script died. status shows it so */
   void mark_interrupted (const string &dir, std::map<string, string> &job)
   {
     string at = interrupted_at (dir, job);	/* before phase is set to done */
