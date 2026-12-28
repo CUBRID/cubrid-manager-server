@@ -86,6 +86,9 @@ setautoexecquery_space_id,failure
 setautoexecquery_hash_db,failure
 setautoexecquery_long_user,failure
 setautoexecquery_bad_period,failure
+setautoexecquery_comma_date,failure
+setautoexecquery_week_bad_date,failure
+setautoexecquery_month_bad_date,failure
 setautoexecquery_not_string,failure
 setautoexecquery_plan_not_object,failure
 setautoexecquery_planlist_not_object,failure
