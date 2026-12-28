@@ -5502,6 +5502,7 @@ rollback_all() {
     # an undo that calls fail() (group_start) does not replace the job's own failure
     local fc=$FAIL_CODE fm=$FAIL_MSG ud
     FAIL_MSG="" CANCEL_ACTED=0
+    rb_begin
     if undo_one "$h" "$kind" "${a[@]}"; then
       FAIL_CODE=$fc FAIL_MSG=$fm RB_DONE_N=$(( RB_DONE_N + 1 ))
       printf 'D\t%s\n' "$n" >> "$UNDO"
@@ -6105,6 +6106,27 @@ rb_not_started() {
   exit 0
 }
 
+# blocked_action <node> <command> <reason> [again]: what to do when a command may still run on a node
+# (rollback_blocked); "again" only when something of the job was undone already (undone partly)
+blocked_action() {
+  local ag=${4:+ again}
+  case $3 in
+    connection_gone) echo "The connection to $1 is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
+    still_running) echo "A command still runs on $1 ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag; other HA jobs stay locked until then" ;;
+    check_failed) echo "Whether a command still runs on $1 could not be checked ($2): look on that node (ps -ef), then roll this job back$ag; other HA jobs stay locked until then" ;;
+    *) echo "No answer from $1: a command may still run there ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag; other HA jobs stay locked until then" ;;
+  esac
+}
+
+# rb_ever_undone: something of the job was undone (by this rollback, or an earlier one: its done lines in the undo log)
+rb_ever_undone() { [ "${RB_DONE_N:-0}" != 0 ] || grep -q "^D"$'\t' "$UNDO" 2>/dev/null; }
+
+# rb_begin: before the first undo a rollback sends; until then a failure leaves the job as it was (rb_not_started)
+rb_begin() {
+  [ "$ACTION" = rollback ] && [ "${RB_BEGUN:-0}" = 0 ] || return 0
+  RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/steps.before_rollback"
+}
+
 finish() {   # finish <status>
   rm -f "$RESERVE"   # its room is for the end's state
   # a rollback that undid nothing leaves the job as it was
@@ -6130,18 +6152,14 @@ finish() {   # finish <status>
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
     local bn=${RB_BLOCK_NODE:-${LAST_ACTION%% *}} bc=${RB_BLOCK_CMD:-$(last_cmd)}
     JOB[blocked_node]=$bn JOB[blocked_command]=$(one_line "$bc" | cut -c1-200) JOB[blocked_reason]=${RB_BLOCK_REASON:-no_answer}
-    case ${JOB[blocked_reason]} in
-      connection_gone) JOB[error_action]="The connection to $bn is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
-      still_running) JOB[error_action]="A command still runs on $bn (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
-      check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
-      *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
-    esac
+    local ag=again; [ "${JOB[undone]:-}" = no ] && ag=""
+    JOB[error_action]=$(blocked_action "$bn" "${JOB[blocked_command]}" "${JOB[blocked_reason]}" "$ag")
     # the job folder full as well: both said (with a gone connection the rollback needs the passwords again)
     if [ "${RB_JD_FULL:-0}" = 1 ]; then
       if [ "${JOB[blocked_reason]}" = connection_gone ]; then
         JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there), and the connection to $bn is gone (the job cannot log in again): free room on that disk (or make it writable again), check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then"
       else
-        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back again; other HA jobs stay locked until then"
+        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back${ag:+ again}; other HA jobs stay locked until then"
       fi
     fi
     # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
@@ -6173,7 +6191,7 @@ finish() {   # finish <status>
 # rollback and cleanup work on an earlier job's folder: keep what describes that job
 if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
   while IFS= read -r kvl; do
-    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|rb_down_at|master_start_at|auto_rollback|auto_rollback_result|auto_rollback_note|old_records|old_records_tables|old_records_result|run_warnings) JOB[${kvl%%=*}]=${kvl#*=} ;;
+    case ${kvl%%=*} in case|db_names|kept|downtime_sec|lost_nodes|lost_actions|full_down_at|full_downtime_sec|rb_down_at|master_start_at|auto_rollback|auto_rollback_result|auto_rollback_note|undone|old_records|old_records_tables|old_records_result|run_warnings) JOB[${kvl%%=*}]=${kvl#*=} ;;
       status) PREV_STATUS=${kvl#*=} ;; esac
   done < <(cat "$JOB_DIR/job" 2>/dev/null)
   # the job as it was: put back if the rollback fails before it undoes anything (rb_not_started)
@@ -6293,18 +6311,35 @@ if [ "$ACTION" = rollback ]; then
     fi
   fi
   RB_NOTE=""
-  RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback"
+  # the step table as it was, put back with the job when a node check holds every undo back (rb_not_started)
+  rm -f "$JOB_DIR/steps.before_rollback"; [ -s "$JOB_DIR/steps" ] && cp -f "$JOB_DIR/steps" "$JOB_DIR/steps.before_rollback"
   # step_no/step_name: the undo in hand, written by the rollback only (none from an earlier rollback)
   unset 'JOB[step_no]' 'JOB[step_name]'
   rollback_all; rb=$?
+  # blocked before its first undo (a node where a command may still run holds every line back): nothing was sent, so
+  # the rollback did not start and the job is left as it was (its status, its lock)
+  if [ $rb = 2 ] && [ "$RB_BEGUN" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ]; then
+    [ -s "$JOB_DIR/steps.before_rollback" ] && mv -f "$JOB_DIR/steps.before_rollback" "$JOB_DIR/steps"
+    JOB[error]=${RB_BLOCK_REASON:-no_answer} JOB[message]=$RB_NOTE
+    ag=""; rb_ever_undone && ag=again
+    JOB[error_action]=$(blocked_action "$RB_BLOCK_NODE" "$(one_line "$RB_BLOCK_CMD" | cut -c1-200)" "${RB_BLOCK_REASON:-no_answer}" "$ag")
+    finish rollback_blocked
+  fi
+  RB_BEGUN=1; rm -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/steps.before_rollback"
   [ -n "${JOB[abandoned_actions]:-}" ] && JOB[message]="rolled back without ${ABANDON[*]}: what was left there is listed in abandoned"
+  # undone, as after the automatic rollback: yes when every change is back (partly when abandoned nodes kept theirs),
+  # partly when something of the job was undone (by this rollback or an earlier one), no when nothing was
   # the name files are back as the running cub_masters read them
   if [ $rb = 0 ]; then
-    rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; rb_result; [ -n "$RB_ACTION" ] && JOB[error_action]=$RB_ACTION; finish rolled_back; }
+    rb_check_ha && { rm -f "$JOB_DIR/restart_pending"; rb_result; [ -n "$RB_ACTION" ] && JOB[error_action]=$RB_ACTION
+      JOB[undone]=yes; [ -n "${JOB[abandoned_actions]:-}" ] && JOB[undone]=partly; finish rolled_back; }
+    JOB[undone]=partly
     rb_incomplete; JOB[message]="the changes were undone, but $RB_NOTE"; finish rollback_failed
   fi
+  JOB[undone]=partly; rb_ever_undone || JOB[undone]=no
   [ $rb = 3 ] && { rb_cancelled; finish rollback_cancelled; }
   JOB[error]=rollback_incomplete; JOB[message]="some changes could not be undone${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
+  [ "${JOB[undone]}" = no ] && JOB[message]="nothing was undone yet${RB_FAILS:+: $RB_FAILS}${RB_NOTE:+; $RB_NOTE}"
   [ $rb = 2 ] && finish rollback_blocked
   rb_incomplete
   finish rollback_failed

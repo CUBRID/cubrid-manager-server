@@ -977,7 +977,7 @@ S2 노드 확인 순서(127 겹침 해소)
 
 - [단계 1] 되돌리기 줄의 멱등: `repl stop`은 그 노드의 copylogdb·applylogdb 프로세스가 없으면 성공, `reload`는 heartbeat가 없으면 할 것 없음(성공), `server_stop`은 떠 있지 않으면 성공, `server_start`는 떠 있으면 성공. 그래서 `rollback`을 다시 불러도 같은 줄이 상태 때문에 늘 실패하지 않음
 - [단계 1] 한 노드의 줄이 실패해도 그 노드의 남은 줄(설정 파일 복원 등)은 계속 함. 그 노드의 남은 줄을 건너뛰는 것은 답이 없을 때(제한 시간, 연결 끊김, 헬퍼 오류)뿐
-- [단계 3] 다시 로그인한 노드의 원격 명령 확인: 연결이 끊긴 노드(`lost_nodes`)를 되돌리기 전에, 끊길 때 돌던 명령(작업 파일 `lost_actions`: 노드·동작·인자)이 그 노드에서 아직 도는지 먼저 봄(노드 동작 `busy <동작> <인자>`: restore → restoreslave + DB 이름, first_copylog → copylogdb + 복사 폴더, backup → backupdb, HA·서버 동작 → 그 유틸리티 프로세스). 돌고 있으면 그 노드는 하지 않고 `rollback_blocked`(잠금 유지), 없을 때만 되돌림. v4 구현에 이미 넣음(가짜 restoreslave 프로세스로 실측: 도는 동안 `rollback_blocked`, 끝난 뒤 `rolled_back`)
+- [단계 3] 다시 로그인한 노드의 원격 명령 확인: 연결이 끊긴 노드(`lost_nodes`)를 되돌리기 전에, 끊길 때 돌던 명령(작업 파일 `lost_actions`: 노드·동작·인자)이 그 노드에서 아직 도는지 먼저 봄(노드 동작 `busy <동작> <인자>`: restore → restoreslave + DB 이름, first_copylog → copylogdb + 복사 폴더, backup → backupdb, HA·서버 동작 → 그 유틸리티 프로세스). 돌고 있으면 그 노드는 하지 않고 `rollback_blocked`(잠금 유지), 없을 때만 되돌림. 그 확인 때문에 되돌리기 명령을 하나도 보내지 못했으면 되돌리기를 시작하지 않은 것으로 보고 작업을 원래대로 둠(`rollback_not_started`). v4 구현에 이미 넣음(가짜 restoreslave 프로세스로 실측: 도는 동안 `rollback_blocked`, 끝난 뒤 `rolled_back`)
 - [단계 3] `rollback` 동작은 이전 되돌리기의 `rollback_failed` 표시를 지우고 이번 결과로 다시 표시함
 
 #### 3.8.5 실패 목록표에 바뀌는 것

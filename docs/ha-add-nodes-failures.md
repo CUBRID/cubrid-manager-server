@@ -173,11 +173,13 @@
 |---|---|---|---|
 | 한 노드가 되돌리기에 답하지 않음(제한 시간, 연결 끊김, 헬퍼 오류) [단계 1·3] | 그 노드의 남은 줄은 이번에는 하지 않고 `unrestored`로 남김. 다른 노드는 계속. 제한 시간을 넘었거나 오래 걸리는 명령 중 끊겼으면 끝 상태는 `rollback_blocked` | `rollback_failed` 또는 `rollback_blocked`, 단계 표시 "not tried (…)" | 노드를 확인한 뒤 `rollback` |
 | 한 노드의 되돌리기 줄이 그 밖의 이유로 실패 [단계 1] | 그 줄만 실패로 표시하고 그 노드의 남은 줄(설정 파일 복원 등)은 계속. `repl stop`·`reload`·`server_stop`·`server_start`는 할 것이 없으면 성공(멱등) | `rollback_failed` | `rollback`을 다시 부르면 남은 줄만 함 |
-| 끊겼던 노드에 다시 로그인한 `rollback` [단계 3] | 그 노드를 되돌리기 전에 끊길 때 돌던 명령이 아직 도는지 확인. 돌면 그 노드는 하지 않음 | `rollback_blocked`(잠금 유지) | 명령이 끝난 뒤 `rollback` |
+| 끊겼던 노드에 다시 로그인한 `rollback` [단계 3] | 그 노드를 되돌리기 전에 끊길 때 돌던 명령이 아직 도는지 확인. 돌면 그 노드는 하지 않음. 그 확인 때문에 되돌리기 명령을 하나도 보내지 못했으면 되돌리기를 시작하지 않은 것으로 보고 작업을 원래대로 둠(상태·잠금·단계 표시 그대로, `rollback_not_started`에 막힌 이유) | 되돌리기 명령을 하나라도 보냈으면 `rollback_blocked`(잠금 유지), 하나도 못 보냈으면 작업의 원래 상태 | 명령이 끝난 뒤 `rollback` |
 | 새 노드의 다른 DB가 이미 떠 있음(S15 전에 실패) | 그 DB 다시 띄우기는 떠 있지 않은 것만 띄움 | 영향 없음 | 없음 |
 | `repl stop`이 실패 문구 | 그 노드에 copylogdb·applylogdb가 남아 있을 때만 실패. 그 줄만 실패로 기록하고 남은 줄은 계속 | 같음 | R2 |
 | `.bak` 사본이 없어짐 | "되돌릴 것 없음"으로 기록 | `fail` 또는 `rollback_failed` | 파일 내용 확인 |
 | 되돌리기 중 L 다운 | 스크립트가 사라짐 | `interrupted` | 다시 `rollback`(끝난 줄은 건너뜀) |
+
+`rollback`이 끝나면 자동 되돌리기와 같은 뜻으로 `undone`을 남김. 이번 시도만이 아니라 그 작업 전체(앞선 자동·수동 되돌리기 포함)를 기준으로 함: 전부 되돌렸으면 `yes`(버린 노드에 남긴 것이 있으면 `partly`), 하나라도 되돌렸으면 `partly`, 아무것도 되돌리지 못했으면 `no`. `rollback_blocked`의 안내는 `undone`이 `no`이면 "roll this job back"(다시가 아님), 그 밖에는 "roll this job back again"임.
 
 ### 2.15 ssh 원인별 오류 (v5 변경안, 설계 부록 3.5)
 
