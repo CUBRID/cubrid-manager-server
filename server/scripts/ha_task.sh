@@ -167,23 +167,40 @@ cub_master_running() { own_proc_running cub_master; }
 
 # key=value of one [section] (last value wins)
 conf_get() {
+  # as the engine reads it (ini_parse_line): blanks and CRs around a line, a key or a value dropped; section names
+  # (but [@<db>]) and keys in any case; a value inside its quotes, or else up to a ';' or '#' comment
   awk -v sec="$2" -v key="$3" '
-    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[/ { cur=t; next }
-    t ~ /^#/ || t == "" { next }
-    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k);
-                 if (k == key) { v=substr(t, i+1); gsub(/^[ \t]+/, "", v); val=v } } }
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function sec_name(s,  c) { s=substr(s, 2); sub(/\].*/, "", s); s=trim(s); c=substr(s, 1, 1)
+                               if (c == "@" || c == "%") s=c trim(substr(s, 2)); return c == "@" ? s : tolower(s) }
+    BEGIN { want=sec_name(sec); key=tolower(key) }
+    { t=trim($0) }
+    t == "" || t ~ /^#/ { next }
+    t ~ /^\[.*\]$/ { cur=sec_name(t); next }
+    cur == want { i=index(t, "="); if (i < 2 || tolower(trim(substr(t, 1, i-1))) != key) next
+                  v=trim(substr(t, i+1)); q=substr(v, 1, 1)
+                  if ((q == "\"" || q == "\047") && length(v) > 1 && substr(v, 2, 1) != q) { v=substr(v, 2); j=index(v, q); if (j) v=substr(v, 1, j-1) }
+                  else { sub(/[;#].*/, "", v); v=trim(v); if (v == "\"\"" || v == "\047\047") v="" }
+                  val=trim(v) }
     END { printf "%s", val }' "$1" 2>/dev/null
 }
 
 # all key=value pairs of one section, "key<TAB>value" lines
 conf_pairs() {
+  # read as conf_get reads a value (as the engine does); keys in lower case, in the order they first come
   awk -v sec="$2" '
-    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[/ { cur=t; next }
-    t ~ /^#/ || t == "" { next }
-    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1);
-                 gsub(/^[ \t]+/, "", v); if (!(k in seen)) order[++n]=k; seen[k]=v } }
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function sec_name(s,  c) { s=substr(s, 2); sub(/\].*/, "", s); s=trim(s); c=substr(s, 1, 1)
+                               if (c == "@" || c == "%") s=c trim(substr(s, 2)); return c == "@" ? s : tolower(s) }
+    BEGIN { want=sec_name(sec) }
+    { t=trim($0) }
+    t == "" || t ~ /^#/ { next }
+    t ~ /^\[.*\]$/ { cur=sec_name(t); next }
+    cur == want { i=index(t, "="); if (i < 2) next; k=tolower(trim(substr(t, 1, i-1)))
+                  v=trim(substr(t, i+1)); q=substr(v, 1, 1)
+                  if ((q == "\"" || q == "\047") && length(v) > 1 && substr(v, 2, 1) != q) { v=substr(v, 2); j=index(v, q); if (j) v=substr(v, 1, j-1) }
+                  else { sub(/[;#].*/, "", v); v=trim(v); if (v == "\"\"" || v == "\047\047") v="" }
+                  if (!(k in seen)) order[++n]=k; seen[k]=trim(v) }
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
 }
 
@@ -1642,23 +1659,40 @@ proc_start() {
 }
 
 conf_get() {
+  # as the engine reads it (ini_parse_line): blanks and CRs around a line, a key or a value dropped; section names
+  # (but [@<db>]) and keys in any case; a value inside its quotes, or else up to a ';' or '#' comment
   awk -v sec="$2" -v key="$3" '
-    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[/ { cur=t; next }
-    t ~ /^#/ || t == "" { next }
-    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k);
-                 if (k == key) { v=substr(t, i+1); gsub(/^[ \t]+/, "", v); val=v } } }
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function sec_name(s,  c) { s=substr(s, 2); sub(/\].*/, "", s); s=trim(s); c=substr(s, 1, 1)
+                               if (c == "@" || c == "%") s=c trim(substr(s, 2)); return c == "@" ? s : tolower(s) }
+    BEGIN { want=sec_name(sec); key=tolower(key) }
+    { t=trim($0) }
+    t == "" || t ~ /^#/ { next }
+    t ~ /^\[.*\]$/ { cur=sec_name(t); next }
+    cur == want { i=index(t, "="); if (i < 2 || tolower(trim(substr(t, 1, i-1))) != key) next
+                  v=trim(substr(t, i+1)); q=substr(v, 1, 1)
+                  if ((q == "\"" || q == "\047") && length(v) > 1 && substr(v, 2, 1) != q) { v=substr(v, 2); j=index(v, q); if (j) v=substr(v, 1, j-1) }
+                  else { sub(/[;#].*/, "", v); v=trim(v); if (v == "\"\"" || v == "\047\047") v="" }
+                  val=trim(v) }
     END { printf "%s", val }' "$1" 2>/dev/null
 }
 
 # all key=value pairs of one section, "key<TAB>value" lines
 conf_pairs() {
+  # read as conf_get reads a value (as the engine does); keys in lower case, in the order they first come
   awk -v sec="$2" '
-    { t=$0; gsub(/^[ \t]+|[ \t]+$/, "", t) }
-    t ~ /^\[/ { cur=t; next }
-    t ~ /^#/ || t == "" { next }
-    cur == sec { i=index(t, "="); if (i > 0) { k=substr(t, 1, i-1); gsub(/[ \t]+$/, "", k); v=substr(t, i+1);
-                 gsub(/^[ \t]+/, "", v); if (!(k in seen)) order[++n]=k; seen[k]=v } }
+    function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+    function sec_name(s,  c) { s=substr(s, 2); sub(/\].*/, "", s); s=trim(s); c=substr(s, 1, 1)
+                               if (c == "@" || c == "%") s=c trim(substr(s, 2)); return c == "@" ? s : tolower(s) }
+    BEGIN { want=sec_name(sec) }
+    { t=trim($0) }
+    t == "" || t ~ /^#/ { next }
+    t ~ /^\[.*\]$/ { cur=sec_name(t); next }
+    cur == want { i=index(t, "="); if (i < 2) next; k=tolower(trim(substr(t, 1, i-1)))
+                  v=trim(substr(t, i+1)); q=substr(v, 1, 1)
+                  if ((q == "\"" || q == "\047") && length(v) > 1 && substr(v, 2, 1) != q) { v=substr(v, 2); j=index(v, q); if (j) v=substr(v, 1, j-1) }
+                  else { sub(/[;#].*/, "", v); v=trim(v); if (v == "\"\"" || v == "\047\047") v="" }
+                  if (!(k in seen)) order[++n]=k; seen[k]=trim(v) }
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
 }
 
