@@ -424,6 +424,19 @@ cmd_adduser (int argc, const char *in_argv[])
       }
   }
 
+  /*
+   * A deleted user of the same id may have left auto execution queries,
+   * e.g. one deleted before deletedbmtuser and cm_admin deluser deleted
+   * them: this user must not reuse their stored passwords. After the block
+   * of cmdb.pass, so that the two locks are not held at once
+   */
+  if (auto_conf_execquery_delete_by_owner (username) != AUTO_CONF_DELETE_OK)
+    {
+      fprintf (stderr, "WARNING: CMS user '%s' was created, but deleting the auto execution queries that a "
+	       "deleted user of the same id left in autoexecquery.conf failed; delete them by hand, "
+	       "or this user can reuse their stored passwords\n", username);
+    }
+
   _dbmt_user_free (dbmt_user);
   nv_destroy (arg_list);
 

@@ -2336,6 +2336,7 @@ tsCreateDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
   T_DBMT_USER_AUTHINFO *authinfo = NULL;
 
   const char *casauth, *dbcreate, *status_monitor;
+  T_AUTO_CONF_DELETE_RESULT delete_result;
 
   memset (&dbmt_user, 0, sizeof (T_DBMT_USER));
 
@@ -2470,6 +2471,14 @@ tsCreateDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
     dbmt_user_write_pass_locked (&dbmt_user, _dbmt_error);
   }
 
+  /*
+   * A deleted user of the same id may have left auto execution queries,
+   * e.g. one deleted before deletedbmtuser and cm_admin deluser deleted
+   * them: this user must not reuse their stored passwords. After the block
+   * of cmdb.pass, so that the two locks are not held at once
+   */
+  delete_result = auto_conf_execquery_delete_by_owner (dbmt_id);
+
   /* add dblist */
   retval = ut_get_dblist (res, 0);
   if (retval != ERR_NO_ERROR)
@@ -2481,7 +2490,18 @@ tsCreateDBMTUser (nvplist *req, nvplist *res, char *_dbmt_error)
   _tsAppendDBMTUserList (res, &dbmt_user, _dbmt_error);
   dbmt_user_free (&dbmt_user);
 
-  return tsUpdateDBMTUser (req, res, _dbmt_error);
+  retval = tsUpdateDBMTUser (req, res, _dbmt_error);
+  if (retval == ERR_NO_ERROR && delete_result != AUTO_CONF_DELETE_OK)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"WARNING: CMS user '%s' was created, but deleting the auto execution queries that a "
+		"deleted user of the same id left in autoexecquery.conf failed (lock timeout or file "
+		"I/O error); delete them by hand, or this user can reuse their stored passwords", dbmt_id);
+      nv_update_val (res, "note", _dbmt_error);
+      ut_error_log (req, _dbmt_error);
+    }
+
+  return retval;
 }
 
 

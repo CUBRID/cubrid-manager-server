@@ -2816,6 +2816,7 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
   int num_dbmt_user = 0;
   int num_dbinfo = 0;
   int retval;
+  T_AUTO_CONF_DELETE_RESULT delete_result;
 
   string user_id, password;
 
@@ -3123,6 +3124,14 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
       }
   }
 
+  /*
+   * A deleted user of the same id may have left auto execution queries,
+   * e.g. one deleted before deletedbmtuser and cm_admin deluser deleted
+   * them: this user must not reuse their stored passwords. After the block
+   * of cmdb.pass, so that the two locks are not held at once
+   */
+  delete_result = auto_conf_execquery_delete_by_owner (user_id.c_str ());
+
   if ((retval = ext_ut_add_dblist_to_response (response)) != ERR_NO_ERROR)
     {
       dbmt_user_free (&dbmt_user);
@@ -3138,6 +3147,17 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
     }
 
   dbmt_user_free (&dbmt_user);
+
+  if (delete_result != AUTO_CONF_DELETE_OK)
+    {
+      snprintf (dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"WARNING: CMS user '%s' was created, but deleting the auto execution queries that a "
+		"deleted user of the same id left in autoexecquery.conf failed (lock timeout or file "
+		"I/O error); delete them by hand, or this user can reuse their stored passwords",
+		user_id.c_str ());
+      LOG_ERROR ("%s", dbmt_error);
+      return build_server_header (response, ERR_NO_ERROR, dbmt_error);
+    }
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
