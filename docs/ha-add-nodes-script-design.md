@@ -160,7 +160,7 @@
 | `rollback_convert` | `--rollback-convert`(yes일 때) | `no` | 승격 뒤 단계에서 실패하면 싱글까지 되돌릴지 |
 
 - `ha_group`·`ha_port_id`는 요청 키로 받음. `ha_group`은 화면에서 숨겨도 기본값이 쓰임. CMS는 요청에 `ha_port_id`가 있을 때만 `--ha-port-id`를 스크립트에 넘김. HA에서 시작하는 케이스는 그룹 이름을 M의 값으로, `ha_port_id`를 L의 cubrid_ha.conf 값으로 씀.
-- 이미 HA인지는 L의 `ha_mode`(`on`·`yes`·`replica`)를 엔진 순서로 읽어 봄. cubrid.conf `[common]` 값이 HA를 켜면 cubrid_ha.conf를 이어 읽고, 거기 `ha_mode`가 있으면 그 값이 이김. 승격할 때와 새 노드 설정 때 cubrid_ha.conf에 `ha_mode`가 있으면 그 줄도 같은 값(승격·slave는 `on`, replica는 `replica`)으로 고치고, L의 cubrid_ha.conf `ha_mode`는 새 노드에 옮기지 않음. 두 설정 값은 엔진처럼 읽음(`;`·`#` 뒤 주석과 따옴표를 떼고, 섹션·키는 대소문자를 가리지 않음).
+- 이미 HA인지는 L의 `ha_mode`를 엔진 순서로 읽어 봄. cubrid.conf `[common]` 값이 HA를 켜면 cubrid_ha.conf를 이어 읽고, 거기 `ha_mode`가 있으면 그 값이 이김(`[common]` 다음, HA가 켜져 있으면 그 호스트의 `[%<호스트>|*]`·`[%<호스트>|<사용자>]`). 값은 엔진 목록대로 읽음(대소문자 무시): `off`·`no`·`n`·`0`·`false`는 꺼짐, `on`·`yes`·`y`·`1`·`true`·`fail-back`·`role-change`·`3`·`4`는 HA, `replica`·`repl`·`r`·`2`·`5`는 레플리카. 승격하는 L이나 새 노드의 cubrid_ha.conf가 그 호스트의 절에 `ha_mode`를 두면 작업이 `[common]`만 고치므로 확인 단계에서 거절함. 승격할 때와 새 노드 설정 때 cubrid_ha.conf에 `ha_mode`가 있으면 그 줄도 같은 값(승격·slave는 `on`, replica는 `replica`)으로 고치고, L의 cubrid_ha.conf `ha_mode`는 새 노드에 옮기지 않음. 두 설정 값은 엔진처럼 읽음(`;`·`#` 뒤 주석과 따옴표를 떼고, 섹션·키는 대소문자를 가리지 않음).
 - 설정 파일을 고칠 때(`conf_edit`)도 같은 규칙으로 섹션과 키를 찾음. 같은 섹션이 여러 번 나와도 고치는 키의 줄은 하나만 남기고(대소문자가 다른 옛 줄도 지움) 새 값을 씀. 고친 내용을 다시 읽어 확인한 뒤에야 원래 파일을 바꿈.
 
 - 노드 원소의 키는 `host`, `ssh_port`, `os_user`, `os_password`, `hostkey_sha256`이고, `new_nodes` 원소에만 `role`(`slave`/`replica`)이 더 있음. 본문의 "포트·계정·지문"은 이 키들을 줄여 부른 것임.
@@ -274,13 +274,13 @@ ha_task.sh <plan|run|cleanup|rollback> --job-dir <작업 폴더> --agent <헬퍼
 | | S2 | `node_check [노드]` | 노드(E, X, Y) | SC → H @노드 | 로그인, `uname -n`, CUBRID 경로·버전, 모든 노드 이름이 풀리는지. E: D의 상태(M active, S·R standby), 두 목록이 M과 같은지(순서 포함). X·Y: D가 꺼져 있는지, 그 노드의 다른 DB(등록된 것·떠 있는 것), 노드 기준 경로 계산(2.5) | S1 | 없음 |
 | | S3 | `preflight [노드]` | 노드(L, X, Y) | SC(@L), SC → H | 승격 전 사전 점검. L: 백업 폴더 쓰기 시험. X·Y: 받는 폴더·복원 대상 경로·복제 로그 폴더 쓰기 시험, 받는 폴더 여유(백업 크기), 작은 파일 전송·삭제 시험(시험 폴더는 바로 지움) | S2 | 없음(남기는 것 없음) |
 | B 승격(싱글만) | S4 | `convert_stop` | 1 | SC @L | 떠 있는 DB 전부 `cubrid server stop` | S3 | 처음에 떠 있던 DB를 싱글로 기동 |
-| | S5 | `convert_config` | 1 | SC @L | cubrid.conf `ha_mode=on`·`[@db] ha_mode=off`, cubrid_ha.conf(노드 1개), databases.txt | S4 | `.bak` 복원 |
+| | S5 | `convert_config` | 1 | SC @L | cubrid.conf `ha_mode=on`·`[@db] ha_mode=off`, cubrid_ha.conf(노드 1개, `[common]`에 `ha_mode`가 있으면 그것도 `on`), databases.txt. 끝에 `ha_mode`를 엔진 순서로 다시 읽어 `on`인지 확인 | S4 | `.bak` 복원 |
 | | S6 | `convert_restart` | 1 | SC @L | `cub_commdb -A` → `cubrid heartbeat start` | S5 | heartbeat 멈춤, cub_master 내림 |
 | | S7 | `convert_verify` | 1 | SC @L | D 모두 active(시작부터 180초까지, 조회 시간 포함) | S6 | 없음 |
 | | S8 | `convert_start_others` | 1 | SC @L | 고르지 않았던 DB를 싱글로 다시 기동 | S7 | 그 DB 멈춤 |
 | C 백업·전송 | S9 | `backup [D]` | DB | SC @L | `cubrid backupdb -C --no-check <D>@localhost`(DB마다 한 번) | S3(승격이 있으면 S8) | 백업 폴더 지움 |
 | | S10 | `send_backup [X/Y, D]` | DB×노드 | SC → H(SFTP) | 백업 파일 + bkvinf 올림, 크기·sha256 확인 | S9 전부 | 받은 폴더 지움 |
-| D 새 노드 설정 | S11 | `new_config [X/Y]` | 노드(X, Y) | SC → H @X/Y | cubrid.conf `ha_mode`(on/replica), 그 노드의 다른 DB마다 `[@db] ha_mode=off`(2.6). cubrid_ha.conf(M의 목록 순서 그대로 + 끝에 새 노드, M의 [common] 나머지). 복제 로그 폴더 미리 만듦. databases.txt(D 줄, 노드 기준 경로) | S10 전부 | `.bak` 복원, 없던 파일·폴더는 지움 |
+| D 새 노드 설정 | S11 | `new_config [X/Y]` | 노드(X, Y) | SC → H @X/Y | cubrid.conf `ha_mode`(on/replica), 그 노드의 다른 DB마다 `[@db] ha_mode=off`(2.6). cubrid_ha.conf(M의 목록 순서 그대로 + 끝에 새 노드, M의 [common] 나머지. 단 `ha_mode`는 옮기지 않고, 그 노드의 cubrid_ha.conf `[common]`에 `ha_mode`가 있으면 역할 값(on/replica)으로 고침). 복제 로그 폴더 미리 만듦. databases.txt(D 줄, 노드 기준 경로) | S10 전부 | `.bak` 복원, 없던 파일·폴더는 지움 |
 | E 복원 | S12 | `keep_old_db [X/Y, D]` | DB×노드 | SC → H @X/Y | 노드 기준 경로에 있는 기존 볼륨·로그·복제 로그 폴더를 `.ha_add_nodes_<uuid>`로 옮겨 보관 | S11 | 제자리로 |
 | | S13 | `restore [X/Y, D]` | DB×노드 | SC → H @X/Y | bkvinf를 노드 기준 로그 경로에 두고 `cubrid restoreslave -s <원본 상태> -m <M> -u -B <받은 폴더> <D>` | S12 전부 | 이 작업이 만들었거나 비어 있던 폴더만 비움 |
 | | S14 | `first_copylog [X/Y, D]` | DB×노드 | SC → H @X/Y | `cub_admin copylogdb -L <복제 로그 폴더>/<D>_<M> -m async --start-page-id=-1 <D>@<M>` | S13 전부 | 복제 로그 폴더 지움 |
