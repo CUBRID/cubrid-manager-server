@@ -6043,7 +6043,14 @@ finish() {   # finish <status>
       check_failed) JOB[error_action]="Whether a command still runs on $bn could not be checked (${JOB[blocked_command]}): look on that node (ps -ef), then roll this job back again; other HA jobs stay locked until then" ;;
       *) JOB[error_action]="No answer from $bn: a command may still run there (${JOB[blocked_command]}): wait until it ends there (ps -ef on that node), then roll this job back again; other HA jobs stay locked until then" ;;
     esac
-    [ "${RB_JD_FULL:-0}" = 1 ] && JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back again; other HA jobs stay locked until then"
+    # the job folder full as well: both said (with a gone connection the rollback needs the passwords again)
+    if [ "${RB_JD_FULL:-0}" = 1 ]; then
+      if [ "${JOB[blocked_reason]}" = connection_gone ]; then
+        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there), and the connection to $bn is gone (the job cannot log in again): free room on that disk (or make it writable again), check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then"
+      else
+        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back again; other HA jobs stay locked until then"
+      fi
+    fi
     # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
     if group_down; then JOB[group_down]=yes; JOB[error_action]="$(group_down_note). ${JOB[error_action]}"; fi
   fi
