@@ -2047,7 +2047,7 @@ on_node() {
   # the command in flight: a rollback of a job that was killed reads it (it may still run on the node)
   printf '%s\n' "$host $*" > "$JOB_DIR/inflight"
   local in=$call
-  if [ -n "$FEED_DATA" ]; then
+  if [ -n "$FEED_DATA" ] && [ -z "$not_sent" ]; then
     # the call and then the data, through a FIFO so ssh (or bash) stays the direct child that run_bg stops
     fifo="$call.fifo"; mkfifo -m 600 "$fifo"
     if [ "$TRANSFER_MB" -gt 0 ]; then
@@ -3918,7 +3918,8 @@ wait_active() {
   shift
   WA_TAKEOVER="" WA_GONE_NODE=""
   wait_set master_active "$h"
-  f=$(mktemp "$JOB_DIR/wa.XXXXXX")
+  # no temporary file (the job folder full or read-only, U15): an empty name would make "$f".* every hidden file here
+  f=$(mktemp "$JOB_DIR/wa.XXXXXX") || { wait_clear; return 4; }
   while :; do
     if [ ${#WA_WATCH[@]} -gt 0 ]; then
       # the old master's state may hang: it is read in the background while the watched nodes are looked at

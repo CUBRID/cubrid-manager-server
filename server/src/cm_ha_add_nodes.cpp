@@ -719,15 +719,17 @@ namespace
 
   /*
    * A long start (the database checks, the logins) must not let the reservation run out before the script takes
-   * the lock over: renews it. false when the lock is not this job's reservation any more.
+   * the lock over: renews it. 0 renewed, 1 the lock is not this job's reservation any more, -1 it could not be
+   * written (*os_error; 0 on a short write)
    */
-  bool lock_touch (const string &uuid)
+  int lock_touch (const string &uuid, int *os_error)
   {
     string path = jobs_root () + "/lock";
     int fd = open (path.c_str (), O_RDWR | O_CLOEXEC);
+    *os_error = 0;
     if (fd < 0)
       {
-	return false;
+	return 1;
       }
     flock (fd, LOCK_EX);
     string content;
@@ -741,12 +743,21 @@ namespace
 	std::getline (was, rest);	/* the job and the action, kept */
 	rest = trim (rest);
 	string line = "starting " + uuid + " " + std::to_string ((long) time (NULL)) + (rest.empty () ? "" : " " + rest) + "\n";
-	ftruncate (fd, 0);
-	pwrite (fd, line.data (), line.size (), 0);
+	/* written over the old line (no truncation first): a full disk must not leave the lock empty (U15); a short
+	   write leaves "starting <uuid>" in front, which the caller's lock_release_if takes away */
+	ssize_t n = pwrite (fd, line.data (), line.size (), 0);
+	if (n != (ssize_t) line.size ())
+	  {
+	    *os_error = n < 0 ? errno : 0;
+	    flock (fd, LOCK_UN);
+	    close (fd);
+	    return -1;
+	  }
+	ftruncate (fd, (off_t) line.size ());
       }
     flock (fd, LOCK_UN);
     close (fd);
-    return ours;
+    return ours ? 0 : 1;
   }
 
   /* ------------------------------------------------------------ starting programs */
@@ -3703,7 +3714,13 @@ ha_job (Json::Value &request, Json::Value &response)
 	      LOG_WARN ("ha_task: db_accounts[%u] is not an object: not used", (unsigned) i);
 	      continue;
 	    }
-	  lock_touch (uuid);	/* each check can take half a minute */
+	  int te;
+	  if (lock_touch (uuid, &te) < 0)	/* each check can take half a minute */
+	    {
+	      remove_job_dir (dir);
+	      lock_release_if (uuid);
+	      return give_up_job_dir ("cannot write " + jobs_root () + "/lock", te);
+	    }
 	  string db = req_str (a, "db"), user = req_str (a, "user"), pw;
 	  if (a["password"].isString ())
 	    {
@@ -3785,7 +3802,16 @@ ha_job (Json::Value &request, Json::Value &response)
   /* C3: one login per node, the nodes side by side */
   login_set ls;
   string code, message;
-  lock_touch (uuid);
+  int te;
+  if (lock_touch (uuid, &te) < 0)
+    {
+      if (fresh)
+	{
+	  remove_job_dir (dir);
+	}
+      lock_release_if (uuid);
+      return give_up_job_dir ("cannot write " + jobs_root () + "/lock", te);
+    }
   bool in = login_all (dir, all, &ls, &code, &message);
   wipe_nodes (news);
   wipe_nodes (olds);
@@ -3812,7 +3838,13 @@ ha_job (Json::Value &request, Json::Value &response)
       undo_start ();
       return give_up_code (code, message);
     }
-  if (!lock_touch (uuid))
+  int lt = lock_touch (uuid, &te);
+  if (lt < 0)
+    {
+      undo_start ();
+      return give_up_job_dir ("cannot write " + jobs_root () + "/lock", te);
+    }
+  if (lt > 0)
     {
       undo_start ();
       return refuse_busy ("another job took the lock while this one was logging in to the nodes");
@@ -3888,6 +3920,8 @@ ha_job (Json::Value &request, Json::Value &response)
       unlink ((dir + "/cancel").c_str ());
       unlink ((dir + "/cancel_rollback").c_str ());
     }
+  /* a rollback refused by its checks puts the job file from before back (the same pid): that it changed tells it ran */
+  string job_before = action == "rollback" ? state_of (dir, "job") : string ("");
   pid_t watcher = -1;
   int exec_error = 0;
   vector<string> env = job_env ();
@@ -3922,8 +3956,9 @@ ha_job (Json::Value &request, Json::Value &response)
 	 this job running at its first step (rollback and cleanup: not the earlier job's end state) */
       for (int i = 0; i < 100 && !started && watching; i++)
 	{
-	  std::map<string, string> now = key_values (state_of (dir, "job"));
-	  started = !now["pid"].empty () && now["pid"] != old_pid;
+	  string now_text = state_of (dir, "job");
+	  std::map<string, string> now = key_values (now_text);
+	  started = (!now["pid"].empty () && now["pid"] != old_pid) || (action == "rollback" && now_text != job_before);
 	  if (!started)
 	    {
 	      usleep (100 * 1000);
