@@ -3040,7 +3040,7 @@ ha_check_ssh (Json::Value &request, Json::Value &response)
  * ha_task plan | run (job=add_nodes) | rollback | cleanup:
  * plan/run: new_nodes[], existing_nodes[], db_names, confirm_master_restart, confirm_other_db_restart, master_host,
  *	     repl_log_home, backup_path, remote_backup_path, ha_group, ha_port_id, rollback_convert, start_ha,
- *	     confirm_full_restart / restart_later (yes), service_heartbeat (yes|no),
+ *	     confirm_full_restart (yes), service_heartbeat (yes|no),
  *	     repl_verify_sec (30..99999), auto_rollback (yes|no, default no),
  *	     confirm_old_records_removal (yes: remove what an earlier node of a name being added left, the plan's
  *	     old_records) with dba_passwords[] ({db, password}, run only: the databases of the plan's
@@ -3219,7 +3219,7 @@ ha_job (Json::Value &request, Json::Value &response)
   /* rows 25, 29, 39: a yes/no key with any other value is refused, not taken as "no" (or as its default) */
   {
     const char *yes_no[] = { "confirm_master_restart", "confirm_other_db_restart",
-      "confirm_new_node_db_restart", "confirm_full_restart", "restart_later", "confirm_old_records_removal",
+      "confirm_new_node_db_restart", "confirm_full_restart", "confirm_old_records_removal",
       "rollback_convert", "start_ha", "overwrite_changed",
       "confirm_abandon_unchecked"
     };
@@ -3336,14 +3336,10 @@ ha_job (Json::Value &request, Json::Value &response)
 	{
 	  args.push_back ("--confirm-new-node-db-restart");
 	}
-      /* adding to a running HA group with new host names: restart every node now (confirmed) or later */
+      /* adding to a running HA group with new host names: restart every node (confirmed) */
       if (req_str (request, "confirm_full_restart") == "yes")
 	{
 	  args.push_back ("--confirm-full-restart");
-	}
-      if (req_str (request, "restart_later") == "yes")
-	{
-	  args.push_back ("--restart-later");
 	}
       if (req_str (request, "confirm_old_records_removal") == "yes")
 	{

@@ -51,8 +51,6 @@
 #     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
 #     --confirm-full-restart          adding to a running HA group whose nodes take new host names: every node stops
 #                                     (heartbeat stop, databases, broker, gateway, cub_master; the manager keeps running) and starts again from the old master
-#     --restart-later                 instead: no full restart; the nodes reload and report what needs a restart
-#                                     (refused when an existing node gets new host names: restart_needed_for_names)
 #     --repl-verify-sec <n>           each new node has to apply the master's log up to where it was when the check
 #                                     started within <n> seconds (default 300, 30 or more)
 #     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
@@ -1738,7 +1736,7 @@ CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1
 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
-CONFIRM_FULL=0 RESTART_LATER=0 SERVICE_HB=yes REPL_SEC=300
+CONFIRM_FULL=0 SERVICE_HB=yes REPL_SEC=300
 CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
@@ -1768,7 +1766,6 @@ while [ $# -gt 0 ]; do
     --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
     --confirm-full-restart) CONFIRM_FULL=1; shift ;;
     --cms-port) CMS_PORT=$2; shift 2 ;;
-    --restart-later) RESTART_LATER=1; shift ;;
     --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
     --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
     --keep) KEEP_ARG+=("$2"); shift 2 ;;
@@ -3272,7 +3269,7 @@ action_for() {
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "Another node tried to become the master while the old master was starting after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check the HA status and logs of the nodes. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
     confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
-    restart_needed_for_names) echo "Run again with HA started and without restart_later, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
+    restart_needed_for_names) echo "Run again with HA started, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
     confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
@@ -3836,7 +3833,7 @@ fr_existing() { [[ " $(existing_order) " == *" $1 "* ]]; }
 # The names are read once by each process (cub_master, and the server too: cubrid_hosts.conf is loaded once per
 # process), and a server of CBRD-28136 or later lets a log replicator in only from a host it finds in its HA lists by
 # those names. So new names on an existing node always mean the full restart, confirmed in the plan, before the first
-# log copy: never "restart later" and never without starting HA (FR_REFUSE: the plan refuses those). A single server
+# log copy: never without starting HA (FR_REFUSE: the plan refuses that). A single server
 # becoming the master restarts with the names anyway (convert_config writes them before convert_restart)
 fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master would keep the old names
   local e h
@@ -3853,8 +3850,6 @@ fr_decide() {   # after name_check: FR_NEED when an existing node's cub_master w
     for x in "${FR_REASONS[@]}"; do hs+="${hs:+, }${x%%$'\t'*}"; done
     if [ "$START_HA" != 1 ]; then
       FR_REFUSE="the existing nodes $hs get new host names: they read them only when they start again, and the new node's first log copy needs the master to know its name; this is done with the full restart of the HA group, which needs HA started"
-    elif [ "$RESTART_LATER" = 1 ]; then
-      FR_REFUSE="the existing nodes $hs get new host names: they read them only when they start again, and the new node's first log copy needs the master to know its name; restarting later is not possible here"
     else
       FULL_RESTART=1
     fi
@@ -5641,7 +5636,7 @@ write_plan() {
       printf '{"host":%s,"reasons":%s}' "$(json_str "${hv%%$'\t'*}")" "$(json_arr ${hn//,/ })"
     done
     printf ']'
-    # full restart: needed when an existing node's cub_master would keep the old names (no --restart-later then)
+    # full restart: needed when an existing node's cub_master would keep the old names
     printf ',"full_restart":{"needed":%s,"chosen":%s,"reasons":[' "$([ "$FR_NEED" = 1 ] && echo true || echo false)" \
       "$([ "$FULL_RESTART" = 1 ] && echo true || echo false)"
     first3=1
