@@ -153,13 +153,14 @@
 | `backup_path` | `--backup-path` | L의 `$CUBRID_DATABASES/ha_add_nodes_backup` | L에서 백업을 둘 폴더. 그 아래 `<작업 번호>/<DB>`를 만들고 끝나면 지움 |
 | `remote_backup_path` | `--remote-backup-path` | 새 노드마다 그 노드의 `$CUBRID_DATABASES/ha_add_nodes_backup` | 새 노드에서 받은 백업을 둘 폴더. 위와 같음 |
 | `ha_group` | `--ha-group` | `cubrid` | 승격할 때만: 새 `ha_node_list`의 그룹 이름. HA면 쓰지 않음(M의 값) |
-| `ha_port_id` | `--ha-port-id` | `59901` | 승격할 때만: `ha_port_id`. HA면 쓰지 않음(M의 값을 새 노드에 옮김) |
+| `ha_port_id` | `--ha-port-id` | 아래 순서 | 이미 HA면: L의 cubrid_ha.conf 값, 없으면 `59901`(하트비트가 쓰는 값이라 요청 값은 쓰지 않음. 포트 확인도 이 값으로 함). 승격하는 단독 DB면: 요청 값, 없으면 L의 cubrid_ha.conf 값, 그것도 없으면 `59901` |
 | `confirm_new_node_db_restart` | `--confirm-new-node-db-restart` | 없음 | 새 노드에 다른 DB가 떠 있을 때 필요(2.6). 없으면 거절 |
 | `db_accounts` | 없음(CMS만 씀) | 없음 | `plan`에만 싣는 선택 항목. 화면이 지금 로그인이 살아 있는 DB의 계정만 붙임. CMS가 그 계정으로 기본 키 없는 표를 확인함(10절). 비밀번호는 스크립트·작업 폴더·로그로 가지 않음. `run`에는 싣지 않음 |
 | `start_ha` | `--no-start-ha`(no일 때) | `yes` | `no`면 새 노드 HA 시작·확인을 하지 않음 |
 | `rollback_convert` | `--rollback-convert`(yes일 때) | `no` | 승격 뒤 단계에서 실패하면 싱글까지 되돌릴지 |
 
-- `ha_group`·`ha_port_id`는 요청 키로 받음(화면에서 숨겨도 기본값이 쓰임). HA에서 시작하는 케이스는 M의 cubrid_ha.conf 값을 그대로 씀.
+- `ha_group`·`ha_port_id`는 요청 키로 받음. `ha_group`은 화면에서 숨겨도 기본값이 쓰임. CMS는 요청에 `ha_port_id`가 있을 때만 `--ha-port-id`를 스크립트에 넘김. HA에서 시작하는 케이스는 그룹 이름을 M의 값으로, `ha_port_id`를 L의 cubrid_ha.conf 값으로 씀.
+- 이미 HA인지는 L의 cubrid.conf `[common]` `ha_mode`(`on`·`yes`·`replica`)로 봄. 두 설정 값은 엔진처럼 읽음(`;`·`#` 뒤 주석과 따옴표를 떼고, 섹션·키는 대소문자를 가리지 않음).
 
 - 노드 원소의 키는 `host`, `ssh_port`, `os_user`, `os_password`, `hostkey_sha256`이고, `new_nodes` 원소에만 `role`(`slave`/`replica`)이 더 있음. 본문의 "포트·계정·지문"은 이 키들을 줄여 부른 것임.
 - `existing_nodes` = L 설정의 `ha_node_list`에서 L(과 새 노드)을 뺀 노드 + `ha_replica_list`에서 L을 뺀 노드. 케이스 3·4는 M이 L이라 빠지고, 케이스 5·6은 M이 들어감(M이 원격이므로).
