@@ -2118,6 +2118,96 @@ is_autoexecquery_period (const string &period)
 }
 
 /*
+ * is_autoexecquery_date_token () - whether one date of the date field of
+ *   detail is one that aj_execquery_get_exec_time () reads for period
+ *   return: true if it is
+ *   period (in): ONE, DAY, WEEK or MONTH, already checked
+ *   token (in): one date, without a comma
+ *
+ *   ONE: YYYY/MM/DD. DAY: EVERYDAY. WEEK: SUN, MON, TUE, WED, THU, FRI or
+ *   SAT. MONTH: a day of the month, 1 to 31.
+ */
+static bool
+is_autoexecquery_date_token (const string &period, const string &token)
+{
+  static const char *const week_days[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+
+  if (period == "ONE")
+    {
+      int year, month, day, matched_len = 0;
+
+      if (token.find_first_not_of ("0123456789/") != string::npos
+	  || sscanf (token.c_str (), "%d/%d/%d%n", &year, &month, &day, &matched_len) != 3
+	  || (size_t) matched_len != token.length ())
+	{
+	  return false;
+	}
+      return year >= 1900 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    }
+  if (period == "DAY")
+    {
+      return token == "EVERYDAY";
+    }
+  if (period == "WEEK")
+    {
+      for (const char *week_day : week_days)
+	{
+	  if (token == week_day)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    }
+  if (period == "MONTH")
+    {
+      if (token.empty () || token.length () > 2 || token.find_first_not_of ("0123456789") != string::npos)
+	{
+	  return false;
+	}
+      int day = atoi (token.c_str ());
+      return day >= 1 && day <= 31;
+    }
+
+  return false;
+}
+
+/*
+ * is_autoexecquery_date () - whether the date field of detail (the word
+ *   before the time) is a comma-separated list of dates of period
+ *   return: true if it is
+ *   period (in): ONE, DAY, WEEK or MONTH, already checked
+ *   date (in): the date field
+ *
+ *   aj_load_execquery_conf () splits the field at commas, and
+ *   aj_execquery_get_exec_time () does not check a date it cannot read: a
+ *   field of no date (e.g. ",") was left as garbage, and a date it cannot
+ *   read is taken as today, so that the query runs on a schedule no one
+ *   set. An empty item (e.g. "MON,,WED") is refused as well.
+ */
+static bool
+is_autoexecquery_date (const string &period, const string &date)
+{
+  size_t start = 0;
+
+  while (true)
+    {
+      size_t comma = date.find (',', start);
+      string token = date.substr (start, comma == string::npos ? string::npos : comma - start);
+
+      if (!is_autoexecquery_date_token (period, token))
+	{
+	  return false;
+	}
+      if (comma == string::npos)
+	{
+	  return true;
+	}
+      start = comma + 1;
+    }
+}
+
+/*
  * _find_dba_password () - find the stored password of an auto-query entry
  *   return: ERR_NO_ERROR when found, ERR_FILE_OPEN_FAIL when
  *           autoexecquery.conf cannot be opened, ERR_WITH_MSG when no
@@ -2430,6 +2520,19 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 	  tmp_file.close();
 	  return build_server_header (response, ERR_WITH_MSG, tmp);
 	}
+
+      {
+	string date;
+
+	istringstream (conf_item[6]) >> date;
+	if (!is_autoexecquery_date (conf_item[5], date))
+	  {
+	    return build_server_header (response, ERR_WITH_MSG,
+					("Invalid date in detail for period " + conf_item[5]
+					 + ": must be YYYY/MM/DD for ONE, EVERYDAY for DAY, SUN to SAT for WEEK"
+					 " or 1 to 31 for MONTH, separated by commas").c_str ());
+	  }
+      }
 
       if (detail2[0] == 'i')
 	{
