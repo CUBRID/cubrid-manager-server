@@ -396,7 +396,7 @@ CMS에 HA 단계를 두지 않는 구조로 의존성을 대부분 없앰. 남�
 - 내용: `starting <uuid> <시각>`(C2가 씀) → `running <uuid> <스크립트 pid> <pid 시작 시각>`(스크립트가 시작할 때 씀) → 끝나면 비움.
 - 판단: `running`이면 그 pid가 살아 있고 시작 시각이 같을 때만 사용 중임. `starting`이면 60초가 지나면 버려진 것으로 봄. 같은 때 들어온 두 요청은 flock 안에서 차례로 보므로 하나만 통과함.
 - `rollback`·`cleanup`은 원래 작업의 스크립트·헬퍼가 살아 있으면 거절함(옛 헬퍼가 남아 있으면 CMS가 먼저 `quit`을 보냄).
-- `rollback_blocked`로 끝난 작업은 잠금에 `blocked <uuid>`를 남기고, `run`·`rollback` 작업의 스크립트가 끝나지 않고 사라지면(`interrupted`) `running` 내용이 그대로 남아 잡힌 것으로 봄. 둘 다 그 작업의 `rollback`만 통과하고 다른 작업은 "먼저 되돌리라"로 거절함. 그 작업의 `rollback`을 띄우지 못하면 CMS가 잠금을 원래 내용으로 돌려놓음.
+- 작업이 끝나면(성공·실패·취소·`rollback_blocked` 모두) 잠금을 비우고 모든 노드의 group_lock 줄도 풂. `run`·`rollback` 작업의 스크립트가 끝나지 않고 사라지면(`interrupted`) `running` 내용이 그대로 남아 잡힌 것으로 봄. 그 작업의 `rollback`만 통과하고 다른 작업은 "먼저 되돌리라"로 거절함. 그 작업의 `rollback`을 띄우지 못하면 CMS가 잠금을 원래 내용으로 돌려놓음.
 - 승격 경계: 승격 단계가 끝나면 `undo`에 `C <단계 번호>` 줄을 씀. `rollback`(동작 포함)은 원래 작업의 `--rollback-convert`를 따라, 없으면 그 번호까지의 줄을 건너뜀(승격 유지).
 
 ### 9.3 취소
@@ -977,7 +977,7 @@ S2 노드 확인 순서(127 겹침 해소)
 
 - [단계 1] 되돌리기 줄의 멱등: `repl stop`은 그 노드의 copylogdb·applylogdb 프로세스가 없으면 성공, `reload`는 heartbeat가 없으면 할 것 없음(성공), `server_stop`은 떠 있지 않으면 성공, `server_start`는 떠 있으면 성공. 그래서 `rollback`을 다시 불러도 같은 줄이 상태 때문에 늘 실패하지 않음
 - [단계 1] 한 노드의 줄이 실패해도 그 노드의 남은 줄(설정 파일 복원 등)은 계속 함. 그 노드의 남은 줄을 건너뛰는 것은 답이 없을 때(제한 시간, 연결 끊김, 헬퍼 오류)뿐
-- [단계 3] 다시 로그인한 노드의 원격 명령 확인: 연결이 끊긴 노드(`lost_nodes`)를 되돌리기 전에, 끊길 때 돌던 명령(작업 파일 `lost_actions`: 노드·동작·인자)이 그 노드에서 아직 도는지 먼저 봄(노드 동작 `busy <동작> <인자>`: restore → restoreslave + DB 이름, first_copylog → copylogdb + 복사 폴더, backup → backupdb, HA·서버 동작 → 그 유틸리티 프로세스). 돌고 있으면 그 노드는 하지 않고 `rollback_blocked`(잠금 유지), 없을 때만 되돌림. 그 확인 때문에 되돌리기 명령을 하나도 보내지 못했으면 되돌리기를 시작하지 않은 것으로 보고 작업을 원래대로 둠(`rollback_not_started`). v4 구현에 이미 넣음(가짜 restoreslave 프로세스로 실측: 도는 동안 `rollback_blocked`, 끝난 뒤 `rolled_back`)
+- [단계 3] 다시 로그인한 노드의 원격 명령 확인: 연결이 끊긴 노드(`lost_nodes`)를 되돌리기 전에, 끊길 때 돌던 명령(작업 파일 `lost_actions`: 노드·동작·인자)이 그 노드에서 아직 도는지 먼저 봄(노드 동작 `busy <동작> <인자>`: restore → restoreslave + DB 이름, first_copylog → copylogdb + 복사 폴더, backup → backupdb, HA·서버 동작 → 그 유틸리티 프로세스). 돌고 있으면 그 노드는 하지 않고 `rollback_blocked`, 없을 때만 되돌림. 그 확인 때문에 되돌리기 명령을 하나도 보내지 못했으면 되돌리기를 시작하지 않은 것으로 보고 작업을 원래대로 둠(`rollback_not_started`). v4 구현에 이미 넣음(가짜 restoreslave 프로세스로 실측: 도는 동안 `rollback_blocked`, 끝난 뒤 `rolled_back`)
 - [단계 3] `rollback` 동작은 이전 되돌리기의 `rollback_failed` 표시를 지우고 이번 결과로 다시 표시함
 
 #### 3.8.5 실패 목록표에 바뀌는 것

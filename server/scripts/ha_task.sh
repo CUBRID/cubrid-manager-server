@@ -1244,18 +1244,27 @@ node_glock() {
   return $rc
   return 0
 }
+# job_holds <job file>: the job holds its locks: its script runs, or it died without finishing (interrupted, no end
+# decided) until it is rolled back; a killed plan or cleanup changed nothing and holds nothing. An ended job holds none
+job_holds() {
+  local f=$1 st act pid ps
+  st=$(sed -n 's/^status=//p' "$f" 2>/dev/null); act=$(sed -n 's/^action=//p' "$f" 2>/dev/null)
+  pid=$(sed -n 's/^pid=//p' "$f" 2>/dev/null); ps=$(sed -n 's/^pid_start=//p' "$f" 2>/dev/null)
+  [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && return 0
+  { [ "$st" = running ] && [ -z "$(sed -n 's/^ending=//p' "$f")" ]; } || [ "$st" = interrupted ] || return 1
+  [ "$act" != plan ] && [ "$act" != cleanup ]
+}
 # job_state <uuid>: the state of a job of this host's manager, for another job that found its group lock:
-# STATUS= ACTION= ERROR= TASK= ALIVE=yes|no HELD=yes|no (HELD: it keeps the lock until it is rolled back)
+# STATUS= ACTION= ERROR= TASK= ALIVE=yes|no HELD=yes|no (HELD: job_holds)
 node_job_state() {
-  local d="$CUBRID/tmp/ha_add_nodes/$1" st act err task pid ps lh alive=no held=no
+  local d="$CUBRID/tmp/ha_add_nodes/$1" st act err task pid ps alive=no held=no
   if [ ! -f "$d/job" ]; then printf 'STATUS=missing\nALIVE=no\nHELD=no\n'; return 0; fi
   st=$(sed -n 's/^status=//p' "$d/job"); act=$(sed -n 's/^action=//p' "$d/job"); err=$(sed -n 's/^error=//p' "$d/job")
   task=$(sed -n 's/^task=//p' "$d/job"); pid=$(sed -n 's/^pid=//p' "$d/job"); ps=$(sed -n 's/^pid_start=//p' "$d/job")
-  lh=$(sed -n 's/^lock_held=//p' "$d/job")
   [ -n "$pid" ] && [ -n "$ps" ] && [ "$(proc_start "$pid")" = "$ps" ] && alive=yes
   # died after deciding its end (ending, written before it let go of the locks): that end, else interrupted
   if [ "$st" = running ] && [ $alive = no ]; then st=$(sed -n 's/^ending=//p' "$d/job"); st=${st:-interrupted}; fi
-  if [ $alive = yes ] || [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }; then held=yes; fi
+  job_holds "$d/job" && held=yes
   printf 'STATUS=%s\nACTION=%s\nERROR=%s\nTASK=%s\nALIVE=%s\nHELD=%s\n' "${st:-unknown}" "$act" "$err" "$task" "$alive" "$held"
 }
 # apply_rows <db> <copy folder>...: is there an applied position (db_ha_apply_info) for that log copy path in this
@@ -1576,7 +1585,7 @@ shift
 exec 4<&- 2>/dev/null
 
 # mark_interrupted <script arguments>: the script ended without its last state (killed): the job file says so, with
-# the error and what to do, instead of status=running (the lock stays held until the job is rolled back)
+# the error and what to do, instead of status=running (its locks stay until the job is rolled back)
 mark_interrupted() {
   local a prev="" jd="" f st step name at tail act
   for a in "$@"; do [ "$prev" = --job-dir ] && jd=$a; prev=$a; done
@@ -1782,7 +1791,7 @@ NODE_SCRIPT_L="$CUBRID/share/cms/ha_task.sh"
 CANCEL=0
 IN_ROLLBACK=0
 # D21: a cancel during the rollback (RB_CANCEL): the rollback stops before its next undo line, or at once in a start
-# it waits for (that start is ended there); the job ends as rollback_cancelled and keeps the lock
+# it waits for (that start is ended there); the job ends as rollback_cancelled
 RB_CANCEL=0 RB_STOP_STEP="" RB_STOP_NODE=""
 
 usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options] (see the head of the file)"; }
@@ -1864,7 +1873,7 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >> "$LOG"; }
 # ------------------------------------------------ job and step state files (read by the manager)
 
 # U15: a reserve the job gives up when a state file cannot be written (its folder's disk is full), so that state, and
-# the end, can still be written; the run stops at the next step (state_write_failed) and holds the lock
+# the end, can still be written; the run stops at the next step (state_write_failed)
 RESERVE="$JOB_DIR/reserve" STATE_WRITE_FAILED=0 RESERVE_MADE=0
 head -c 1048576 /dev/zero > "$RESERVE" 2>/dev/null && RESERVE_MADE=1 || rm -f "$RESERVE"
 # state_failed: a state write failed, here or in a subshell (it let the reserve go)
@@ -1956,23 +1965,14 @@ lock_edit() {   # lock_edit <function>: runs the function with the lock file con
   return $rc
 }
 lock_in_use() {   # 0 when another job holds the lock
-  # running: held while its script lives, and after it died without finishing (interrupted) until that job is rolled
-  # back. blocked: a job stopped with rollback_blocked, held until it is rolled back. Only that job's rollback passes.
-  local w u p t st
+  # running: held while its script lives, and after it died without finishing (job_holds). Only that job's rollback passes
+  local w u p t
   read -r w u p t <<< "$LOCKED"
   [ "$u" = "$UUID" ] && return 1
   case $w in
     running)
       [ "$(proc_start "$p")" = "$t" ] && return 0
-      [[ $u =~ ^[0-9a-f]+$ ]] || return 1
-      st=$(sed -n 's/^status=//p; s/^action=/action /p; s/^ending=/ending /p; s/^lock_held=/lock_held /p' "${JOB_DIR%/*}/$u/job" 2>/dev/null | tr '\n' ' ')
-      # it died after deciding its end (ending), before letting go of this lock: held only if that end keeps it
-      if [[ " $st " == *" ending "* ]] && [[ " $st " != *" ending  "* ]] && [[ " $st " == *" running "* ]]; then
-        [[ " $st " == *" lock_held yes "* || " $st " == *" ending rollback_blocked "* ]]; return
-      fi
-      # a plan changes nothing: it does not hold the lock after it died (interrupted: marked by the watch, ha_task.sh --watch)
-      [[ " $st " == *" running "* || " $st " == *" interrupted "* ]] && [[ " $st " != *" action plan "* ]] && [[ " $st " != *" action cleanup "* ]] ;;
-    blocked) return 0 ;;
+      [[ $u =~ ^[0-9a-f]+$ ]] && job_holds "${JOB_DIR%/*}/$u/job" ;;
     starting) [ $(( $(epoch) - p )) -lt 60 ] ;;
     *) return 1 ;;
   esac
@@ -1982,7 +1982,6 @@ lock_take_fn() {
   printf 'running %s %s %s\n' "$UUID" "$$" "$(proc_start $$)" > "$LOCK"
 }
 lock_free_fn() { case $LOCKED in "running $UUID "*) : > "$LOCK" ;; esac; }
-lock_block_fn() { case $LOCKED in "running $UUID "*) printf 'blocked %s\n' "$UUID" > "$LOCK" ;; esac; }
 
 # ------------------------------------------------ agent and remote execution
 
@@ -3317,7 +3316,7 @@ action_for() {
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     job_dir_no_room) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), or make it writable again, then try again (nothing was changed)" ;;
-    state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone; the job kept the lock)" ;;
+    state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone)" ;;
     abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
     sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
@@ -4452,8 +4451,7 @@ rb_touched() {
 # A node where HA did not fully run when the job checked it is not asked (RB_HA_WARN says so), unless the job stopped
 # or restarted HA there: then it is asked, and HA not running there is a warning (RB_HA_WARN_TOUCHED). A node where it ran,
 # that the job never stopped or restarted, and where it does not run now: RB_HA_WARN, not a failure (every undo is
-# done, nothing of the job is left there; holding the HA lock would not bring it back, and a new job refuses a
-# node that is not active or standby anyway). A node the job stopped or restarted: rollback_incomplete as before
+# done, nothing of the job is left there, and a new job refuses a node that is not active or standby anyway). A node the job stopped or restarted: rollback_incomplete as before
 RB_HA_WARN=""
 rb_check_ha() {
   local h i bad="" bf live partial
@@ -4508,7 +4506,7 @@ group_start() {
   shift
   specs=()
   for s in "$@"; do is_abandoned "${s%%/*}" || specs+=("$s"); done
-  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (remove this job's lock with force_unlock first, then start it by hand from the node that has the newest data)"; GS_FAIL_NODE=${1%%/*} GS_FAIL_CMD="group_start"; return 1; fi
+  if is_abandoned "${1%%/*}"; then OUT="the old master ${1%%/*} was abandoned: the HA group is not started by the rollback (start it by hand from the node that has the newest data)"; GS_FAIL_NODE=${1%%/*} GS_FAIL_CMD="group_start"; return 1; fi
   # skipped only when the status surely shows no HA there; no answer stops it anyway (down is idempotent)
   ha_surely_off() { on_node "$1" 60 0 hb_status; [ "$RC" = 0 ] && [[ $OUT != *"HA-Node Info"* ]]; }
   mh=${specs[0]%%/*}
@@ -5532,7 +5530,7 @@ AR_STALLED_WHY="master_start_stalled: another node tried to become the master wh
 AR_STATE_WHY="state_write_failed: the job's folder on this server cannot be written (its disk is full or read-only), and the undo log is kept there too; nothing is undone until there is room again"
 AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed=yes)"
 AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
-AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked, the lock stays); the restart of the HA group from the old master (it stops and starts every node) waits as well, so a group stopped by the job stays stopped until then (group_down)"
+AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked); the restart of the HA group from the old master (it stops and starts every node) waits as well, so a group stopped by the job stays stopped until then (group_down)"
 # auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
 auto_rollback_json() {
   local grp=false why
@@ -5825,8 +5823,8 @@ owner_reach() {
   return 1
 }
 # group_lock <take|check>: the lock line on every node of the job (this host too; abandoned nodes left out). A line of
-# another job is judged by that job's state on its host (job_state): held (running, interrupted, rollback_blocked,
-# or stopped with its changes not undone) refuses this job (busy, lock_owner); ended is "stale": the plan lists it
+# another job is judged by that job's state on its host (job_state): held (job_holds: running, or interrupted) refuses
+# this job (busy, lock_owner); ended is "stale": the plan lists it
 # (stale_locks, confirm clear_stale_locks), run takes it over only with --clear-stale-locks. A holder that cannot be
 # asked (not a node of this job, no answer) counts as held while its machine answers on the network (owner_reach); when
 # it does not, the line is listed as stale with status owner_unreachable and taken over only with
@@ -5888,11 +5886,9 @@ group_lock() {
   fi
   return 0
 }
-# gl_refused_free: on a refusal, the lines taken here are let go; not on a rollback of a job that holds the lock (its
-# lines are the run's, and stay with that job until it is rolled back). The flags of the call that was refused are
+# gl_refused_free: on a refusal, the lines taken here are let go. The flags of the call that was refused are
 # kept (the failure's node, command and output are read from them after, fill_fail), not those of the releases
 gl_refused_free() {
-  if [ "$ACTION" = rollback ] && rb_orig_held; then GL_TAKEN=(); return 0; fi
   local sv=("$OUT" "$RC" "$TIMED_OUT" "$CANCEL_KILLED" "$NO_RESULT" "$MAY_HAVE_RUN" "$CONN_LOST" "$UNSENT_NO_ANSWER" "$LAST_NOT_SENT" "$LAST_ACTION" "$LAST_ARGS" "$JD_LOST")
   group_lock_free
   OUT=${sv[0]} RC=${sv[1]} TIMED_OUT=${sv[2]} CANCEL_KILLED=${sv[3]} NO_RESULT=${sv[4]} MAY_HAVE_RUN=${sv[5]} CONN_LOST=${sv[6]} UNSENT_NO_ANSWER=${sv[7]} LAST_NOT_SENT=${sv[8]} LAST_ACTION=${sv[9]} LAST_ARGS=${sv[10]} JD_LOST=${sv[11]}
@@ -5919,8 +5915,6 @@ undo_pending() { [ -s "$UNDO" ] && awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 =
 # group_down: a full restart stopped the group and the old master was not seen active since, or a rollback's
 # group_start stopped it (rb_down_at) and it did not become active again
 group_down() { { [ -n "${JOB[full_down_at]:-}" ] && [ -z "${JOB[full_downtime_sec]:-}" ]; } || [ -n "${JOB[rb_down_at]:-}" ]; }
-# hold_lock <why>: the job keeps the HA lock (other jobs are refused) until it is rolled back. A job never lets the
-# lock go while the HA group is stopped, nor with changes not undone (another job would work on top of them)
 # group_down_note: "The HA group is stopped (since <when the old master stopped>)"; once the old master's HA start was
 # sent (master_start_at), it may run there: "..., except <old master>, whose HA start was sent at <when> ..."
 group_down_note() {
@@ -5933,8 +5927,8 @@ group_down_note() {
     printf 'The HA group is stopped (since %s)' "$(fmt_at "$since")"
   fi
 }
-hold_lock() {
-  JOB[lock_held]=yes
+# undo_note <why>: a job that stopped with the HA group stopped or with changes not undone: said first in what to do
+undo_note() {
   local a
   if group_down; then
     JOB[group_down]=yes
@@ -5943,17 +5937,14 @@ hold_lock() {
     local gs
     gs=$(awk -F'\t' '$1 == "U" && $5 == "group_start" { print $4; exit }' "$UNDO" 2>/dev/null); gs=${gs:-$MASTER_HOST}
     if [ -n "$gs" ] && is_abandoned "$gs"; then
-      a+=" and the old master $gs was left out of the rollback, so the rollback does not start the group: remove this job's lock first (force_unlock, below), then start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
+      a+=" and the old master $gs was left out of the rollback, so the rollback does not start the group: start HA by hand, first on the node with the newest data (cubrid heartbeat start), then on the others"
     else
       a+=": roll this job back (action rollback) to start it again from the old master"
     fi
   else
-    a="This job keeps the HA lock until it is rolled back (action rollback): $1"
+    a="Roll this job back (action rollback): $1"
   fi
-  # the way out when the rollback cannot finish: the lock goes first (while it is held the manager refuses HA start,
-  # stop and the setting saves), then HA is started by hand
-  local u="If the rollback cannot finish: check HA on every node, then remove the lock first with action force_unlock and confirm yes (nothing is undone by it; while the lock is held the manager refuses HA start, stop and saving the HA settings); without the manager, on $L set status=force_unlocked and lock_held=no in \$CUBRID/tmp/ha_add_nodes/$UUID/job and empty \$CUBRID/tmp/ha_add_nodes/lock, then remove the line of job $UUID from \$CUBRID/tmp/ha_add_nodes/group_lock on every node of the job; then start HA by hand where it should run"
-  JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}. $u"
+  JOB[error_action]="$a${JOB[error_action]:+. }${JOB[error_action]:-}"
 }
 
 # rb_incomplete: rollback_incomplete with the node, the undo that failed (or the HA check) and what to do
@@ -5980,7 +5971,7 @@ rb_incomplete() {
   if [ -n "$RB_FAILS" ]; then
     JOB[error_action]="Undoing ${JOB[rollback_failed_command]} failed on $RB_FAIL_NODE (${RB_FAIL_OUT:-no output}): fix the cause on that node (cubrid heartbeat status, the logs in \$CUBRID/log), then roll this job back again; what was undone is skipped and the rest (unrestored) is tried again"
   elif [ -n "$RB_HA_NODES" ]; then
-    JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there (the manager's HA start is refused while this job holds the lock), then roll this job back again (it only checks HA again and lets the lock go)"
+    JOB[error_action]="Every change was undone, but HA does not run on $RB_HA_NODES: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there, then roll this job back again (it only checks HA again)"
   else
     JOB[error_action]=$(action_for rollback_incomplete)
   fi
@@ -6007,27 +5998,16 @@ rb_result() {
   return 0
 }
 
-# rb_orig_held: the job being rolled back held the HA lock (as job_state judges it), from its file before this rollback
-rb_orig_held() {
-  local f="$JOB_DIR/job.before_rollback" st act lh
-  [ -s "$f" ] || return 1
-  st=$(sed -n 's/^status=//p' "$f" | head -1); act=$(sed -n 's/^action=//p' "$f" | head -1); lh=$(sed -n 's/^lock_held=//p' "$f" | head -1)
-  # its script is gone (the manager let this rollback start): its decided end, else interrupted
-  [ "$st" = running ] && { st=$(sed -n 's/^ending=//p' "$f" | head -1); st=${st:-interrupted}; }
-  [ "$lh" = yes ] || [ "$st" = rollback_blocked ] || { [ "$st" = interrupted ] && [ "$act" != plan ] && [ "$act" != cleanup ]; }
-}
 # rb_not_started <status>: a rollback that failed before it undid anything (the group lock refused, a check failed)
-# leaves the job as it was: its file comes back with the reason added, its lock stays held (blocked) if it held it,
-# its group lock lines stay
+# leaves the job as it was: its file comes back with the reason added; the locks go as at every end
 rb_not_started() {
-  local code=${JOB[error]:-$1} msg=${JOB[message]:-} act ok=0 kvl k
+  local code=${JOB[error]:-$1} msg=${JOB[message]:-} act kvl k
   # the job that held the group lock and refused this rollback (busy): kept apart from the job's own lock_owner_*
   local -A owner=([host]=${JOB[lock_owner_host]:-} [uuid]=${JOB[lock_owner_uuid]:-} [job]=${JOB[lock_owner_job]:-} [status]=${JOB[lock_owner_status]:-})
   act=$(action_for "$code")
   [ -n "${JOB[error_action]:-}" ] && act=${JOB[error_action]}
-  if rb_orig_held; then lock_edit lock_block_fn; ok=1; else lock_edit lock_free_fn; fi
-  # GL_TAKEN: lines this rollback added on nodes; a held job keeps them with its own, otherwise they go
-  [ $ok = 0 ] && [ ${#GL_TAKEN[@]} -gt 0 ] && group_lock_free
+  lock_edit lock_free_fn
+  [ ${#GL_TAKEN[@]} -gt 0 ] && group_lock_free
   local cf=${JOB[changed_files]:-}
   JOB=()
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_rollback"
@@ -6054,10 +6034,10 @@ rb_not_started() {
 blocked_action() {
   local ag=${4:+ again}
   case $3 in
-    connection_gone) echo "The connection to $1 is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then" ;;
-    still_running) echo "A command still runs on $1 ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag; other HA jobs stay locked until then" ;;
-    check_failed) echo "Whether a command still runs on $1 could not be checked ($2): look on that node (ps -ef), then roll this job back$ag; other HA jobs stay locked until then" ;;
-    *) echo "No answer from $1: a command may still run there ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag; other HA jobs stay locked until then" ;;
+    connection_gone) echo "The connection to $1 is gone (the job cannot log in again): check the network and the node, then roll this job back with the passwords" ;;
+    still_running) echo "A command still runs on $1 ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag" ;;
+    check_failed) echo "Whether a command still runs on $1 could not be checked ($2): look on that node (ps -ef), then roll this job back$ag" ;;
+    *) echo "No answer from $1: a command may still run there ($2): wait until it ends there (ps -ef on that node), then roll this job back$ag" ;;
   esac
 }
 
@@ -6074,22 +6054,21 @@ finish() {   # finish <status>
   rm -f "$RESERVE"   # its room is for the end's state
   # a rollback that undid nothing leaves the job as it was
   [ "$ACTION" = rollback ] && [ "${RB_BEGUN:-0}" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ] && rb_not_started "$1"
-  # a job that stopped without undoing what it changed (or with the group stopped) keeps the lock
+  # a job that stopped without undoing what it changed (or with the group stopped): the rollback is said first
   case $1 in fail|cancelled)
-    if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
-      hold_lock "changes were made and not undone"
-    fi
-    # nothing to undo: the lock goes, so the general advice (roll back, the lock is kept) is replaced
-    if [ "$ACTION" = run ] && [ "${JOB[lock_held]:-}" != yes ] && [ "${JOB[error_action]:-}" = "$(action_for "${JOB[error]:-}")" ]; then
+    if [ "$ACTION" = run ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
+      undo_note "changes were made and not undone"
+    # nothing to undo: the general advice (roll back) is replaced
+    elif [ "$ACTION" = run ] && [ "${JOB[error_action]:-}" = "$(action_for "${JOB[error]:-}")" ]; then
       case ${JOB[error]:-} in
-        cancelled) JOB[error_action]="Cancelled before anything was changed: there is nothing to roll back, and the HA lock is released" ;;
-        state_write_failed) JOB[error_action]="Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then run again (nothing was changed, and the HA lock is released)" ;;
+        cancelled) JOB[error_action]="Cancelled before anything was changed: there is nothing to roll back" ;;
+        state_write_failed) JOB[error_action]="Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then run again (nothing was changed)" ;;
       esac
     fi ;;
   rollback_failed)
-    { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback did not finish" ;;
+    { [ -n "${JOB[unrestored]:-}" ] || group_down || [ "${JOB[error]:-}" = rollback_incomplete ]; } && undo_note "the rollback did not finish" ;;
   rollback_cancelled)
-    [ "${JOB[lock_held]:-}" != yes ] && hold_lock "the rollback was cancelled" ;;
+    undo_note "the rollback was cancelled" ;;
   esac
   if [ "$1" = rollback_blocked ]; then
     # what blocks: the command that may still run, and where (an undo that did not answer, or the job's own last one)
@@ -6100,9 +6079,9 @@ finish() {   # finish <status>
     # the job folder full as well: both said (with a gone connection the rollback needs the passwords again)
     if [ "${RB_JD_FULL:-0}" = 1 ]; then
       if [ "${JOB[blocked_reason]}" = connection_gone ]; then
-        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there), and the connection to $bn is gone (the job cannot log in again): free room on that disk (or make it writable again), check the network and the node, then roll this job back with the passwords; other HA jobs stay locked until then"
+        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there), and the connection to $bn is gone (the job cannot log in again): free room on that disk (or make it writable again), check the network and the node, then roll this job back with the passwords"
       else
-        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back${ag:+ again}; other HA jobs stay locked until then"
+        JOB[error_action]="The job's folder on this server cannot be written (the disk of \$CUBRID/tmp/ha_add_nodes is full or read-only), so the rollback stopped while ${JOB[blocked_command]} on $bn was not followed (it may still run there): free room on that disk (or make it writable again), then roll this job back${ag:+ again}"
       fi
     fi
     # blocked with the HA group stopped (the run's full restart, or this rollback's group_start): said first
@@ -6112,18 +6091,15 @@ finish() {   # finish <status>
   if [ ${#ABANDON[@]} -gt 0 ]; then
     JOB[error_action]="${JOB[error_action]:+${JOB[error_action]}. }What this job changed on ${ABANDON[*]} was not undone (listed in abandoned). If such a machine comes back, cubrid service start there starts HA with the job's settings (heartbeat in service= of [service] in cubrid.conf): before it starts again, remove heartbeat from service= there (or run cubrid heartbeat stop there at once), then put back the listed files by hand"
   fi
-  # the locks first, the final state last: a status call that sees the job ended ends its ssh connections, and the
-  # group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
+  # the locks go at every end, first, the final state last: a status call that sees the job ended ends its ssh
+  # connections, and the group lock lines on the other nodes would stay. The end is decided before (ending): killed in between, the job
   # is seen with that end (the watch, the manager, job_state), not as interrupted
   # no room for a new file: the line is added to the one there (a few bytes, usually in its last block), so the job
   # is not taken as killed (interrupted) after it ended
   JOB[ending]=$1; job_write || { printf 'ending=%s\n' "$1" >> "$JOB_DIR/job"; } 2>/dev/null || log "the end ($1) could not be written to the job file"
-  if [ "$1" = rollback_blocked ] || [ "${JOB[lock_held]:-}" = yes ]; then lock_edit lock_block_fn
-  else
-    # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
-    { [ ${#GL_TAKEN[@]} -gt 0 ] || [ "$ACTION" = rollback ]; } && [ "${GL_SKIP_FREE:-0}" = 0 ] && group_lock_free
-    lock_edit lock_free_fn
-  fi
+  # the group lock: a plan held none; a job let go everywhere (a rollback: also the lines the run left)
+  { [ ${#GL_TAKEN[@]} -gt 0 ] || [ "$ACTION" = rollback ]; } && [ "${GL_SKIP_FREE:-0}" = 0 ] && group_lock_free
+  lock_edit lock_free_fn
   JOB[status]=$1; JOB[phase]=done; JOB[ended_at]=$(epoch); JOB[detail]=""
   job_write
   close_masters
@@ -6260,7 +6236,7 @@ if [ "$ACTION" = rollback ]; then
   unset 'JOB[step_no]' 'JOB[step_name]'
   rollback_all; rb=$?
   # blocked before its first undo (a node where a command may still run holds every line back): nothing was sent, so
-  # the rollback did not start and the job is left as it was (its status, its lock)
+  # the rollback did not start and the job is left as it was (its status)
   if [ $rb = 2 ] && [ "$RB_BEGUN" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ]; then
     [ -s "$JOB_DIR/steps.before_rollback" ] && mv -f "$JOB_DIR/steps.before_rollback" "$JOB_DIR/steps"
     JOB[error]=${RB_BLOCK_REASON:-no_answer} JOB[message]=$RB_NOTE
@@ -6570,7 +6546,7 @@ if [ "$AUTO_ROLLBACK" = 0 ] || [ "$FAIL_CODE" = master_start_stalled ] || [ "$FA
 fi
 if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   # a command did not come back and may still run: nothing is undone on top of it; the user checks the node
-  # and calls rollback (the lock stays until then). Reported as a stop without the automatic rollback: the changes
+  # and calls rollback. Reported as a stop without the automatic rollback: the changes
   # so far and the command that may still run (remote_maybe_running)
   report_stop "$failed_at"
   JOB[undone]=no JOB[auto_rollback_result]=rollback_blocked JOB[auto_rollback_note]=$AR_BLOCKED_WHY
@@ -6578,9 +6554,9 @@ if [ "$FAIL_CODE" = no_response ] || [ "${STOP_BLOCKED:-0}" = 1 ]; then
   if [ "$CONN_LOST" = 1 ]; then
     RB_BLOCK_REASON=${RB_BLOCK_REASON:-connection_gone}
     if [ "${LAST_ACTION#* }" = watch ]; then
-      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} (stopped by the job, watched while the old master was not active) broke, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked, the lock stays)"
+      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} (stopped by the job, watched while the old master was not active) broke, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked)"
     else
-      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} broke while ${LAST_ACTION#* } may still run there, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked, the lock stays)"
+      JOB[auto_rollback_note]="connection_gone: the connection to ${LAST_ACTION%% *} broke while ${LAST_ACTION#* } may still run there, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): nothing is undone; roll this job back with the passwords (rollback_blocked)"
     fi
   fi
   RB_BLOCK_REASON=${RB_BLOCK_REASON:-no_answer}
@@ -6594,7 +6570,6 @@ if [ ${#RB_CHANGED[@]} -gt 0 ]; then
   JOB[changed_files]="${RB_CHANGED[*]}" JOB[undone]=no JOB[auto_rollback_result]=not_run
   JOB[auto_rollback_note]="$AR_CHANGED_WHY (${RB_CHANGED[*]})"
   JOB[error_action]="Nothing was undone automatically. $(action_for changed_after_job)"
-  hold_lock "files this job changed were changed again after it: ${RB_CHANGED[*]}"
   finish fail
 fi
 JOB[undone]=yes
@@ -6604,10 +6579,9 @@ if [ $rb = 0 ]; then
   if ! rb_check_ha; then
     JOB[message]="$FAIL_MSG; undone, but $RB_NOTE"; JOB[undone]=partly JOB[auto_rollback_result]=rollback_failed
     JOB[rollback_failed_node]=$RB_FAIL_NODE JOB[rollback_failed_command]=$RB_FAIL_CMD JOB[rollback_failed_output]=$RB_FAIL_OUT
-    # as a rollback by hand in the same case (rollback_incomplete): the lock stays until HA runs again there and
-    # the job is rolled back once more (the error stays the run's own cause)
-    JOB[error_action]="Every change was undone automatically, but HA does not run on ${RB_HA_NODES:-$RB_FAIL_NODE}: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there (the manager's HA start is refused while this job holds the lock), then roll this job back (it only checks HA again and lets the lock go)"
-    [ "${JOB[lock_held]:-}" = yes ] || hold_lock "HA has to run again on ${RB_HA_NODES:-$RB_FAIL_NODE} first"
+    # as a rollback by hand in the same case (rollback_incomplete): HA runs again there, then the job is rolled back
+    # once more (the error stays the run's own cause)
+    JOB[error_action]="Every change was undone automatically, but HA does not run on ${RB_HA_NODES:-$RB_FAIL_NODE}: check there why (cubrid heartbeat status, the logs in \$CUBRID/log) and start it with cubrid heartbeat start in a shell there, then roll this job back (it only checks HA again)"
     finish rollback_failed
   fi
   rm -f "$JOB_DIR/restart_pending"
