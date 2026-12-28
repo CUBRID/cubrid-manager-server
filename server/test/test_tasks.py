@@ -554,7 +554,10 @@ helper_procs = []
 #                                  broker_setparam, which rewrites the whole
 #                                  file with it. The file must hold the same
 #                                  lines after the response; otherwise it is
-#                                  put back and the case fails. Only for sets
+#                                  put back and the case fails. When the file
+#                                  is not UTF-8, which JSON cannot carry, the
+#                                  request is not sent and is recorded as
+#                                  skipped, which is not a failure. Only for sets
 #                                  that run on the CMS host; --dump refuses a
 #                                  case that has it
 #
@@ -687,24 +690,42 @@ def file_mode_mismatch(modes):
 
 
 def split_conf_lines(content):
-    """The lines of a conf file, whether or not the last one ends in a newline."""
-    lines = content.decode(errors="replace").split("\n")
-    if lines[-1] == "":
+    """The lines of a conf file, whether or not the last one ends in a newline.
+
+    Bytes in, bytes out: decoding with replacement characters would hide that
+    a byte was lost.
+    """
+    lines = content.split(b"\n")
+    if lines[-1] == b"":
         lines.pop()
     return lines
 
 
-def restore_changed_conf(path, content):
-    """Put a "test_confdata_file" back if its lines are not those of `content`.
+def confdata_of(content):
+    """The lines of a conf file as "confdata", or None when it is not UTF-8.
 
-    Returns whether they had changed.
+    A JSON request cannot carry other bytes, so writing such a file back would
+    change it.
+    """
+    try:
+        return [line.decode("utf-8") for line in split_conf_lines(content)]
+    except UnicodeDecodeError:
+        return None
+
+
+def restore_changed_conf(path, content):
+    """Put a "test_confdata_file" back to the exact bytes of `content`.
+
+    Returns whether its lines had changed; a newline added after the last line
+    is put back too, but is not a change.
     """
     with open(path, "rb") as f:
-        if split_conf_lines(f.read()) == split_conf_lines(content):
-            return False
+        current = f.read()
+    if current == content:
+        return False
     with open(path, "wb") as f:
         f.write(content)
-    return True
+    return split_conf_lines(current) != split_conf_lines(content)
 
 
 def judged_status(data, expected, note_text=None, no_text=None, body="",
@@ -1184,7 +1205,11 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         if req_confdata_file is not None:
             with open(req_confdata_file, "rb") as f:
                 conf_content = f.read()
-            req["confdata"] = split_conf_lines(conf_content)
+            req["confdata"] = confdata_of(conf_content)
+            if req["confdata"] is None:
+                record_skip(label, taskfile, req.get("task", name),
+                            "%s is not UTF-8" % req_confdata_file)
+                continue
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
