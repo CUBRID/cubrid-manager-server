@@ -204,13 +204,36 @@ conf_pairs() {
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
 }
 
-# ha_mode as the engine takes it (sysprm_load_and_init_internal): cubrid.conf's ([@<db>] first, when a database is
-# given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode, if it has one, wins
+# an ha_mode value as the engine takes it (ha_mode_words in any case, else a number 0-5): off, on (fail-back, role-change,
+# 3, 4) or replica (5); empty when not set or not a value the engine takes
+ha_mode_norm() {
+  case ${1,,} in
+    off|no|n|0|false) printf off ;;
+    yes|y|1|true|on|fail-back|role-change|3|4) printf on ;;
+    r|repl|replica|2|5) printf replica ;;
+  esac
+}
+# the ha_mode cubrid_ha.conf sets for this host: [%<host>|*], then [%<host>|<user>] (read by the engine after its
+# [common] while HA stays on; the engine takes the user from getlogin, here the account)
+ha_host_mode() {
+  local f="$CUBRID/conf/cubrid_ha.conf" h m="" v
+  h=$(hostname 2>/dev/null) && [ -n "$h" ] || return 0
+  v=$(conf_get "$f" "[%$h|*]" ha_mode); [ -z "$v" ] || m=$v
+  v=$(conf_get "$f" "[%$h|$(id -un)]" ha_mode); [ -z "$v" ] || m=$v
+  printf '%s' "$m"
+}
+# ha_mode as the engine takes it (sysprm_load_and_init_internal), as off, on or replica (ha_mode_norm): cubrid.conf's
+# ([@<db>] first, when a database is given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode
+# wins: [common], then the sections of this host while HA stays on
 ha_mode_of() {
-  local m="" h
+  local m="" v
   [ -n "${1:-}" ] && m=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$1]" ha_mode)
   [ -n "$m" ] || m=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
-  case ${m,,} in on|yes|replica) h=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$h" ] || m=$h ;; esac
+  m=$(ha_mode_norm "$m")
+  if [ "$m" = on ] || [ "$m" = replica ]; then
+    v=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$v" ] || m=$(ha_mode_norm "$v")
+    if [ "$m" = on ] || [ "$m" = replica ]; then v=$(ha_host_mode); [ -z "$v" ] || m=$(ha_mode_norm "$v"); fi
+  fi
   printf '%s' "$m"
 }
 
@@ -447,6 +470,7 @@ node_info() {
   echo "HA_MODE=$(ha_mode_of)"
   local f="$CUBRID/conf/cubrid_ha.conf"
   echo "HA_CONF_MODE=$(conf_get "$f" "[common]" ha_mode)"
+  echo "HA_HOST_MODE=$(ha_host_mode)"
   echo "HA_NODE_LIST=$(conf_get "$f" "[common]" ha_node_list)"
   echo "HA_REPLICA_LIST=$(conf_get "$f" "[common]" ha_replica_list)"
   echo "HA_DB_LIST=$(conf_get "$f" "[common]" ha_db_list)"
@@ -1719,13 +1743,36 @@ conf_pairs() {
     END { for (j=1; j<=n; j++) printf "%s\t%s\n", order[j], seen[order[j]] }' "$1" 2>/dev/null
 }
 
-# ha_mode as the engine takes it (sysprm_load_and_init_internal): cubrid.conf's ([@<db>] first, when a database is
-# given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode, if it has one, wins
+# an ha_mode value as the engine takes it (ha_mode_words in any case, else a number 0-5): off, on (fail-back, role-change,
+# 3, 4) or replica (5); empty when not set or not a value the engine takes
+ha_mode_norm() {
+  case ${1,,} in
+    off|no|n|0|false) printf off ;;
+    yes|y|1|true|on|fail-back|role-change|3|4) printf on ;;
+    r|repl|replica|2|5) printf replica ;;
+  esac
+}
+# the ha_mode cubrid_ha.conf sets for this host: [%<host>|*], then [%<host>|<user>] (read by the engine after its
+# [common] while HA stays on; the engine takes the user from getlogin, here the account)
+ha_host_mode() {
+  local f="$CUBRID/conf/cubrid_ha.conf" h m="" v
+  h=$(hostname 2>/dev/null) && [ -n "$h" ] || return 0
+  v=$(conf_get "$f" "[%$h|*]" ha_mode); [ -z "$v" ] || m=$v
+  v=$(conf_get "$f" "[%$h|$(id -un)]" ha_mode); [ -z "$v" ] || m=$v
+  printf '%s' "$m"
+}
+# ha_mode as the engine takes it (sysprm_load_and_init_internal), as off, on or replica (ha_mode_norm): cubrid.conf's
+# ([@<db>] first, when a database is given); when that turns HA on, cubrid_ha.conf is read after it, and its ha_mode
+# wins: [common], then the sections of this host while HA stays on
 ha_mode_of() {
-  local m="" h
+  local m="" v
   [ -n "${1:-}" ] && m=$(conf_get "$CUBRID/conf/cubrid.conf" "[@$1]" ha_mode)
   [ -n "$m" ] || m=$(conf_get "$CUBRID/conf/cubrid.conf" "[common]" ha_mode)
-  case ${m,,} in on|yes|replica) h=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$h" ] || m=$h ;; esac
+  m=$(ha_mode_norm "$m")
+  if [ "$m" = on ] || [ "$m" = replica ]; then
+    v=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_mode); [ -z "$v" ] || m=$(ha_mode_norm "$v")
+    if [ "$m" = on ] || [ "$m" = replica ]; then v=$(ha_host_mode); [ -z "$v" ] || m=$(ha_mode_norm "$v"); fi
+  fi
   printf '%s' "$m"
 }
 
@@ -2534,6 +2581,8 @@ st_precheck() {
     for db in "${D[@]}"; do
       [ -z "$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)" ] || { fail precheck_failed "cubrid.conf sets ha_mode in [@$db]; remove it first"; return 1; }
     done
+    # once HA is on, an ha_mode in this host's section of cubrid_ha.conf wins over [common], which the job sets
+    [ -z "$(ha_host_mode)" ] || { fail precheck_failed "cubrid_ha.conf sets ha_mode in the section of this host ([%$(hostname)|...]), which wins over [common] once HA is on; the job sets ha_mode in [common] only: move it to [common] or remove it first"; return 1; }
     NODE_LIST="$HA_GROUP@$L"; REPLICA_LIST=""; SYNC_MODE=sync
     OTHERS_UP=() SINGLES=()
     for x in "${UP_BEFORE[@]}"; do [[ " ${D[*]} " == *" $x "* ]] || OTHERS_UP+=("$x"); done
@@ -3202,6 +3251,8 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
       fail new_node_in_ha "$h: already set up for HA (ha_mode=${ham:-off}, ha_node_list=${hnl:-none}, ha_replica_list=${hrl:-none}, heartbeat running: $hb); a new node has to be a server without HA settings"
       return 1
     fi
+    # once HA is on, an ha_mode in the node's own section of cubrid_ha.conf wins over [common], which the job sets
+    [ -z "$(kv "$ni" HA_HOST_MODE)" ] || { fail precheck_failed "$h: cubrid_ha.conf sets ha_mode in the section of that host ([%<host>|...]), which wins over [common] once HA is on; the job sets ha_mode in [common] only: move it to [common] or remove it there first"; return 1; }
     for db in "${D[@]}"; do
       [[ " $servers " != *" $db "* ]] || { fail slave_db_running "$h: database $db is running there; stop it first"; return 1; }
     done
