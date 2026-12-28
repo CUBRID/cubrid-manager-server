@@ -5414,6 +5414,31 @@ admin_conf_files (void)
   return files;
 }
 
+/*
+ * Broker configuration file (cubrid_broker.conf).
+ *
+ * Configuring brokers requires AU_BRK, which DBC and DBO do not include. The
+ * file tasks are open to DBC and DBO, so no file task writes, empties or
+ * deletes this file, whatever the caller's authority: broker_setparam and
+ * deletebroker change it, and setsysparam for a user who also has AU_BRK. Any
+ * task may still read it.
+ */
+static std::vector<std::string>
+broker_conf_files (void)
+{
+  std::vector<std::string> files;
+  char buf[PATH_MAX];
+
+  buf[0] = '\0';
+  cm_get_broker_file (UC_FID_CUBRID_BROKER_CONF, buf);
+  if (buf[0] != '\0')
+    {
+      files.push_back (buf);
+    }
+
+  return files;
+}
+
 #if defined (WINDOWS)
 /*
  * win_final_path () - the name Windows itself gives the existing file or
@@ -5704,6 +5729,25 @@ is_admin_conf_file (const char *path)
 }
 
 /*
+ * is_broker_conf_file () - `path` is cubrid_broker.conf (see
+ *   broker_conf_files ()), also when written another way, as in
+ *   is_admin_conf_file (). setsysparam requires AU_BRK for such a path; the
+ *   file tasks refuse it with FOR_WRITE. False for an invalid file name.
+ */
+bool
+is_broker_conf_file (const char *path)
+{
+  std::string expanded_path;
+
+  if (path == NULL || !is_valid_filename (path, expanded_path))
+    {
+      return false;
+    }
+
+  return is_one_of_files (broker_conf_files (), expanded_path);
+}
+
+/*
  * Program directories of CUBRID: no file task may write, empty or delete
  * anything in them. They hold the executables (bin), the shared libraries
  * (lib) and the jars of the PL server (java); overwriting one, even with
@@ -5761,11 +5805,15 @@ overlaps_cubrid_program_dir (const std::string &dir)
   return NULL;
 }
 
-/* reasons for refusing an admin configuration file in a file task */
+/* reasons for refusing an admin or broker configuration file in a file task */
 #define ADMIN_CONF_FILE_ERROR \
   "cm.conf and databases.txt can be changed only by an admin with setsysparam"
 #define ADMIN_CONF_DIR_ERROR \
   "the directory contains cm.conf or databases.txt"
+#define BROKER_CONF_FILE_ERROR \
+  "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+#define BROKER_CONF_DIR_ERROR \
+  "the directory contains cubrid_broker.conf"
 
 static void
 set_path_error (char *_dbmt_error, const char *reason, const char *path)
@@ -5783,6 +5831,30 @@ set_program_dir_error (char *_dbmt_error, const char *dir, const char *path)
   std::string reason = std::string ("writing under $CUBRID/") + dir + " is not allowed";
 
   set_path_error (_dbmt_error, reason.c_str (), path);
+}
+
+/*
+ * is_writable_conf_path () - `expanded_path` is neither an admin configuration
+ *   file (cm.conf, databases.txt) nor the broker configuration file
+ *   (cubrid_broker.conf), which only their own tasks may write. `path` is the
+ *   path as given, for the error message.
+ */
+static bool
+is_writable_conf_path (const std::string &expanded_path, const char *path, char *_dbmt_error)
+{
+  if (is_one_of_files (admin_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
+      return false;
+    }
+
+  if (is_one_of_files (broker_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, BROKER_CONF_FILE_ERROR, path);
+      return false;
+    }
+
+  return true;
 }
 
 /*
@@ -5831,9 +5903,10 @@ check_base_path (const char *path, std::string &expanded_path, char *_dbmt_error
  *   FOR_WRITE: the task writes, empties or deletes the file (writeandsaveconf,
  *     writeprivatedata, resetlog, removelog). In addition, `path` must not be
  *     under a program directory ($CUBRID/bin, lib, java) nor be an admin
- *     configuration file (cm.conf, databases.txt; see admin_conf_files ()).
- *     No file task writes those two files; setsysparam does, for an admin
- *     only, and checks that itself.
+ *     configuration file (cm.conf, databases.txt; see admin_conf_files ()) or
+ *     the broker configuration file (cubrid_broker.conf; see
+ *     broker_conf_files ()). No file task writes those files; setsysparam
+ *     does, for an admin only or a user with AU_BRK, and checks that itself.
  *     Whether the file is executable is not checked here, as it can change
  *     before the task opens the file: a task that replaces the contents of a
  *     file checks the file it has opened (ut_open_for_content_write ()).
@@ -5860,13 +5933,7 @@ is_authorized_filename (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_
       return false;
     }
 
-  if (is_one_of_files (admin_conf_files (), expanded_path))
-    {
-      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
-      return false;
-    }
-
-  return true;
+  return is_writable_conf_path (expanded_path, path, _dbmt_error);
 }
 
 /*
@@ -5878,7 +5945,7 @@ is_authorized_filename (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_
  *   FOR_WRITE: the task writes into or deletes the tree (the destination of
  *     copyfolder, deletefolder). In addition, the tree must not overlap a
  *     program directory ($CUBRID/bin, lib, java) nor hold an admin
- *     configuration file (cm.conf, databases.txt).
+ *     configuration file (cm.conf, databases.txt) or cubrid_broker.conf.
  */
 bool
 is_authorized_dirname (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_dbmt_error)
@@ -5911,6 +5978,12 @@ is_authorized_dirname (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_d
   if (contains_admin_conf_file (expanded_path))
     {
       set_path_error (_dbmt_error, ADMIN_CONF_DIR_ERROR, path);
+      return false;
+    }
+
+  if (contains_one_of_files (broker_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, BROKER_CONF_DIR_ERROR, path);
       return false;
     }
 
@@ -6083,9 +6156,8 @@ is_authorized_db_path (const char *path, const char *dbname, char *_dbmt_error)
       return false;
     }
 
-  if (is_one_of_files (admin_conf_files (), expanded_path))
+  if (!is_writable_conf_path (expanded_path, path, _dbmt_error))
     {
-      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
       return false;
     }
 
