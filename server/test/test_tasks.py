@@ -224,6 +224,12 @@ VOLATILE_PATTERNS = (
     # before reaching the case. Masking the number keeps the shape of the dump
     # comparable -- a section that stops being reported is still caught.
     (re.compile(r"^(\s*[A-Za-z][A-Za-z0-9_ ]*:[ \t]{2,})\d+$"), r"\1<count>"),
+    # The plan cache limits of plandump, "Memory Hard Limit:    171.88 MB".
+    # The engine derives them from max_plan_cache_entries with a formula of its
+    # own, so they change with the engine build, not with CMS. The unit stays,
+    # and so does the memory in use, which is 0 right after plandrop.
+    (re.compile(r"^(\s*(?:Memory Hard Limit|Max Plan Size):[ \t]+)\d+\.\d+(?= MB$)"),
+     r"\1<size>"),
 )
 
 
