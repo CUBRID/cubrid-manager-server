@@ -6471,6 +6471,13 @@ fi
 # the arguments and descriptor 5 (refused here, with the lock held: a rollback or cleanup leaves the job as it was)
 [ -z "$USAGE_ERR" ] || { JOB[error]=invalid_request; JOB[message]="$USAGE_ERR"; finish fail; }
 [ -z "$FD5_BAD" ] || { JOB[error]=invalid_request; JOB[message]="$FD5_BAD"; finish fail; }
+# A9: the job folder's disk has at least 64 MB free at the start (the state files, the nodes' answers, the logs); less:
+# nothing is done (a rollback or cleanup leaves the job as it was)
+_kb=$(df -Pk "$JOB_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')
+if [[ $_kb =~ ^[0-9]+$ ]] && [ "$_kb" -lt 65536 ]; then
+  JOB[error]=job_dir_no_room JOB[message]="the disk of $JOB_DIR has $(( _kb / 1024 )) MB free, less than 64 MB"
+  JOB[error_action]=$(action_for job_dir_no_room); finish fail
+fi
 # A5: only a successful job kept old databases aside; checked before anything is read (the job stays as it was)
 if [ "$ACTION" = cleanup ] && [ "${PREV_STATUS:-}" != success ]; then
   JOB[error]=not_success_job JOB[message]="only a successful job's kept databases can be removed"; finish fail
