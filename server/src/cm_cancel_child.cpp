@@ -654,15 +654,24 @@ is_live_process_of_group (pid_t pid, pid_t pgid)
 /*
  * check_group () - see if a process of the group pgid is alive
  *
- *   live_pid(out): one of them, for GROUP_ALIVE
+ *   live_pid(in/out): one of them, for GROUP_ALIVE, otherwise 0. The one that
+ *           the last call found, or 0, is given: while it is alive, the other
+ *           processes of the host are not read.
  */
 static GROUP_STATE
 check_group (pid_t pgid, int *live_pid)
 {
   GROUP_STATE state = GROUP_EMPTY;
   struct dirent *entry;
-  DIR *dir = opendir ("/proc");
+  DIR *dir;
 
+  if (*live_pid != 0 && is_live_process_of_group ((pid_t) *live_pid, pgid))
+    {
+      return GROUP_ALIVE;
+    }
+  *live_pid = 0;
+
+  dir = opendir ("/proc");
   if (dir == NULL)
     {
       return GROUP_UNKNOWN;
@@ -713,6 +722,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
   pid_t reaped_pid;
   int sent_signal = 0;
   bool is_left_process_signalled = false;
+  int live_pid = 0;
   long long sent_at = 0;
 
   *exit_status = 0;
@@ -731,7 +741,6 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 
   while (true)
     {
-      int live_pid = 0;
       CHILD_STATE child = check_child (pid);
 
       if (child == CHILD_UNKNOWN)
@@ -765,7 +774,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 	    }
 	  else if (now - sent_at >= grace_msec)
 	    {
-	      if (sent_signal == SIGKILL && (live_pid != 0 || check_group (pid, &live_pid) == GROUP_ALIVE))
+	      if (sent_signal == SIGKILL && check_group (pid, &live_pid) == GROUP_ALIVE)
 		{
 		  control.set_remaining_pid (live_pid);
 		}
