@@ -2042,28 +2042,43 @@ refuse_cancel (const Json::Value &request, Json::Value &response, const async_re
 }
 
 /*
+ * is_async_job_of_other_user () - true if "uuid" of the request names a job
+ *   that another user started. caller must hold cm_mutex.
+ */
+static bool
+is_async_job_of_other_user (const Json::Value &request)
+{
+  INT64 uuid;
+  map < INT64, async_request * > ::const_iterator itor;
+
+  if (!parse_uuid (request["uuid"], uuid))
+    {
+      return false;
+    }
+  itor = request_map.find (uuid);
+  return itor != request_map.end () && request.get ("_ID", "").asString () != itor->second->requester_id;
+}
+
+/*
  * cub_cancel_async_job () - handle a "canceltask": ask for the job "uuid" to
  *   be cancelled. It does not wait for the job to end; gettaskstatus tells
- *   the result. caller must hold cm_mutex.
+ *   the result. `response` is the final answer. caller must hold cm_mutex.
  *
  *   The job can be cancelled by the user who started it and by an
  *   administrator. Anyone else gets "invalid uuid", as from gettaskstatus.
  *
- *   return: true if the request was a canceltask; `response` is then the
- *           final answer to it. false for any other task.
+ *   is_admin(in): the requester is an administrator. It is needed only for a
+ *           job of another user (is_async_job_of_other_user ()), and the
+ *           caller finds it before it takes cm_mutex: dbmt_user_has_auth ()
+ *           can wait long for the lock of cmdb.pass.
  */
-static bool
-cub_cancel_async_job (Json::Value &request, Json::Value &response)
+static void
+cub_cancel_async_job (const Json::Value &request, Json::Value &response, bool is_admin)
 {
   INT64 uuid;
   string requester_id;
   map < INT64, async_request * > ::iterator itor;
   CANCELLABLE_STATE state;
-
-  if (request["task"].asString () != "canceltask")
-    {
-      return false;
-    }
 
   response["task"] = "canceltask";
   reap_stale_async_jobs ();
@@ -2071,30 +2086,30 @@ cub_cancel_async_job (Json::Value &request, Json::Value &response)
   if (!parse_uuid (request["uuid"], uuid))
     {
       refuse_cancel (request, response, NULL, "invalid uuid");
-      return true;
+      return;
     }
 
   itor = request_map.find (uuid);
   if (itor == request_map.end ())
     {
       refuse_cancel (request, response, NULL, "uuid not found");
-      return true;
+      return;
     }
 
   async_request &job = *itor->second;
 
   requester_id = request.get ("_ID", "").asString ();
-  if (requester_id != job.requester_id && !dbmt_user_has_auth (requester_id.c_str (), AU_ADMIN))
+  if (requester_id != job.requester_id && !is_admin)
     {
       refuse_cancel (request, response, &job, "invalid uuid");
-      return true;
+      return;
     }
 
   put_uuid (response, job.uuid);
   if (job.status != 0)
     {
       refuse_cancel (request, response, &job, "the job is already finished");
-      return true;
+      return;
     }
 
   state = get_cancellable_state (job);
@@ -2107,12 +2122,11 @@ cub_cancel_async_job (Json::Value &request, Json::Value &response)
     {
       response["cancellable"] = "no";
       refuse_cancel (request, response, &job, get_not_cancellable_reason (state));
-      return true;
+      return;
     }
 
   LOG_ERROR ("%s : cancel requested by '%s'.", describe_job (job).c_str (), requester_id.c_str ());
   build_server_header (response, ERR_NO_ERROR, "none");
-  return true;
 }
 
 /*
@@ -2274,6 +2288,7 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 {
   bool want_async = false;
   bool dispatched = false;
+  bool is_admin_needed = false;
   string task_name;
 
   if (!request["task"].isString ())
@@ -2307,12 +2322,17 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 	return 1;
       }
 
-    if (cub_check_async_status (request, response) || cub_cancel_async_job (request, response))
+    if (cub_check_async_status (request, response))
       {
 	return 1;
       }
 
     task_name = request["task"].asString ();
+
+    if (task_name == "canceltask")
+      {
+	is_admin_needed = is_async_job_of_other_user (request);
+      }
 
     /*
      * ext_get_server_status () reads request_map/db_running_async/the
@@ -2327,6 +2347,16 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 	  }
       }
   }
+
+  if (task_name == "canceltask")
+    {
+      /* reads cmdb.pass, so not with cm_mutex held: every other request would wait */
+      bool is_admin = is_admin_needed && dbmt_user_has_auth (request["_ID"].asString ().c_str (), AU_ADMIN);
+      cm_lock_guard lg;
+
+      cub_cancel_async_job (request, response, is_admin);
+      return 1;
+    }
 
   if (!dispatched && cub_cm_extend_request (request, response))
     {
