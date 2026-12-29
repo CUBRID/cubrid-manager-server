@@ -2011,7 +2011,7 @@ throttle() {
   cnt=$(( (per + bs - 1) / bs ))
   while :; do
     t0=$(date +%s%N)
-    { bytes=$(dd bs=$bs count=$cnt iflag=fullblock 2>&1 >&3 | sed -n 's/^\([0-9]*\) bytes.*/\1/p'); } 3>&1
+    { bytes=$(LC_ALL=C dd bs=$bs count=$cnt iflag=fullblock 2>&1 >&3 | sed -n 's/^\([0-9]*\) bytes.*/\1/p'); } 3>&1
     # the end of the data (a short read): no wait after the last part
     [ "${bytes:-0}" -lt $(( cnt * bs )) ] && return 0
     ms=$(( ($(date +%s%N) - t0) / 1000000 ))

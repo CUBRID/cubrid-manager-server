@@ -1256,6 +1256,30 @@ namespace
 		    " and i.is_primary_key = 'YES');";
     string csql = cubrid_dir () + "/bin/csql";
     string target = db + "@localhost";
+    /* all the child needs is made here: after a fork of this threaded process it only closes and execs */
+    long maxfd = sysconf (_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 65536)
+      {
+	maxfd = 65536;
+      }
+    /* the prompts and messages read here ("Enter Password", "csql>", "ERROR") are the English ones */
+    vector<string> env = { "CUBRID_MSG_LANG=en_US", "LANG=C", "LC_ALL=C" };
+    for (char **e = environ; e != NULL && *e != NULL; e++)
+      {
+	if (strncmp (*e, "CUBRID_MSG_LANG=", 16) != 0 && strncmp (*e, "LANG=", 5) != 0 && strncmp (*e, "LC_ALL=", 7) != 0)
+	  {
+	    env.push_back (*e);
+	  }
+      }
+    vector<char *> ev;
+    for (const string &e : env)
+      {
+	ev.push_back (const_cast<char *> (e.c_str ()));
+      }
+    ev.push_back (NULL);
+    char *av[] = { const_cast<char *> (csql.c_str ()), const_cast<char *> ("-u"), const_cast<char *> (user.c_str ()),
+		   const_cast<char *> (target.c_str ()), NULL
+		 };
     int master = -1;
     pid_t pid = forkpty (&master, NULL, NULL, NULL);
     if (pid < 0)
@@ -1266,16 +1290,11 @@ namespace
       }
     if (pid == 0)
       {
-	long maxfd = sysconf (_SC_OPEN_MAX);
-	for (long fd = 3; fd < (maxfd > 0 && maxfd < 65536 ? maxfd : 65536); fd++)
+	for (long fd = 3; fd < maxfd; fd++)
 	  {
 	    close ((int) fd);
 	  }
-	/* the prompts and messages read here ("Enter Password", "csql>", "ERROR") are the English ones */
-	setenv ("CUBRID_MSG_LANG", "en_US", 1);
-	setenv ("LANG", "C", 1);
-	setenv ("LC_ALL", "C", 1);
-	execl (csql.c_str (), csql.c_str (), "-u", user.c_str (), target.c_str (), (char *) NULL);
+	execve (av[0], av, ev.data ());
 	_exit (127);
       }
     string out;
@@ -4460,20 +4479,53 @@ ha_status (Json::Value &request, Json::Value &response)
       response["plan_error"] = string ("the plan file cannot be read: ") + strerror (errno);
     }
 
+  /* the log from offset only (it grows for as long as the job runs) */
   string log;
   struct stat lst;
-  response["log_error"] = "";
-  if (!read_file (dir + "/log", &log) && stat ((dir + "/log").c_str (), &lst) == 0)
-    {
-      response["log_error"] = string ("the log cannot be read: ") + strerror (errno);
-    }
   unsigned long long offset = strtoull (off_s.c_str (), NULL, 10);
-  if (offset > log.size ())
+  response["log_error"] = "";
+  int lfd = open ((dir + "/log").c_str (), O_RDONLY | O_CLOEXEC);
+  if (lfd < 0 || fstat (lfd, &lst) != 0)
     {
-      offset = log.size ();
+      if (lfd >= 0 || errno != ENOENT)
+	{
+	  response["log_error"] = string ("the log cannot be read: ") + strerror (errno);
+	}
+      offset = 0;
     }
-  response["output"] = log.substr ((size_t) offset);
-  response["next_offset"] = std::to_string (log.size ());
+  else
+    {
+      if (offset > (unsigned long long) lst.st_size)
+	{
+	  offset = (unsigned long long) lst.st_size;
+	}
+      log.resize ((size_t) ((unsigned long long) lst.st_size - offset));
+      size_t got = 0;
+      while (got < log.size ())
+	{
+	  ssize_t n = pread (lfd, &log[got], log.size () - got, (off_t) (offset + got));
+	  if (n < 0 && errno == EINTR)
+	    {
+	      continue;
+	    }
+	  if (n <= 0)
+	    {
+	      if (n < 0)
+		{
+		  response["log_error"] = string ("the log cannot be read: ") + strerror (errno);
+		}
+	      break;
+	    }
+	  got += (size_t) n;
+	}
+      log.resize (got);
+    }
+  if (lfd >= 0)
+    {
+      close (lfd);
+    }
+  response["output"] = log;
+  response["next_offset"] = std::to_string (offset + log.size ());
   return build_server_header (response, ERR_NO_ERROR, "none");
 }
 
