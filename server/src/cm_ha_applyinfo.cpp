@@ -249,7 +249,7 @@ namespace
     long long elapsed_ms = 0;
   };
 
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined(AIX)
   /* stdout and stderr apart (the engine prints sections to stdout and connection errors to stderr) */
   run_result run_limited (const vector<string> &argv, int limit_ms)
   {
@@ -482,7 +482,7 @@ namespace
   hb_info read_heartbeat (const string &cubrid)
   {
     hb_info h;
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined(AIX)
     run_result r = run_limited ({ cubrid + "/bin/cubrid", "heartbeat", "list" }, 10000);
     if (r.timed_out || r.exit_code != 0)
       {
@@ -917,7 +917,7 @@ namespace
 	v[sec_names[i]] = Json::Value (Json::nullValue);
       }
 
-#if defined(WINDOWS)
+#if defined(WINDOWS) || defined(AIX)
     v["result"] = "failed";
     add_error (errors, "all", "exec_failed", "HA is not supported on this platform");
     v["errors"] = errors;
@@ -1386,7 +1386,7 @@ ha_applyinfo_new_request (const Json::Value &request)
 int
 ha_applyinfo_task (Json::Value &request, Json::Value &response)
 {
-#if defined(WINDOWS)
+#if defined(WINDOWS) || defined(AIX)
   return fail_resp (response, "HA is not supported on this platform");
 #else
   long long t0 = now_ms ();
