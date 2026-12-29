@@ -210,6 +210,7 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_arg_limit.cpp
   ${CMS_SRC_DIR}/cm_win_command_line.cpp
   ${CMS_SRC_DIR}/cm_ha_add_nodes.cpp
+  ${CMS_SRC_DIR}/cm_ha_task_args.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
   )
 
@@ -252,7 +253,7 @@ target_include_directories(cub_manager PRIVATE
 # comes along with libcubridcs; a standalone build has to ask for it.
 target_link_libraries(cub_manager PRIVATE
   ${CMS_CUBRID_LIBS} ${CMS_EXTERNAL_LIBS} ${CMS_OPENSSL_LIBS}
-  Threads::Threads ${CMAKE_DL_LIBS} rt util)
+  Threads::Threads ${CMAKE_DL_LIBS} rt)
 
 # The committed jsoncpp and libevent archives were built without -fPIC, so this has to
 # be a non-PIE executable - which is what the automake build produced as well.
