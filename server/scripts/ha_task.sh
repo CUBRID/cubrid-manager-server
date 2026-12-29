@@ -1556,6 +1556,8 @@ action_for() {
     hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
     hosts_inconsistent) echo "The nodes have different addresses for a name: give the right one with the request, then run again" ;;
     hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
+    hosts_loopback) echo "A name has only a loopback address (127.x) on the nodes: give its real address (the node's IP, or a hosts entry), then run again" ;;
+    hosts_ip_shared) echo "Two names have the same address, and cubrid_hosts.conf keeps one name per address: give each name its own address, then run again" ;;
     hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename it or choose the OS name resolution" ;;
     name_pretest_failed) echo "CUBRID on that node could not use the new cubrid_hosts.conf (both files were put back): check the message and the node's name settings" ;;
     archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
@@ -3468,12 +3470,11 @@ name_add() {   # name_add <name> <used_by>
 }
 node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a key (kv takes the first)
 
-# hosts_code <problem>: the code of a name problem, the same as an error (cubrid_hosts) or a warning (os_hosts)
+# hosts_code <problem>: the code of a name problem, one per problem, the same as an error (cubrid_hosts) or a warning
+# (os_hosts)
 hosts_code() {
   case $1 in
-    unresolved|loopback) echo hosts_unresolved ;;
-    inconsistent) echo hosts_inconsistent ;;
-    conflict|ip_shared) echo hosts_conflict ;;
+    unresolved|loopback|inconsistent|conflict|ip_shared) echo "hosts_$1" ;;
     *) echo hosts_invalid ;;
   esac
 }
