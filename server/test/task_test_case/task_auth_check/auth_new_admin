@@ -57,7 +57,7 @@
   "test_expect": "allowed"
  },
  {
-  "task": "getadminloginfo",
+  "task": "getserverstatus",
   "token": "$CASE_LOGIN_TOKEN",
   "test_expect": "success"
  },

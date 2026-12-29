@@ -267,9 +267,9 @@ static T_FSERVER_TASK_INFO task_info[] =
 {
   {"startinfo", TS_STARTINFO, 0, DEF_TASK_FUNC (ts_startinfo), FSVR_SA, AU_ANY},
   {"userinfo", TS_USERINFO, 0, DEF_TASK_FUNC (ts_userinfo), FSVR_CS, AU_ANY},
-  {"createuser", TS_CREATEUSER, 1, DEF_TASK_FUNC (ts_create_user), FSVR_CS, AU_DBO},
-  {"deleteuser", TS_DELETEUSER, 1, DEF_TASK_FUNC (ts_delete_user), FSVR_CS, AU_DBO},
-  {"updateuser", TS_UPDATEUSER, 1, DEF_TASK_FUNC (ts_update_user), FSVR_CS, AU_DBO},
+  {"createuser", TS_CREATEUSER, 1, DEF_TASK_FUNC (ts_create_user), FSVR_CS, AU_DBC | AU_DBO},
+  {"deleteuser", TS_DELETEUSER, 1, DEF_TASK_FUNC (ts_delete_user), FSVR_CS, AU_DBC | AU_DBO},
+  {"updateuser", TS_UPDATEUSER, 1, DEF_TASK_FUNC (ts_update_user), FSVR_CS, AU_DBC | AU_DBO},
   {"createdb", TS_CREATEDB, 1, DEF_TASK_FUNC (tsCreateDB), FSVR_SA, AU_DBC},
   {"deletedb", TS_DELETEDB, 1, DEF_TASK_FUNC (tsDeleteDB), FSVR_SA, AU_DBC},
   {"renamedb", TS_RENAMEDB, 1, DEF_TASK_FUNC (tsRenameDB), FSVR_SA, AU_DBC},
@@ -287,7 +287,7 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"resetlog", TS_RESETLOG, 0, DEF_TASK_FUNC (ts_reset_log), FSVR_NONE, AU_DBC | AU_DBO},
   {"getenv", TS_GETENV, 0, DEF_TASK_FUNC (tsGetEnvironment), FSVR_SA_UC, AU_ANY},
   {"updateattribute", TS_UPDATEATTRIBUTE, 1, DEF_TASK_FUNC (ts_update_attribute), FSVR_CS, AU_DBC | AU_DBO},
-  {"kill_process", TS_KILL_PROCESS, 1, DEF_TASK_FUNC (ts_kill_process), FSVR_NONE, AU_DBC | AU_DBO},
+  {"kill_process", TS_KILL_PROCESS, 1, DEF_TASK_FUNC (ts_kill_process), FSVR_NONE, AU_ADMIN},
   {"copydb", TS_COPYDB, 1, DEF_TASK_FUNC (ts_copydb), FSVR_SA, AU_DBC},
   {"optimizedb", TS_OPTIMIZEDB, 1, DEF_TASK_FUNC (ts_optimizedb), FSVR_SA_CS, AU_DBC | AU_DBO},
   {"plandump", TS_PLANDUMP, 1, DEF_TASK_FUNC (ts_plandump), FSVR_CS, AU_ANY},
@@ -301,7 +301,7 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"unloadinfo", TS_UNLOADDBINFO, 0, DEF_TASK_FUNC (ts_unloaddb_info), FSVR_NONE, AU_ANY},
   {"loaddb", TS_LOADDB, 1, DEF_TASK_FUNC (ts_loaddb), FSVR_SA, AU_DBC | AU_DBO},
   {"gettransactioninfo", TS_GETTRANINFO, 0, DEF_TASK_FUNC (ts_get_tran_info), FSVR_CS, AU_ANY},
-  {"killtransaction", TS_KILLTRAN, 1, DEF_TASK_FUNC (ts_killtran), FSVR_CS, AU_DBC | AU_DBO | AU_MON},
+  {"killtransaction", TS_KILLTRAN, 1, DEF_TASK_FUNC (ts_killtran), FSVR_CS, AU_DBC | AU_DBO},
   {"lockdb", TS_LOCKDB, 0, DEF_TASK_FUNC (ts_lockdb), FSVR_CS, AU_ANY},
   {"getbackuplist", TS_GETBACKUPLIST, 0, DEF_TASK_FUNC (ts_get_backup_list), FSVR_NONE, AU_ANY},
   {"restoredb", TS_RESTOREDB, 1, DEF_TASK_FUNC (ts_restoredb), FSVR_SA, AU_DBC | AU_DBO},
@@ -315,7 +315,7 @@ static T_FSERVER_TASK_INFO task_info[] =
   },
   {"setbackupinfo", TS_SETBACKUPINFO, 0, DEF_TASK_FUNC (ts_set_backup_info), FSVR_NONE, AU_DBC | AU_DBO | AU_JOB},
   {"getautoaddvol", TS_GETAUTOADDVOL, 0, DEF_TASK_FUNC (ts_get_auto_add_vol), FSVR_NONE, AU_ANY},
-  {"setautoaddvol", TS_SETAUTOADDVOL, 1, DEF_TASK_FUNC (ts_set_auto_add_vol), FSVR_NONE, AU_DBC | AU_DBO},
+  {"setautoaddvol", TS_SETAUTOADDVOL, 1, DEF_TASK_FUNC (ts_set_auto_add_vol), FSVR_NONE, AU_DBC | AU_DBO | AU_JOB},
   {"checkdir", TS_CHECKDIR, 0, DEF_TASK_FUNC (ts_check_dir), FSVR_NONE, AU_ANY},
   {
     "getautobackupdberrlog", TS_AUTOBACKUPDBERRLOG, 0, DEF_TASK_FUNC (ts_get_autobackupdb_error_log),
@@ -337,19 +337,19 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"getautoaddvollog", TS_GETAUTOADDVOLLOG, 0, DEF_TASK_FUNC (tsGetAutoaddvolLog), FSVR_UC, AU_ANY},
   {"getinitbrokersinfo", TS2_GETINITUNICASINFO, 0, DEF_TASK_FUNC (ts2_get_unicas_info), FSVR_UC, AU_ANY},
   {"getbrokersinfo", TS2_GETUNICASINFO, 0, DEF_TASK_FUNC (ts2_get_unicas_info), FSVR_UC, AU_ANY},
-  {"startbroker", TS2_STARTUNICAS, 0, DEF_TASK_FUNC (ts2_start_unicas), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
-  {"stopbroker", TS2_STOPUNICAS, 0, DEF_TASK_FUNC (ts2_stop_unicas), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
-  {"getadminloginfo", TS2_GETADMINLOGINFO, 0, DEF_TASK_FUNC (ts2_get_admin_log_info), FSVR_UC, AU_ADMIN},
+  {"startbroker", TS2_STARTUNICAS, 0, DEF_TASK_FUNC (ts2_start_unicas), FSVR_UC, AU_BRK},
+  {"stopbroker", TS2_STOPUNICAS, 0, DEF_TASK_FUNC (ts2_stop_unicas), FSVR_UC, AU_BRK},
+  {"getadminloginfo", TS2_GETADMINLOGINFO, 0, DEF_TASK_FUNC (ts2_get_admin_log_info), FSVR_UC, AU_ANY},
   {"getlogfileinfo", TS2_GETLOGFILEINFO, 0, DEF_TASK_FUNC (ts2_get_logfile_info), FSVR_UC, AU_ANY},
   {"getaddbrokerinfo", TS2_GETADDBROKERINFO, 0, DEF_TASK_FUNC (ts2_get_add_broker_info), FSVR_UC, AU_ANY},
-  {"deletebroker", TS2_DELETEBROKER, 1, DEF_TASK_FUNC (ts2_delete_broker), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
+  {"deletebroker", TS2_DELETEBROKER, 1, DEF_TASK_FUNC (ts2_delete_broker), FSVR_UC, AU_BRK},
   {"getbrokerstatus", TS2_GETBROKERSTATUS, 0, DEF_TASK_FUNC (ts2_get_broker_status), FSVR_UC, AU_ANY},
-  {"broker_setparam", TS2_SETBROKERCONF, 1, DEF_TASK_FUNC (ts2_set_broker_conf), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
-  {"broker_start", TS2_STARTBROKER, 0, DEF_TASK_FUNC (ts2_start_broker), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
-  {"broker_stop", TS2_STOPBROKER, 0, DEF_TASK_FUNC (ts2_stop_broker), FSVR_UC, AU_DBC | AU_DBO | AU_BRK},
+  {"broker_setparam", TS2_SETBROKERCONF, 1, DEF_TASK_FUNC (ts2_set_broker_conf), FSVR_UC, AU_BRK},
+  {"broker_start", TS2_STARTBROKER, 0, DEF_TASK_FUNC (ts2_start_broker), FSVR_UC, AU_BRK},
+  {"broker_stop", TS2_STOPBROKER, 0, DEF_TASK_FUNC (ts2_stop_broker), FSVR_UC, AU_BRK},
   {
     "broker_restart", TS2_RESTARTBROKERAS, 0, DEF_TASK_FUNC (ts2_restart_broker_as),
-    FSVR_UC, AU_DBC | AU_DBO | AU_BRK
+    FSVR_UC, AU_BRK
   },
   {"checkfile", TS_CHECKFILE, 0, DEF_TASK_FUNC (ts_check_file), FSVR_NONE, AU_ANY},
   {"loadaccesslog", TS_LOADACCESSLOG, 0, DEF_TASK_FUNC (ts_load_access_log), FSVR_NONE, AU_ANY},
@@ -378,11 +378,11 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"analyzecaslog", TS_ANALYZECASLOG, 0, DEF_TASK_FUNC (ts_analyzecaslog), FSVR_NONE, AU_ANY},
   {
     "executecasrunner", TS_EXECUTECASRUNNER, 0, DEF_TASK_FUNC (ts_executecasrunner),
-    FSVR_NONE, AU_DBC | AU_DBO | AU_BRK | AU_MON
+    FSVR_NONE, AU_DBC | AU_DBO
   },
   {
     "removecasrunnertmpfile", TS_REMOVECASRUNNERTMPFILE, 0, DEF_TASK_FUNC (ts_removecasrunnertmpfile),
-    FSVR_NONE, AU_DBC | AU_DBO | AU_BRK | AU_MON
+    FSVR_NONE, AU_DBC | AU_DBO
   },
   {"getcaslogtopresult", TS_GETCASLOGTOPRESULT, 0, DEF_TASK_FUNC (ts_getcaslogtopresult), FSVR_NONE, AU_ANY},
   {"dbmtuserlogin", TS_DBMTUSERLOGIN, 0, DEF_TASK_FUNC (tsDBMTUserLogin), FSVR_NONE, AU_ANY},
@@ -415,11 +415,11 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"keepalive", TS_KEEPALIVE, 0, DEF_TASK_FUNC (ts_keepalive), FSVR_CS, AU_ANY},
   {"removefiles", TS_REMOVE_FILES, 0, DEF_TASK_FUNC (ts_remove_files), FSVR_NONE, AU_DBC | AU_DBO},
   {"dbspace", TS_DB_SPACE_INFO, 0, DEF_TASK_FUNC (ts_dbs_spaceInfo), FSVR_NONE, AU_ANY},
-  {"shard_start", TS_SHARD_START, 0, DEF_TASK_FUNC (ts_shard_start), FSVR_NONE, AU_DBC | AU_DBO | AU_BRK},
-  {"shard_stop", TS_SHARD_STOP, 0, DEF_TASK_FUNC (ts_shard_stop), FSVR_NONE, AU_DBC | AU_DBO | AU_BRK},
+  {"shard_start", TS_SHARD_START, 0, DEF_TASK_FUNC (ts_shard_start), FSVR_NONE, AU_BRK},
+  {"shard_stop", TS_SHARD_STOP, 0, DEF_TASK_FUNC (ts_shard_stop), FSVR_NONE, AU_BRK},
   {"getshardinfo", TS_GET_SHARD_INFO, 0, DEF_TASK_FUNC (ts_get_shard_info), FSVR_NONE, AU_ANY},
   {"getshardstatus", TS_GET_SHARD_STATUS, 0, DEF_TASK_FUNC (ts_get_shard_status), FSVR_NONE, AU_ANY},
-  {"broker_changer", TS_BROKER_CHANGER, 0, DEF_TASK_FUNC (ts_broker_changer), FSVR_NONE, AU_DBC | AU_DBO | AU_BRK},
+  {"broker_changer", TS_BROKER_CHANGER, 0, DEF_TASK_FUNC (ts_broker_changer), FSVR_NONE, AU_BRK},
   {"ha_start", TS_HA_START, 0, DEF_TASK_FUNC (ts_ha_start), FSVR_NONE, AU_DBC | AU_DBO},
   {"ha_stop", TS_HA_STOP, 0, DEF_TASK_FUNC (ts_ha_stop), FSVR_NONE, AU_DBC | AU_DBO},
   {"ha_status", TS_HA_STATUS, 0, DEF_TASK_FUNC (ts_ha_status), FSVR_NONE, AU_ANY},
@@ -5441,6 +5441,31 @@ admin_conf_files (void)
   return files;
 }
 
+/*
+ * Broker configuration file (cubrid_broker.conf).
+ *
+ * Configuring brokers requires AU_BRK, which DBC and DBO do not include. The
+ * file tasks are open to DBC and DBO, so no file task writes, empties or
+ * deletes this file, whatever the caller's authority: broker_setparam and
+ * deletebroker change it, and setsysparam for a user who also has AU_BRK. Any
+ * task may still read it.
+ */
+static std::vector<std::string>
+broker_conf_files (void)
+{
+  std::vector<std::string> files;
+  char buf[PATH_MAX];
+
+  buf[0] = '\0';
+  cm_get_broker_file (UC_FID_CUBRID_BROKER_CONF, buf);
+  if (buf[0] != '\0')
+    {
+      files.push_back (buf);
+    }
+
+  return files;
+}
+
 #if defined (WINDOWS)
 /*
  * win_final_path () - the name Windows itself gives the existing file or
@@ -5731,6 +5756,25 @@ is_admin_conf_file (const char *path)
 }
 
 /*
+ * is_broker_conf_file () - `path` is cubrid_broker.conf (see
+ *   broker_conf_files ()), also when written another way, as in
+ *   is_admin_conf_file (). setsysparam requires AU_BRK for such a path; the
+ *   file tasks refuse it with FOR_WRITE. False for an invalid file name.
+ */
+bool
+is_broker_conf_file (const char *path)
+{
+  std::string expanded_path;
+
+  if (path == NULL || !is_valid_filename (path, expanded_path))
+    {
+      return false;
+    }
+
+  return is_one_of_files (broker_conf_files (), expanded_path);
+}
+
+/*
  * Program directories of CUBRID: no file task may write, empty or delete
  * anything in them. They hold the executables (bin), the shared libraries
  * (lib) and the jars of the PL server (java); overwriting one, even with
@@ -5788,11 +5832,15 @@ overlaps_cubrid_program_dir (const std::string &dir)
   return NULL;
 }
 
-/* reasons for refusing an admin configuration file in a file task */
+/* reasons for refusing an admin or broker configuration file in a file task */
 #define ADMIN_CONF_FILE_ERROR \
   "cm.conf and databases.txt can be changed only by an admin with setsysparam"
 #define ADMIN_CONF_DIR_ERROR \
   "the directory contains cm.conf or databases.txt"
+#define BROKER_CONF_FILE_ERROR \
+  "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+#define BROKER_CONF_DIR_ERROR \
+  "the directory contains cubrid_broker.conf"
 
 static void
 set_path_error (char *_dbmt_error, const char *reason, const char *path)
@@ -5810,6 +5858,30 @@ set_program_dir_error (char *_dbmt_error, const char *dir, const char *path)
   std::string reason = std::string ("writing under $CUBRID/") + dir + " is not allowed";
 
   set_path_error (_dbmt_error, reason.c_str (), path);
+}
+
+/*
+ * is_writable_conf_path () - `expanded_path` is neither an admin configuration
+ *   file (cm.conf, databases.txt) nor the broker configuration file
+ *   (cubrid_broker.conf), which only their own tasks may write. `path` is the
+ *   path as given, for the error message.
+ */
+static bool
+is_writable_conf_path (const std::string &expanded_path, const char *path, char *_dbmt_error)
+{
+  if (is_one_of_files (admin_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
+      return false;
+    }
+
+  if (is_one_of_files (broker_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, BROKER_CONF_FILE_ERROR, path);
+      return false;
+    }
+
+  return true;
 }
 
 /*
@@ -5858,9 +5930,10 @@ check_base_path (const char *path, std::string &expanded_path, char *_dbmt_error
  *   FOR_WRITE: the task writes, empties or deletes the file (writeandsaveconf,
  *     writeprivatedata, resetlog, removelog). In addition, `path` must not be
  *     under a program directory ($CUBRID/bin, lib, java) nor be an admin
- *     configuration file (cm.conf, databases.txt; see admin_conf_files ()).
- *     No file task writes those two files; setsysparam does, for an admin
- *     only, and checks that itself.
+ *     configuration file (cm.conf, databases.txt; see admin_conf_files ()) or
+ *     the broker configuration file (cubrid_broker.conf; see
+ *     broker_conf_files ()). No file task writes those files; setsysparam
+ *     does, for an admin only or a user with AU_BRK, and checks that itself.
  *     Whether the file is executable is not checked here, as it can change
  *     before the task opens the file: a task that replaces the contents of a
  *     file checks the file it has opened (ut_open_for_content_write ()).
@@ -5887,13 +5960,7 @@ is_authorized_filename (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_
       return false;
     }
 
-  if (is_one_of_files (admin_conf_files (), expanded_path))
-    {
-      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
-      return false;
-    }
-
-  return true;
+  return is_writable_conf_path (expanded_path, path, _dbmt_error);
 }
 
 /*
@@ -5905,7 +5972,7 @@ is_authorized_filename (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_
  *   FOR_WRITE: the task writes into or deletes the tree (the destination of
  *     copyfolder, deletefolder). In addition, the tree must not overlap a
  *     program directory ($CUBRID/bin, lib, java) nor hold an admin
- *     configuration file (cm.conf, databases.txt).
+ *     configuration file (cm.conf, databases.txt) or cubrid_broker.conf.
  */
 bool
 is_authorized_dirname (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_dbmt_error)
@@ -5938,6 +6005,12 @@ is_authorized_dirname (const char *path, T_PATH_ACCESS_PURPOSE purpose, char *_d
   if (contains_admin_conf_file (expanded_path))
     {
       set_path_error (_dbmt_error, ADMIN_CONF_DIR_ERROR, path);
+      return false;
+    }
+
+  if (contains_one_of_files (broker_conf_files (), expanded_path))
+    {
+      set_path_error (_dbmt_error, BROKER_CONF_DIR_ERROR, path);
       return false;
     }
 
@@ -6110,9 +6183,8 @@ is_authorized_db_path (const char *path, const char *dbname, char *_dbmt_error)
       return false;
     }
 
-  if (is_one_of_files (admin_conf_files (), expanded_path))
+  if (!is_writable_conf_path (expanded_path, path, _dbmt_error))
     {
-      set_path_error (_dbmt_error, ADMIN_CONF_FILE_ERROR, path);
       return false;
     }
 

@@ -554,6 +554,18 @@ helper_procs = []
 #                                  exist. Only for sets that run on the CMS
 #                                  host; an empty object or a value that is
 #                                  neither octal nor "none" stops the run
+#   "test_confdata_file": "<path>"
+#                                  send the lines of this file on this host as
+#                                  "confdata" (removed before sending), for
+#                                  broker_setparam, which rewrites the whole
+#                                  file with it. The file must hold the same
+#                                  lines after the response; otherwise it is
+#                                  put back and the case fails. When the file
+#                                  is not UTF-8, which JSON cannot carry, the
+#                                  request is not sent and is recorded as
+#                                  skipped, which is not a failure. Only for sets
+#                                  that run on the CMS host; --dump refuses a
+#                                  case that has it
 #
 # Besides "success" and "failure", the verdict can be
 #   denied   refused by the authority check (the note below)
@@ -681,6 +693,45 @@ def file_mode_mismatch(modes):
         if got != int(want, 8):
             return "mode of %s is %04o, not %s" % (path, got, want)
     return None
+
+
+def split_conf_lines(content):
+    """The lines of a conf file, whether or not the last one ends in a newline.
+
+    Bytes in, bytes out: decoding with replacement characters would hide that
+    a byte was lost.
+    """
+    lines = content.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
+def confdata_of(content):
+    """The lines of a conf file as "confdata", or None when it is not UTF-8.
+
+    A JSON request cannot carry other bytes, so writing such a file back would
+    change it.
+    """
+    try:
+        return [line.decode("utf-8") for line in split_conf_lines(content)]
+    except UnicodeDecodeError:
+        return None
+
+
+def restore_changed_conf(path, content):
+    """Put a "test_confdata_file" back to the exact bytes of `content`.
+
+    Returns whether its lines had changed; a newline added after the last line
+    is put back too, but is not a change.
+    """
+    with open(path, "rb") as f:
+        current = f.read()
+    if current == content:
+        return False
+    with open(path, "wb") as f:
+        f.write(content)
+    return split_conf_lines(current) != split_conf_lines(content)
 
 
 def judged_status(data, expected, note_text=None, no_text=None, body="",
@@ -1116,6 +1167,7 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
         req_smtp_mail = req.pop("test_smtp_mail", None)
         req_smtp_mail_no_text = req.pop("test_smtp_mail_no_text", None)
+        req_confdata_file = req.pop("test_confdata_file", None)
         req_build = req.pop("test_build", None)
         if req_build not in (None, "debug", "release"):
             print("\033[31m%s: \"test_build\" must be \"debug\" or "
@@ -1156,10 +1208,23 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         resolve_nested_tokens(req, case_tokens)
         if req_sleep:
             time.sleep(float(req_sleep))
+        if req_confdata_file is not None:
+            with open(req_confdata_file, "rb") as f:
+                conf_content = f.read()
+            req["confdata"] = confdata_of(conf_content)
+            if req["confdata"] is None:
+                record_skip(label, taskfile, req.get("task", name),
+                            "%s is not UTF-8" % req_confdata_file)
+                continue
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
                         req_smtp_mail, req_smtp_mail_no_text)
+        if (req_confdata_file is not None
+                and restore_changed_conf(req_confdata_file, conf_content)):
+            record(label, taskfile, req.get("task", name), "conf changed",
+                   "%s was changed by the request; it is put back"
+                   % req_confdata_file, "conf unchanged", quiet=file_check)
         if (req.get("task") == "login" and data.get("status") == "success"
                 and data.get("token")):
             case_tokens.append(data["token"])
@@ -1386,9 +1451,17 @@ def dump_one(name, token):
 
     Used to capture actual response values, e.g. to verify or update the API
     documentation. The stale token in the case file is replaced with `token`.
+
+    A case with "test_confdata_file" is refused before anything is sent: only
+    do_one_job() fills confdata in and puts the file back, and without confdata
+    broker_setparam empties cubrid_broker.conf.
     """
     request = load_task(case_path(name))
     reqs = request if isinstance(request, list) else [request]
+    if any("test_confdata_file" in req for req in reqs):
+        print("\033[31m%s: a case with \"test_confdata_file\" cannot be "
+              "dumped, it would overwrite the conf file.\033[0m" % name)
+        sys.exit(1)
     for req in reqs:
         req["token"] = token
         response = exec_task(cmsip, port, url, json.dumps(req))

@@ -2,7 +2,7 @@
 
 Get admin login logs.
 
-Permissions required to run this task: ADMIN
+Permissions required to run this task: none (any logged-in user)
 
 ## Request JSON Syntax
 

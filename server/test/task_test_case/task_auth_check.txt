@@ -42,6 +42,16 @@ auth_getenvvarbyname,success
 auth_autoexecquery_password,success
 // automail needs DBC, DBO or JOB, like the settings it runs on (CBRD-28492)
 auth_automail,success
+// broker control needs BRK (CBRD-29402); stops the brokers and starts them again
+auth_broker_control,success
+// cubrid_broker.conf: a user with BRK only, in the file tasks too (CBRD-29402)
+auth_broker_conf,success
+// DBC includes DBO; MON and BRK do not run SQL or end transactions (CBRD-29402)
+auth_db_operation,success
+// setloglevel, kill_process and set_mon_interval need ADMIN (CBRD-29402)
+auth_admin_only,success
+// execautostart starts the brokers only with BRK (CBRD-29402); clears auto_start
+auth_execautostart,success
 // DB utility task paths: allowed_db_dirs (CBRD-27832)
 path_db_backup,success
 path_db_volume,success

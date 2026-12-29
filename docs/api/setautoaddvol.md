@@ -2,7 +2,7 @@
 
 Set auto addvol option.
 
-Permissions required to run this task: one of DBC, DBO
+Permissions required to run this task: one of DBC, DBO, JOB
 
 ## Request JSON Syntax
 
