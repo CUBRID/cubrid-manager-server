@@ -1932,7 +1932,9 @@ fi
 # =========================================================================== watch mode
 # Runs the job (this file, already open on fd 3, hashed by the manager) and, however it ends,
 # closes the job's ssh connections (one ControlMaster per node) and removes their socket folder.
-#   ha_task.sh --watch --ssh-config <file> --cp-dir <folder> -- <job arguments...>
+#   ha_task.sh --watch [--ssh-config <file> --cp-dir <folder>] -- <job arguments...>
+# Both or neither: with no node to log in to (check_server, a rollback with every other node abandoned) the manager
+# gives neither, and there is nothing to close.
 # A cancel goes to the job's pid (job file), not to this shell. The watch is the job's parent.
 if [ "${1:-}" = --watch ]; then
 shift
@@ -2012,7 +2014,9 @@ main() {
       *) echo "ha_task.sh --watch: unknown argument $1" >&2; return 2 ;;
     esac
   done
-  [ -f "$cfg" ] && [ -n "$cp" ] || { echo "ha_task.sh --watch: --ssh-config and --cp-dir are required" >&2; return 2; }
+  if [ -n "$cfg$cp" ]; then
+    [ -f "$cfg" ] && [ -n "$cp" ] || { echo "ha_task.sh --watch: --ssh-config and --cp-dir go together (both or neither)" >&2; return 2; }
+  fi
   # A handler that does nothing, not an ignored signal: a signal ignored here would stay ignored in the script,
   # and bash cannot trap a signal that was ignored when it started (the cancel would do nothing).
   trap ':' TERM INT HUP
@@ -2023,6 +2027,7 @@ main() {
   # the handler makes wait return early: wait again until the script is gone
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
   mark_interrupted "$@"
+  [ -n "$cfg" ] || return 0
   # the node blocks only (not patterns such as the common "Host *")
   for h in $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "$cfg"); do
     timeout 10 ssh -F "$cfg" -O exit "$h" </dev/null >/dev/null 2>&1
@@ -6374,8 +6379,11 @@ if ! lock_edit lock_take_fn; then
   exit 1
 fi
 [ "$ACTION" = cleanup ] && job_write
-# check_server reads this server only: no login
-if [ "$ACTION" != check_server ] && { [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; }; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
+# check_server reads this server only: no login. A rollback without one may only reach this server (every other node
+# abandoned: checked below when the job's nodes are known)
+if { [ -n "$SSH_CONFIG" ] && [ ! -f "$SSH_CONFIG" ]; } || { [ -z "$SSH_CONFIG" ] && [ "$ACTION" != check_server ] && [ "$ACTION" != rollback ]; }; then
+  JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail
+fi
 [ -f "$NODE_SCRIPT_L" ] || { JOB[error]=node_script_missing; JOB[message]="$NODE_SCRIPT_L is missing"; finish fail; }
 # every action runs the node scripts, so every action checks them first (node_login_check)
 if [ -z "$NODE_SHA" ]; then
@@ -6411,6 +6419,12 @@ if [ "$ACTION" = rollback ]; then
   fi
   for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do NODE_LOCAL[$h]=0; done
   NODE_LOCAL[$L]=1
+  if [ -z "$SSH_CONFIG" ]; then
+    for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+      [ "$h" = "$L" ] || is_abandoned "$h" && continue
+      JOB[error]=no_ssh_config JOB[message]="no --ssh-config, and $h is not abandoned (the manager logs in to the nodes first)"; finish fail
+    done
+  fi
   # the node scripts are checked before any of them runs (as plan and run do in their node checks); a failure leaves
   # the job as it was (rb_not_started). Abandoned nodes are not reached
   if ! rb_cl_version; then JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; fi
