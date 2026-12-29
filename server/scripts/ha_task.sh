@@ -1527,6 +1527,8 @@ action_for() {
   case $1 in
     ok) echo "" ;;
     connection_lost) echo "Check the network and the node, then run again with the passwords" ;;
+    invalid_request) echo "Correct what the message names, then start again" ;;
+    no_ssh_config) echo "Log in to every node the job uses (each node's account and password), then start again" ;;
     ssh_failed) echo "Check the ssh message and the node's sshd settings" ;;
     local_ssh_missing) echo "Install the OpenSSH client (openssh-clients) on this server" ;;
     name_unresolved) echo "Register the node's name in /etc/hosts or DNS on this server" ;;
@@ -2472,6 +2474,8 @@ if [ "$DBA_PW_FD" = 1 ] || [ "$DB_ACC_FD" = 1 ]; then
       *) FD5_BAD="a record of an unknown kind on descriptor 5"; break ;;
     esac
   done
+  # the last read ends at the pipe's end: what it got without a NUL is a record cut short
+  [ -z "$FD5_BAD" ] && [ -n "$_t" ] && FD5_BAD="a record is cut short on descriptor 5"
   _v=""; _k=""; _u=""; _t=""
   exec 5<&-
 fi
@@ -3119,7 +3123,7 @@ join_by() { local IFS=$1; shift; printf '%s' "$*"; }
 # this server with csql as that user (tty_csql: the password at its prompt). ok (dba), partial (another user sees
 # only part of the tables) or failed with the reason; written to pk_check. The passwords go when it ends
 pk_check_all() {
-  local db u st tables lines="" q
+  local db u st tables lines="" q lim t_end=$((SECONDS + 120))
   q="select 'LOGIN' from db_root; select 'PKCHK|' || c.owner_name || '.' || c.class_name from db_class c where c.is_system_class = 'NO' and c.class_type = 'CLASS' and not exists (select 1 from db_index i where i.class_name = c.class_name and i.is_primary_key = 'YES')"
   for db in "${D[@]}"; do
     [ -n "${DB_ACC_USER[$db]+x}" ] || continue
@@ -3127,8 +3131,11 @@ pk_check_all() {
     if ! valid_name "$u"; then lines+="$db"$'\t'failed$'\t'"invalid user name: not used"$'\n'; continue; fi
     if [[ ${DB_ACC_PW[$db]} == *$'\n'* ]]; then lines+="$db"$'\t'failed$'\t'"the password has a line break: not used"$'\n'; continue; fi
     if ! command -v script >/dev/null 2>&1; then lines+="$db"$'\t'failed$'\t'"this server has no script command (util-linux): csql cannot be given the password"$'\n'; continue; fi
-    tty_csql localhost "$db" master "$q" "$u"
-    if [ "$RC" = 2 ]; then lines+="$db"$'\t'failed$'\t'"csql did not end in 120 s"$'\n'; continue; fi
+    # 30 s per database, 120 s in all (as the manager checked before)
+    lim=$((t_end - SECONDS)); [ $lim -gt 30 ] && lim=30
+    if [ $lim -le 0 ]; then lines+="$db"$'\t'failed$'\t'"not checked: the primary key checks took 120 s in all"$'\n'; continue; fi
+    tty_csql localhost "$db" master "$q" "$u" "$lim"
+    if [ "$RC" = 2 ]; then lines+="$db"$'\t'failed$'\t'"csql did not end in $lim s"$'\n'; continue; fi
     if ! printf '%s\n' "$OUT" | grep -qE "^'?LOGIN'?\$"; then lines+="$db"$'\t'failed$'\t'"login failed: $(csql_error "$OUT")"$'\n'; continue; fi
     tables=$(printf '%s\n' "$OUT" | sed -n "s/^'\{0,1\}PKCHK|\([^' ]\{1,\}\).*/\1/p" | tr '\n' ' ' | sed 's/ $//')
     st=partial; [ "${u^^}" = DBA ] && st=ok
@@ -5531,7 +5538,7 @@ dba_pw_wipe() { local k; for k in "${!DBA_PW[@]}"; do DBA_PW[$k]=""; done; DBA_P
 # gets no prompt. OUT: csql's output; RC 0 when csql ended, 1 not run or killed at a second prompt, 2 time out
 TTY_CSQL_DIR=""
 tty_csql() {
-  local h=$1 db=$2 role=$3 sql=$4 acc=${5:-} fl="--sysadm" u=dba cmd c out="" asked=0 end rfd wfd pid
+  local h=$1 db=$2 role=$3 sql=$4 acc=${5:-} lim=${6:-120} fl="--sysadm" u=dba cmd c out="" asked=0 end rfd wfd pid
   case $role in master|single) ;; *) fl="--sysadm --write-on-standby" ;; esac
   # with an account (the primary key check): that user, no --sysadm, reading only
   [ -n "$acc" ] && { fl=""; u=$acc; }
@@ -5542,7 +5549,7 @@ tty_csql() {
   pid=$TTYC_PID
   # copies of the pipe ends: bash closes the coprocess's own when it reaps it, before the last output was read
   exec {rfd}<&"${TTYC[0]}" {wfd}>&"${TTYC[1]}"
-  end=$((SECONDS + 120)); RC=0
+  end=$((SECONDS + lim)); RC=0
   while :; do
     if IFS= read -r -N 1 -t 2 c <&"$rfd"; then out+=$c
     elif [ $? -le 128 ]; then break   # the end of its output
@@ -5552,13 +5559,15 @@ tty_csql() {
         printf '%s\n' "${DB_ACC_PW[$db]:-}" >&"$wfd"
       else
         if [ -z "${DBA_PW[$db]+x}" ]; then out="csql asked for the dba password of $db, and none was given"; RC=1; break; fi
+        # a line break would end the password early and give the rest to csql as input: not sent
+        if [[ ${DBA_PW[$db]} == *$'\n'* ]]; then out="the dba password of $db has a line break: not used"; RC=1; break; fi
         printf '%s\n' "${DBA_PW[$db]}" >&"$wfd"
       fi
       asked=1 out=""
     elif [ $asked = 1 ] && [[ $out == *"Enter Password"* ]]; then
       out="csql asked for the password again"; RC=1; break
     fi
-    [ $SECONDS -ge $end ] && { RC=2; out="no end in 120 s: ${out: -300}"; break; }
+    [ $SECONDS -ge $end ] && { RC=2; out="no end in $lim s: ${out: -300}"; break; }
   done
   kill "$pid" 2>/dev/null
   exec {rfd}<&- {wfd}>&-
@@ -6700,6 +6709,18 @@ if [ -z "$NODE_SHA" ]; then
 fi
 
 if ! parse_inputs; then JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
+# every node the job reaches has its login (a Host block of the manager's ssh settings): else no_ssh_config with the
+# node, not a lost connection later (cleanup: a kept folder's node without one keeps its folder, not_removed)
+case $ACTION in check_server|cleanup) ;; *)
+  if [ -n "$SSH_CONFIG" ]; then
+    _hosts=" $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) printf "%s ", $i }' "$SSH_CONFIG" 2>/dev/null) "
+    for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+      [ "$h" = "$L" ] || is_abandoned "$h" || [[ $_hosts == *" $h "* ]] && continue
+      JOB[error]=no_ssh_config JOB[message]="no login for $h (the manager logs in to every node of the job first)"
+      JOB[error_action]=$(action_for no_ssh_config); finish fail
+    done
+  fi ;;
+esac
 
 # rb_cl_version: this server's CUBRID version for node_login_check (plan and run read it in st_precheck)
 rb_cl_version() {
