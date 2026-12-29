@@ -50,9 +50,10 @@
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
 #     --transfer-limit-mb <n>         send each backup at most <n> MB (MiB) per second (default 16, as the manual's
 #                                     scp -l 131072; 0: no limit) to spare the backup source's disk and network
-#     --name-resolution <auto|cubrid_hosts>   how CUBRID finds the nodes by name (default auto: the OS (/etc/hosts,
-#                                     DNS) as before, nothing written, unless a node is already on use_user_hosts=yes;
-#                                     cubrid_hosts, or such a node: the job writes the names to every node's
+#     --name-resolution <auto|cubrid_hosts>   how CUBRID finds the nodes by name (default auto: cubrid_hosts for a
+#                                     single server becoming the master or when a node is already on
+#                                     use_user_hosts=yes, else the OS (/etc/hosts, DNS) as before, nothing written;
+#                                     cubrid_hosts: the job writes the names to every node's
 #                                     $CUBRID/conf/cubrid_hosts.conf and sets use_user_hosts=yes)
 #     --node-ip <host>=<ipv4>         the address of a node (the one the manager logged in to); repeat
 #     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
@@ -3263,9 +3264,6 @@ name_add() {   # name_add <name> <used_by>
 }
 node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a key (kv takes the first)
 
-# name_mode: how the nodes find each other by name, once every node was read: cubrid_hosts when asked for or when a
-# node is already on use_user_hosts=yes (its names come from cubrid_hosts.conf, so every node gets the file), else
-# os_hosts (/etc/hosts, DNS; nothing written)
 # hosts_code <problem>: the code of a name problem, the same as an error (cubrid_hosts) or a warning (os_hosts)
 hosts_code() {
   case $1 in
@@ -3275,24 +3273,30 @@ hosts_code() {
     *) echo hosts_invalid ;;
   esac
 }
-# name_auto: what --name-resolution auto comes to with these nodes (cubrid_hosts when one is on use_user_hosts=yes)
+# name_auto: what --name-resolution auto comes to: cubrid_hosts for a single server becoming the master (a new group
+# starts on cubrid_hosts.conf) or when a node is already on use_user_hosts=yes (its names come from cubrid_hosts.conf,
+# so every node gets the file), else os_hosts (/etc/hosts, DNS; nothing written)
 name_auto() {
   local h
+  [ "$LOCAL_STATE" = single ] && { echo cubrid_hosts; return; }
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" && { echo cubrid_hosts; return; }; done
   echo os_hosts
 }
+# name_mode: how the nodes find each other by name, once every node was read: cubrid_hosts when asked for, else
+# name_auto (a running group taken to cubrid_hosts by a node on use_user_hosts=yes: said in a warning)
 name_mode() {
   [ -z "$NAME_USED" ] || return 0
   local h
   NAME_USED=$NAME_RES
+  [ "$NAME_USED" = cubrid_hosts ] && return 0
+  NAME_USED=$(name_auto)
+  [ "$NAME_USED" = cubrid_hosts ] && [ "$LOCAL_STATE" != single ] || return 0
   for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || continue
-    if [ "$NAME_USED" != cubrid_hosts ]; then
-      NAME_USED=cubrid_hosts
-      warn user_hosts_in_use "$h" "$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node"
-    fi
+    warn user_hosts_in_use "$h" "$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node"
+    return 0
   done
-  [ "$NAME_USED" = cubrid_hosts ] || NAME_USED=os_hosts
+  return 0
 }
 # os_names_check: with os_hosts every node has to find every node's name (nothing is written for them); a node that
 # cannot refuses the job (precheck_failed, OS_NAME_NODE). After the node checks (name_mode needs every node)
