@@ -1308,10 +1308,10 @@ tag_ok() { [[ $1 =~ ^${JOB}\.[0-9]+$ ]]; }
 db_field() { awk -v db="$1" -v n="$2" '{ t=$0; sub(/^[ \t]+/, "", t); split(t, g, /[ \t]+/) } t !~ /^#/ && g[1] == db { print g[n]; exit }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null; }
 copy_base() {
   local b
-  b=$(awk -F= '/^[ \t]*ha_copy_log_base[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, "", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null)
+  b=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_copy_log_base)
   printf '%s' "${b:-$CUBRID_DATABASES}"
 }
-ha_dbs() { awk -F= '/^[ \t]*ha_db_list[ \t]*=/ { v = $2 } END { gsub(/[ \t]/, "", v); gsub(/,/, " ", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null; }
+ha_dbs() { local v; v=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_db_list); v=${v//[[:blank:]]/}; printf '%s\n' "${v//,/ }"; }
 is_ha_db() { [[ " $(ha_dbs) " == *" $1 "* ]] && [ -n "$(db_field "$1" 2)" ]; }
 d_paths() { local db; for db in $(ha_dbs); do db_field "$db" 2; db_field "$db" 4; done; }
 is_d_path() { local p; for p in $(d_paths); do [ "$1" = "$p" ] && return 0; done; return 1; }
@@ -1329,7 +1329,7 @@ is_copy_dir() {   # <copy base>/<HA database>_<node of ha_node_list or ha_replic
   b=$(copy_base); [[ $1 == "$b"/* ]] || return 1
   n=${1#"$b"/}; [[ $n == */* ]] && return 1
   for db in $(ha_dbs); do
-    for x in $(awk -F= '/^[ \t]*ha_(node|replica)_list[ \t]*=/ { v = $2; sub(/^[^@]*@/, "", v); gsub(/[ \t]/, "", v); gsub(/:/, " ", v); print v }' "$CUBRID/conf/cubrid_ha.conf" 2>/dev/null); do
+    for x in $(for k in ha_node_list ha_replica_list; do v=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" $k); v=${v#*@}; v=${v//[[:blank:]]/}; printf '%s\n' "${v//:/ }"; done); do
       [ "$n" = "${db}_$x" ] && return 0
     done
   done

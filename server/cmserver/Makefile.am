@@ -75,7 +75,7 @@ cub_manager_SOURCES = \
         $(DBMT_DIR)/cm_ha_add_nodes.cpp
 nodist_cub_manager_SOURCES = cm_ha_script_hash.h
 cub_manager_CPPFLAGS = $(AM_CFLAGS) -DFSERVER_SLAVE -DJSON_SUPPORT -DEVENT__HAVE_OPENSSL -D_FILE_OFFSET_BITS=64 @EXTERNAL_INC@
-cub_manager_LDFLAGS = -lcubridcs @CMSTAT_LIB@ @CMDEP_LIB@ @EXTERNAL_LIB@ -lrt
+cub_manager_LDFLAGS = -lcubridcs @CMSTAT_LIB@ @CMDEP_LIB@ @EXTERNAL_LIB@ -lrt -lutil
 
 # The HA node-adding script ha_task.sh (one file, its modes chosen by arguments): its sha256 is built into cub_manager
 # (cm_ha_script_hash.h, as the CMake build makes it), and it is installed where the manager runs it from (share/cms)
