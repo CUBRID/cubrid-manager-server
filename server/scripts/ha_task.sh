@@ -3503,14 +3503,15 @@ name_mode() {
   done
   return 0
 }
-# os_names_check: with os_hosts every node has to find every node's name (nothing is written for them); a node that
-# cannot refuses the job (precheck_failed, OS_NAME_NODE). After the node checks (name_mode needs every node)
+# os_names_check: with os_hosts every node, this server too, has to find every node's name (nothing is written for
+# them); a node that cannot refuses the job (precheck_failed, OS_NAME_NODE). After the node checks (name_mode needs
+# every node)
 OS_NAME_NODE=""
 os_names_check() {
   name_mode
   [ "$NAME_USED" = os_hosts ] || return 0
   local h
-  for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     OS_NAME_NODE=$h
     on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
     [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
@@ -6744,8 +6745,8 @@ if [ "$ACTION" = rollback ]; then
   # a job that was killed (interrupted): the command it had in flight may still run there. Like a lost connection,
   # that node is checked (busy) before its first undo, and the rollback is blocked while the command runs
   if [ "${PREV_STATUS:-}" = interrupted ] || [ "${PREV_STATUS:-}" = running ]; then
-    if [ -s "$JOB_DIR/inflight" ]; then
-      read -r ih ia irest < "$JOB_DIR/inflight"
+    if [ -s "$JOB_DIR/inflight.before_rollback" ]; then
+      read -r ih ia irest < "$JOB_DIR/inflight.before_rollback"
       if [ -n "${ih:-}" ] && ! is_abandoned "$ih" && may_still_run "$ia"; then
         lost_add "$ih" "$ih $ia${irest:+ $irest}"
         log "the job was interrupted while $ih ran $ia: checked there before its undo"
@@ -7086,7 +7087,7 @@ if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = c
     ck_end fail
   fi
   if [ "$ACTION" = check_options ]; then
-    os_names_check || { ck_err "$FAIL_CODE" "$OS_NAME_NODE" "$FAIL_MSG"; [ -n "$OS_NAME_NODE" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"; ck_end fail; }
+    os_names_check || { ck_err "$FAIL_CODE" "$OS_NAME_NODE" "$FAIL_MSG"; [ -n "$OS_NAME_NODE" ] && [ "$OS_NAME_NODE" != "$L" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"; ck_end fail; }
     name_check
     archive_check
     fr_decide
@@ -7141,11 +7142,13 @@ done
 # names through the OS: every node has to find them (decided now that every node was read)
 if [ ${#ENV_MISMATCH[@]} -eq 0 ] && ! os_names_check; then
   jd_check_fail "the name check${OS_NAME_NODE:+ on $OS_NAME_NODE}"
+  # this server's failure goes on its own check (precheck), a node's on that node's check
   for i in "${!S_ID[@]}"; do
-    [ "${S_ID[$i]}" = node_check ] && [ "${S_NODE[$i]}" = "$OS_NAME_NODE" ] || continue
+    if [ "$OS_NAME_NODE" = "$L" ]; then [ "${S_ID[$i]}" = precheck ] || continue
+    else [ "${S_ID[$i]}" = node_check ] && [ "${S_NODE[$i]}" = "$OS_NAME_NODE" ] || continue; fi
     step_set "$i" failed "$FAIL_MSG"; fill_fail "$i"
   done
-  [ -n "$OS_NAME_NODE" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"
+  [ -n "$OS_NAME_NODE" ] && [ "$OS_NAME_NODE" != "$L" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"
   JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE")
   finish fail
 fi
