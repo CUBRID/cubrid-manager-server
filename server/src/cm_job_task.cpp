@@ -453,6 +453,7 @@ static void _write_auto_update_log (char *line_buf, int is_success);
 static char *_get_format_time ();
 static void read_stdout_stderr_as_err (char *tmp_out_file, char *tmp_err_file,
 				       char *_dbmt_error);
+static void set_child_exit_error (const char *util_name, int exit_status, char *_dbmt_error);
 static int run_child_with_msg (const char *const argv[], int wait_flag,
 			       char *task_name, char *stdout_file, char *_dbmt_error,
 			       const char *envp[] = NULL);
@@ -524,6 +525,33 @@ _verify_user_passwd (char *dbname, char *dbuser, char *dbpasswd,
   retval = run_csql_statement (sql_stat, dbname, dbuser, dbpasswd, NULL, _dbmt_error);    /* csql */
 
   return retval;
+}
+
+/*
+ * set_child_exit_error () - fill _dbmt_error with how a utility failed, for
+ *   a utility that left no message of its own.
+ *
+ *   util_name(in): the utility, such as "backupdb"
+ *   exit_status(in): what run_child_env () (RUN_FOREGROUND) returned in
+ *                    exit_status, for which ut_child_exited_ok () is false
+ *   _dbmt_error(out): the message, DBMT_ERROR_MSG_SIZE bytes
+ */
+static void
+set_child_exit_error (const char *util_name, int exit_status, char *_dbmt_error)
+{
+#if !defined (WINDOWS)
+  if (WIFSIGNALED (exit_status))
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s was terminated by signal: %d", util_name,
+		WTERMSIG (exit_status));
+      return;
+    }
+  if (WIFEXITED (exit_status))
+    {
+      exit_status = WEXITSTATUS (exit_status);
+    }
+#endif
+  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s failed with exit status: %d", util_name, exit_status);
 }
 
 /*
@@ -3152,6 +3180,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   const char *argv[20];
   int argc = 0;
   int gen_dir_created, log_dir_created, ext_dir_created;
+  int exit_status = 0;
   char *overwrite_exvol_file = NULL;
   bool donot_overwrite_exvol = false;
   bool extvol_file_exists = false;
@@ -3537,7 +3566,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (createdb_err_file, sco.dbmt_tmp_dir, "createdb_err_file", TS_CREATEDB, PATH_MAX);
 
-  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, createdb_err_file, NULL);    /* createdb */
+  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, createdb_err_file, &exit_status);    /* createdb */
 
   if (read_error_file (createdb_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) < 0)
     {
@@ -3614,6 +3643,17 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
       sprintf (_dbmt_error, "%s", argv[0]);
       return ERR_SYSTEM_CALL;
+    }
+
+  /*
+   * createdb failed without a message, for example it was killed. How far it
+   * got is not known, and the database may already be in databases.txt, so
+   * the files are left as they are; the database is not added to cmdb.pass.
+   */
+  if (!ut_child_exited_ok (exit_status))
+    {
+      set_child_exit_error (UTIL_OPTION_CREATEDB, exit_status, _dbmt_error);
+      return ERR_WITH_MSG;
     }
 
   /*
@@ -4635,7 +4675,10 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
   char conf_dir[PATH_MAX];
   int i = -1;
   int retval = -1;
+  int exit_status = 0;
   int cmdb_pass_sync_failed = 0;
+  bool src_delete_failed = false;
+  char src_delete_error[DBMT_ERROR_MSG_SIZE];
   char cubrid_err_file[PATH_MAX];
   T_DBMT_USER dbmt_user;
   T_DB_SERVICE_MODE db_mode;
@@ -4650,6 +4693,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
   dest_conf_file[0] = '\0';
   conf_dir[0] = '\0';
   cubrid_err_file[0] = '\0';
+  src_delete_error[0] = '\0';
 
   if ((srcdbname = nv_get_val (req, "srcdbname")) == NULL)
     {
@@ -4833,7 +4877,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "copydb_err_tmp", TS_COPYDB, PATH_MAX);
 
-  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, NULL);    /* copydb */
+  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status);    /* copydb */
   if (adv_flag)
     {
       unlink (tmpfile);
@@ -4854,6 +4898,12 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       strcpy (_dbmt_error, argv[0]);
       return ERR_SYSTEM_CALL;
+    }
+  /* a copy that failed without a message must not go on to delete the source */
+  if (!ut_child_exited_ok (exit_status))
+    {
+      set_child_exit_error (UTIL_OPTION_COPYDB, exit_status, _dbmt_error);
+      return ERR_WITH_MSG;
     }
 
   /* copy config file */
@@ -4898,12 +4948,28 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
       argv[1] = UTIL_OPTION_DELETEDB;
       argv[2] = srcdbname;
       argv[3] = NULL;
-      retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, NULL, NULL);    /* deletedb */
+
+      gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "copydb_del_err_tmp", TS_COPYDB, PATH_MAX);
+      retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status);    /* deletedb */
+
+      /*
+       * The copy is complete, so cmdb.pass is still updated for it below. The
+       * source keeps its cmdb.pass entry, so that it can be deleted again.
+       */
       if (retval < 0)
 	{
-	  strcpy (_dbmt_error, argv[0]);
-	  return ERR_SYSTEM_CALL;
+	  src_delete_failed = true;
+	  snprintf (src_delete_error, sizeof (src_delete_error), "%s", argv[0]);
 	}
+      else if (!ut_child_exited_ok (exit_status))
+	{
+	  src_delete_failed = true;
+	  if (read_error_file (cubrid_err_file, src_delete_error, sizeof (src_delete_error)) == 0)
+	    {
+	      set_child_exit_error (UTIL_OPTION_DELETEDB, exit_status, src_delete_error);
+	    }
+	}
+      unlink (cubrid_err_file);
     }
 
   /* cmdb.pass update after delete */
@@ -4936,7 +5002,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
 	    goto copydb_finale;
 	  }
       }
-    if (move_flag)
+    if (move_flag && !src_delete_failed)
       {
 	dbmt_user_db_delete (&dbmt_user, srcdbname);
       }
@@ -4948,6 +5014,15 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
   }
 
 copydb_finale:
+  if (src_delete_failed)
+    {
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"database '%s' was copied to '%s', but the source database could not be deleted%s: %s",
+		srcdbname, destdbname, cmdb_pass_sync_failed ? ", and cmdb.pass could not be updated" : "",
+		src_delete_error);
+      ut_error_log (req, _dbmt_error);
+      return ERR_WITH_MSG;
+    }
   if (cmdb_pass_sync_failed)
     {
       /*
@@ -5969,6 +6044,7 @@ ts_backupdb (nvplist *req, nvplist *res, char *_dbmt_error)
   FILE *inputfile;
   T_DB_SERVICE_MODE db_mode;
   char cubrid_err_file[PATH_MAX];
+  int exit_status = 0;
 
   cubrid_err_file[0] = '\0';
 
@@ -6088,7 +6164,7 @@ ts_backupdb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "backupdb_err_tmp", TS_BACKUPDB, PATH_MAX);
 
-  if (run_child_env (argv, RUN_FOREGROUND, inputfilepath, NULL, cubrid_err_file, NULL) < 0)
+  if (run_child_env (argv, RUN_FOREGROUND, inputfilepath, NULL, cubrid_err_file, &exit_status) < 0)
     {
       /* backupdb */
       strcpy (_dbmt_error, argv[0]);
@@ -6114,6 +6190,11 @@ ts_backupdb (nvplist *req, nvplist *res, char *_dbmt_error)
   if (access (cubrid_err_file, F_OK) == 0)
     {
       unlink (cubrid_err_file);
+    }
+  if (!ut_child_exited_ok (exit_status))
+    {
+      set_child_exit_error (UTIL_OPTION_BACKUPDB, exit_status, _dbmt_error);
+      return ERR_WITH_MSG;
     }
   return ERR_NO_ERROR;
 }
@@ -6147,6 +6228,7 @@ ts_unloaddb (nvplist *req, nvplist *res, char *_dbmt_error)
   int fullpath_len;
   char cmd_name[CUBRID_CMD_NAME_LEN];
   char cubrid_err_file[PATH_MAX];
+  int exit_status = 0;
   FILE *infile, *outfile;
   int i, flag = 0, no_class = 0, index_exist = 0, trigger_exist = 0;
   struct stat statbuf;
@@ -6409,7 +6491,7 @@ ts_unloaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "unloaddb_err_tmp", TS_UNLOADDB, PATH_MAX);
 
-  if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, NULL) < 0)
+  if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status) < 0)
     {
       /* unloaddb */
       strcpy (_dbmt_error, argv[0]);
@@ -6435,6 +6517,11 @@ ts_unloaddb (nvplist *req, nvplist *res, char *_dbmt_error)
       unlink (cubrid_err_file);
     }
   unlink (tmpfile);
+  if (!ut_child_exited_ok (exit_status))
+    {
+      set_child_exit_error (UTIL_OPTION_UNLOADDB, exit_status, _dbmt_error);
+      return ERR_WITH_MSG;
+    }
 
   /* makeup upload result information in unload.log file */
   snprintf (buf, sizeof (buf), "%s/%s_unloaddb.log", fullpath, dbname);
@@ -6930,12 +7017,7 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (exit_status != 0)
     {
-#if defined (WINDOWS)
-      int exit_code = exit_status;
-#else
-      int exit_code = WIFEXITED (exit_status) ? WEXITSTATUS (exit_status) : exit_status;
-#endif
-      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "loaddb failed with exit status: %d", exit_code);
+      set_child_exit_error (UTIL_OPTION_LOADDB, exit_status, _dbmt_error);
       return ERR_WITH_MSG;
     }
 
@@ -7202,9 +7284,12 @@ ts_restoredb (nvplist *req, nvplist *res, char *_dbmt_error)
       return ERR_SYSTEM_CALL;
     }
 
-  if (status != 0 && read_error_file (cubrid_err_file, _dbmt_error,
-				      DBMT_ERROR_MSG_SIZE) < 0)
+  if (!ut_child_exited_ok (status))
     {
+      if (read_error_file (cubrid_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) == 0)
+	{
+	  set_child_exit_error (UTIL_OPTION_RESTOREDB, status, _dbmt_error);
+	}
       if (access (cubrid_err_file, F_OK) == 0)
 	{
 	  unlink (cubrid_err_file);

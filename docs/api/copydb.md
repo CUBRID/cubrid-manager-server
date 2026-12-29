@@ -52,6 +52,7 @@ Permissions required to run this task: DBC
 | note | if failed, a brief description will be given here; on a successful copy, may instead carry a warning that a manual check is recommended (see below) |
 
 * Copying the database itself (and removing the source database, if `move` is `"y"`) is what `status` reflects. Afterward, CMS also does best-effort bookkeeping: adding the new database's entry to its own user-authorization file (`cmdb.pass`), and, if `move` was requested, removing the source database's entry from it. If that bookkeeping fails - normally because a short internal lock could not be acquired in time, or an internal update error - the copy (and delete, if `move` was requested) is **not** rolled back; `status` still reports `"success"`, and `note` instead explains that `cmdb.pass` may need to be corrected manually before the new (and, for `move`, the old) database is manageable through CMS. This applies whether the task is run synchronously or with `async:"yes"`.
+* If `move` is `"y"` and the copy succeeded but the source database could not be deleted, `status` is `"failure"` and `note` says so. The new database is complete and is added to `cmdb.pass`; the source database keeps its entry there, so it can be deleted again with [deletedb](deletedb.md).
 
 ## Response Sample
 
