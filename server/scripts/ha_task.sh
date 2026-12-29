@@ -2280,13 +2280,169 @@ shift
 {
 unset SSH_ASKPASS SSH_ASKPASS_REQUIRE HA_ASKPASS_FIFO HA_TASK_MODE
 umask 077
-IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_STEP=0 IA_ME=$(id -un)
+IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_ME=$(id -un)
 IA_REST=() IA_DBS=() IA_NEW=() IA_EX=() IA_IP=() IA_OPT=() IA_CONF=() IA_ACC=() IA_DBA=() IA_ARGS=() IA_DLIST=()
-declare -A IA_PW=() IA_FP=() IA_ADDR=() IA_PORT=() IA_USER=() IA_AUTH=()
+declare -A IA_PW=() IA_FP=() IA_ADDR=() IA_PORT=() IA_USER=() IA_AUTH=() IA_SEEN=()
 
 ia_say() { printf '%s\n' "$*"; }
 ia_err() { printf 'ha_task.sh --interactive: %s\n' "$*" >&2; }
 ia_hex() { od -An -tx1 -N"$1" /dev/urandom | tr -d ' \n'; }
+
+# ---- the screen: colours only on a terminal, and not with NO_COLOR or TERM=dumb (the same lines without them)
+IA_TTY=0 IA_TOTAL="" IA_NCHK=0 IA_SRVST="" IA_GROUP="" C_B="" C_R="" C_G="" C_Y="" C_C="" C_0=""
+ia_colors() {
+  [ -t 1 ] && IA_TTY=1
+  [ "$IA_TTY" = 1 ] && [ -z "${NO_COLOR+x}" ] && [ "${TERM:-dumb}" != dumb ] || return 0
+  C_B=$'\033[1m' C_R=$'\033[31m' C_G=$'\033[32m' C_Y=$'\033[33m' C_C=$'\033[36m' C_0=$'\033[0m'
+}
+ia_cols() {
+  local c=${COLUMNS:-}
+  [[ $c =~ ^[0-9]+$ ]] || c=$(stty size </dev/tty 2>/dev/null | awk '{ print $2 }')
+  [[ $c =~ ^[0-9]+$ ]] && [ "$c" -ge 40 ] || c=80
+  printf '%s\n' "$c"
+}
+ia_rule() { local c; c=$(ia_cols); [ "$c" -le 78 ] || c=78; printf '%s%s%s\n' "$C_C" "$(printf '%*s' "$c" '' | tr ' ' "$1")" "$C_0"; }
+# ia_wrap <indent> <text> [<more indent of the lines after the first, default 2>]: the text in lines that fit the terminal
+ia_wrap() {
+  printf '%s\n' "$2" | awk -v ind="$1" -v hang="${3:-2}" -v w="$(( $(ia_cols) - 1 ))" '{
+    pad = sprintf("%" ind "s", ""); line = pad; e = 1; n = split($0, a, " ")
+    for (i = 1; i <= n; i++) {
+      if (!e && length(line) + 1 + length(a[i]) > w) { print line; line = pad sprintf("%" hang "s", ""); e = 1 }
+      line = line (e ? "" : " ") a[i]; e = 0
+    }
+    print line }'
+}
+ia_stages() {
+  echo
+  ia_say "${C_B}The stages${C_0}"
+  ia_say "  1. Check this server."
+  ia_say "  2. Check each node: log in to it and check it."
+  ia_say "  3. Choose the options and check all nodes together."
+  ia_say "  4. Make the plan: the checks again, and the list of steps."
+  ia_say "  5. Run the plan. If the run does not succeed, you can undo its changes."
+  ia_say "Stages 1 to 4 change nothing. Only stage 5 changes the nodes."
+}
+ia_banner() {   # ia_banner <stage> <title> <what the stage does>
+  echo; ia_rule =
+  ia_say "$C_B Stage $1 of 5: $2$C_0"
+  ia_rule =
+  ia_wrap 0 "$3" 0
+}
+# ia_doing <log line>: a node command in the job's log ("[hh:mm:ss] <host>: <command> <args>") in words, else nothing
+ia_doing() {
+  local h c w x=()
+  [[ $1 =~ ^\[[0-9:]{8}\]\ ([A-Za-z0-9._-]+):\ ([a-z_]+)(\ (.*))?$ ]] || return 0
+  h=${BASH_REMATCH[1]} c=${BASH_REMATCH[2]}
+  read -r -a x <<< "${BASH_REMATCH[4]}"
+  case $c in
+    info) w="reading its CUBRID settings and state" ;;
+    version) w="reading the CUBRID version" ;;
+    mode) w="reading the HA mode of ${x[*]}" ;;
+    sa_utils) w="looking for utilities that use ${x[*]} in stand-alone mode" ;;
+    used_bytes) w="measuring the data size of ${x[*]}" ;;
+    archive_info) w="reading the log archives of ${x[*]}" ;;
+    free) w="checking the free space in ${x[0]}" ;;
+    writable) w="checking that the folders can be written" ;;
+    exists) w="checking whether files are there" ;;
+    realpath) w="reading the real paths of folders" ;;
+    resolve|getent_ips) w="looking up the addresses of the host names" ;;
+    hosts_write) w="writing cubrid_hosts.conf" ;;
+    port_listen) w="listening on a port for the port check" ;;
+    port_listen_end) w="ending the port check" ;;
+    port_probe) w="testing the ports to ${x[0]}" ;;
+    old_copies) w="looking for old copies of the database" ;;
+    apply_rows) w="reading the replication records of ${x[0]}" ;;
+    sha_files|undo_sha) w="reading the checksums of files" ;;
+    conf_edit) w="changing a configuration file" ;;
+    dbtxt_put|dbtxt_add_hosts) w="changing databases.txt" ;;
+    undo_file) w="putting back a file" ;;
+    mkdir) w="creating a folder" ;;
+    recv) w="receiving a file" ;;
+    recv_size) w="checking a partly received file" ;;
+    remove|clear|rmdir_empty) w="removing what the job created" ;;
+    backup) w="backing up ${x[0]}" ;;
+    restore) w="restoring ${x[0]}" ;;
+    keep_old) w="moving the old database ${x[0]} aside" ;;
+    move_back) w="moving the old database back" ;;
+    first_copylog) w="making the first copy of the replication log of ${x[0]}" ;;
+    server_start|server_ensure) w="starting the database server" ;;
+    server_stop|server_stop_ensure) w="stopping the database server" ;;
+    server_pids) w="reading the database server processes" ;;
+    boot_progress) w="waiting for the database servers to start" ;;
+    master_start) w="starting cub_master" ;;
+    master_down) w="stopping cub_master" ;;
+    ha_start|ha_start_bg) w="starting HA" ;;
+    ha_start_result) w="waiting for HA to start" ;;
+    ha_stop) w="stopping HA" ;;
+    down) w="stopping HA, the databases and the services" ;;
+    up_rest) w="starting the services that ran before" ;;
+    hb_status) w="reading the HA status" ;;
+    reload|reload_ensure) w="reloading the HA settings" ;;
+    repl|repl_stop_ensure) w="controlling the replication processes" ;;
+    repl_info|repl_scan) w="reading the replication state" ;;
+    bg_run) w="starting a task in the background" ;;
+    bg_result) w="waiting for a background task" ;;
+    bg_kill) w="stopping a background task" ;;
+    busy) w="checking for commands that still run" ;;
+    *) return 0 ;;
+  esac
+  printf '%s: %s\n' "$h" "$w"
+}
+# ia_envdiff <message>: "<PATH or LD_LIBRARY_PATH> differs from this server (there: <a>; here: <b>)" as the folders
+# only one side has; any other message as it is
+ia_envdiff() {
+  local re='^(PATH|LD_LIBRARY_PATH) differs from this server \(there: (.*); here: (.*)\)$' v x a=() b=() miss=() more=()
+  [[ $1 =~ $re ]] || { printf '%s\n' "$1"; return 0; }
+  v=${BASH_REMATCH[1]}
+  IFS=: read -r -a a <<< "${BASH_REMATCH[2]}"
+  IFS=: read -r -a b <<< "${BASH_REMATCH[3]}"
+  for x in "${b[@]}"; do [ -n "$x" ] && [[ " ${a[*]} " != *" $x "* ]] && [[ " ${miss[*]} " != *" $x "* ]] && miss+=("$x"); done
+  for x in "${a[@]}"; do [ -n "$x" ] && [[ " ${b[*]} " != *" $x "* ]] && [[ " ${more[*]} " != *" $x "* ]] && more+=("$x"); done
+  if [ ${#miss[@]} -eq 0 ] && [ ${#more[@]} -eq 0 ]; then
+    printf '%s\n' "$v has the same folders as on this server, in another order or with repeats."
+  else
+    x=""
+    [ ${#miss[@]} -eq 0 ] || x="$v lacks $(printf '%s, ' "${miss[@]}" | sed 's/, $//'), which this server has."
+    [ ${#more[@]} -eq 0 ] || x+="${x:+ }$v also has $(printf '%s, ' "${more[@]}" | sed 's/, $//'), which this server does not have."
+    printf '%s\n' "$x"
+  fi
+}
+# ia_notes <Errors|Warnings>: "<node>\037<message>" lines on stdin, grouped by node, each message once; a warning
+# already shown in an earlier stage is only counted
+ia_notes() {
+  local kind=$1 col node msg last="" hs out=() old=0 rep=""
+  local -A once=()
+  [ "$kind" = Errors ] && col=$C_R || col=$C_Y
+  hs=" $(ia_hosts | tr '\n' ' ')$(uname -n) "
+  while IFS=$'\037' read -r node msg; do
+    [ -n "$msg" ] && [ -z "${once[$msg]:-}" ] || continue
+    once[$msg]=1
+    if [ "$kind" = Warnings ]; then
+      [ -z "${IA_SEEN[$msg]:-}" ] || { old=$((old + 1)); continue; }
+      IA_SEEN[$msg]=1
+    fi
+    if [[ $msg =~ ^([A-Za-z0-9._-]+):\ (.*)$ ]] && [[ $hs == *" ${BASH_REMATCH[1]} "* ]]; then
+      [ -n "$node" ] || node=${BASH_REMATCH[1]}
+      [ "$node" != "${BASH_REMATCH[1]}" ] || msg=${BASH_REMATCH[2]}
+    fi
+    out+=("${node:-~}"$'\037'"$msg")   # "~": not about one node; sorts last
+  done
+  if [ "$old" = 1 ]; then rep="The warning shown in an earlier stage is not repeated."
+  elif [ "$old" != 0 ]; then rep="The $old warnings shown in an earlier stage are not repeated."; fi
+  if [ ${#out[@]} -eq 0 ]; then
+    [ -z "$rep" ] || ia_say "  No new warnings. $rep"
+    return 0
+  fi
+  echo
+  ia_say "  $col$C_B$kind (${#out[@]})$C_0${rep:+. $rep}"
+  while IFS=$'\037' read -r node msg; do
+    if [ "$node" != "$last" ]; then
+      if [ "$node" = "~" ]; then ia_say "    ${C_B}General$C_0"; else ia_say "    $C_B$node$C_0"; fi
+      last=$node
+    fi
+    ia_wrap 6 "- $(ia_envdiff "$msg")"
+  done < <(printf '%s\n' "${out[@]}" | sort -s -t $'\037' -k1,1)
+}
 # the passwords leave this shell's memory (the end, Ctrl-C, a stop)
 ia_forget() { local k; for k in "${!IA_PW[@]}"; do IA_PW[$k]=""; done; IA_PW=(); IA_ACC=(); IA_DBA=(); }
 ia_quit() {
@@ -2330,9 +2486,9 @@ ia_get() { local v; v=$(printf '%s' "$1" | ia_jv "$2") || return 0; case $v in \
 ia_list() { local e; printf '%s' "$1" | ia_jv "$2" | ia_items | while IFS= read -r e; do printf '%s\n' "$e" | ia_txt; done; }
 
 # ---- questions (from the terminal even inside a loop that reads a file)
-ia_ask() {   # ia_ask <var> <question> [default] [what the brackets show, when not the default]
-  local ia_a ia_s=${4:-${3:-}}
-  read -r -p "$2${ia_s:+ [$ia_s]} " ia_a </dev/tty || ia_quit
+ia_ask() {   # ia_ask <var> <question> [default]
+  local ia_a
+  read -r -p "$2${3:+ [$3]} " ia_a </dev/tty || ia_quit
   printf -v "$1" '%s' "${ia_a:-${3:-}}"
 }
 # ia_flush: drop what was typed ahead, so it does not answer the next question
@@ -2346,6 +2502,7 @@ ia_yn() {   # ia_yn <question> <y|n> [k]: 0 for yes; k: typed-ahead input droppe
       y|Y|yes) [ "${3:-}" != k ] || ia_say "  Your answer: yes"; return 0 ;;
       n|N|no) [ "${3:-}" != k ] || ia_say "  Your answer: no"; return 1 ;;
     esac
+    ia_say "  The answer \"$ia_a\" is not valid. Enter y or n."
   done
 }
 ia_secret() {   # ia_secret <var> <question>: without echo
@@ -2356,8 +2513,7 @@ ia_secret() {   # ia_secret <var> <question>: without echo
   printf -v "$1" '%s' "$ia_a"
   ia_a=""
 }
-ia_banner() { IA_STEP=$((IA_STEP + 1)); printf '\n##### Step %d: %s #####\n%s\n' "$IA_STEP" "$1" "$2"; }
-ia_go() { ia_yn "Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped here. Nothing more was done."; exit 0; }; }
+ia_go() { ia_yn "Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0; }; }
 
 # ---- the node logins
 # ia_logout: the ControlMasters of a login whose job did not start (a job's watch closes its own)
@@ -2398,7 +2554,8 @@ ia_login() {
   shift
   run=$(ia_hex 4)
   IA_CP=$CUBRID/tmp/hs$(ia_hex 4)
-  mkdir -m 700 "$IA_CP" || { ia_say "  The folder $IA_CP cannot be created."; IA_CP=""; return 1; }
+  mkdir -m 700 "$IA_CP" || { ia_say "  The folder $IA_CP could not be created. Check the free space and the permissions of \$CUBRID/tmp."; IA_CP=""; return 1; }
+  ia_say "  Reading the SSH host keys of $*."
   while :; do
     lines=""
     for h in "$@"; do lines+="$h"$'\t'"${IA_ADDR[$h]:-$h}"$'\t'"${IA_PORT[$h]}"$'\t'"${IA_USER[$h]}"$'\t'"${IA_FP[$h]:-}"$'\n'; done
@@ -2410,8 +2567,8 @@ ia_login() {
       case $code in
         ok) IA_AUTH[$h]=$(ia_get "$it" auth) ;;
         hostkey_unknown)
-          ia_say "  The host key of $h is $(ia_get "$it" hostkey_type) $(ia_get "$it" hostkey_sha256)."
-          if ia_yn "  Is this the correct host key of $h?" n k; then IA_FP[$h]=$(ia_get "$it" hostkey_sha256); need=1; else bad=1; fi ;;
+          ia_say "  The SSH host key fingerprint of $h is $(ia_get "$it" hostkey_sha256) ($(ia_get "$it" hostkey_type))."
+          if ia_yn "  Does this fingerprint match the host key of $h?" n k; then IA_FP[$h]=$(ia_get "$it" hostkey_sha256); need=1; else bad=1; fi ;;
         *) ia_say "  $(ia_get "$it" message)"; a=$(ia_get "$it" action); [ -z "$a" ] || ia_say "  What to do: $a"; bad=1 ;;
       esac
     done < <(printf '%s' "$out" | ia_jv nodes | ia_items)
@@ -2424,7 +2581,7 @@ ia_login() {
     log=$jd/login.$run.$i.log
     while :; do
       if [ -z "${IA_PW[$h]+x}" ]; then ia_secret "IA_PW[$h]" "  What is the OS password of ${IA_USER[$h]} on $h? (The input is not shown.)"; fi
-      ia_master "$h" "$log" && break
+      ia_master "$h" "$log" && { ia_say "  $C_G[ ok ]$C_0 Logged in to $h as ${IA_USER[$h]}."; break; }
       if grep -q -e "Permission denied" -e "Too many authentication failures" "$log" 2>/dev/null; then
         ia_say "  $h refused the login of ${IA_USER[$h]}. The password may be wrong, or the account may not be allowed to log in."
         unset "IA_PW[$h]"
@@ -2454,29 +2611,83 @@ ia_on_int() {
   p=$(sed -n 's/^pid=//p' "$IA_JD/job" 2>/dev/null | head -n 1)
   st=$(sed -n 's/^status=//p' "$IA_JD/job" 2>/dev/null | head -n 1)
   if [ -n "$p" ] && [ "$st" = running ]; then kill -TERM "$p" 2>/dev/null; else pkill -TERM -P "$IA_WPID" 2>/dev/null; fi
-  echo; ia_say "  The cancel request was sent to the job."
+  [ "$IA_TTY" != 1 ] || printf '\r\033[K'
+  echo; ia_say "  A cancel request was sent. Please wait until the job stops."
 }
 # ia_progress: the steps as they start, fail or are undone, until the watch ends
+# ia_progress <job dir> <action>: each step as it starts and as it ends (or fails, or is undone), and on a terminal a
+# line under it that shows what the job does now (the newest node command of its log) and for how long. A rollback
+# shows only what it undoes. The total ("of N") only for run and rollback: the plan said it; a check stage's step
+# list grows while it runs.
 ia_progress() {
-  local jd=$1 seen=" " n no id title node db state detail
+  local jd=$1 act=$2 spin='|/-\' k=0 t0=$SECONDS n tot no id title node db state detail cur="" curt=0 doing="" ln
+  local lpos=0 size new w txt tag dur last=0 where el
+  local -A done0=() shown=()
+  w=$(ia_cols)
+  case $act in run|rollback) tot=$IA_TOTAL ;; *) tot="" ;; esac
+  if [ "$act" = rollback ]; then
+    [ -f "$jd/steps" ] && while IFS=$'\037' read -r no id title node db state detail _; do done0[$no]=$state; done < <(tr '\t' '\037' < "$jd/steps")
+    lpos=$(wc -c < "$jd/log" 2>/dev/null || echo 0)
+  fi
   while :; do
+    kill -0 "$IA_WPID" 2>/dev/null || last=1
+    if [ -f "$jd/log" ]; then
+      size=$(wc -c < "$jd/log")
+      if [ "$size" -gt "$lpos" ]; then
+        new=$(tail -c +$((lpos + 1)) "$jd/log" | head -c $((size - lpos)))
+        lpos=$size
+        while IFS= read -r ln; do
+          txt=$(ia_doing "$ln")
+          [ -n "$txt" ] && [ "$txt" != "$doing" ] || continue
+          doing=$txt
+          [ "$IA_TTY" = 1 ] || ia_say "      $doing"
+        done <<< "$new"
+      fi
+    fi
     if [ -f "$jd/steps" ]; then
       n=$(wc -l < "$jd/steps")
+      [ -z "$tot" ] || [ "$n" -le "$tot" ] || tot=$n
       while IFS=$'\037' read -r no id title node db state detail _; do
-        case $state in running|failed|rolled_back|rollback_failed) ;; *) continue ;; esac
-        [[ $seen == *" $no:$state "* ]] && continue
-        seen+="$no:$state "
+        where=$node; [ -z "$db" ] || where+="${where:+, }$db"
+        txt="  Step $no${tot:+ of $tot}: $title${where:+ ($where)}"
         case $state in
-          running) printf '  Step %s of %s: %s%s%s\n' "$no" "$((n))" "$title" "${node:+ [$node]}" "${db:+ [$db]}" ;;
-          failed) printf '  Step %s failed.%s\n' "$no" "${detail:+ $detail}" ;;
-          rolled_back) printf '  Step %s was undone.\n' "$no" ;;
-          rollback_failed) printf '  The undo of step %s failed.%s\n' "$no" "${detail:+ $detail}" ;;
+          running)
+            [ "$act" != rollback ] && [ "$cur" != "$no" ] || continue
+            [ "$IA_TTY" != 1 ] || printf '\r\033[K'
+            ia_say "$txt"
+            cur=$no curt=$SECONDS ;;
+          done|failed|rolled_back|rollback_failed|rollback_not_tried|abandoned)
+            [ -z "${shown[$no:$state]:-}" ] || continue
+            shown[$no:$state]=1
+            [ "${done0[$no]:-}" != "$state" ] || continue
+            [ "$act" != rollback ] || [ "$state" != done ] || continue
+            [ "$IA_TTY" != 1 ] || printf '\r\033[K'
+            dur=""
+            if [ "$cur" = "$no" ]; then dur=" $((SECONDS - curt)) s"; cur=""; else ia_say "$txt"; fi
+            case $state in
+              done) tag="$C_G[ ok ]$C_0$dur" ;;
+              failed) tag="$C_R[FAILED]$C_0${dur:+ after$dur}" ;;
+              rolled_back) tag="$C_G[undone]$C_0" ;;
+              rollback_failed) tag="$C_R[UNDO FAILED]$C_0" ;;
+              rollback_not_tried) tag="$C_Y[not undone]$C_0" ;;
+              abandoned) tag="$C_Y[left as it is]$C_0" ;;
+            esac
+            ia_say "    $tag"
+            [ -z "$detail" ] || [ "$state" = done ] || [ "$state" = rolled_back ] || ia_wrap 6 "$detail" ;;
         esac
       done < <(tr '\t' '\037' < "$jd/steps")
     fi
-    kill -0 "$IA_WPID" 2>/dev/null || break
-    sleep 1
+    [ "$last" = 0 ] || break
+    if [ "$IA_TTY" = 1 ]; then
+      k=$(( (k + 1) % 4 ))
+      if [ -n "$cur" ]; then el=$((SECONDS - curt)); else el=$((SECONDS - t0)); fi
+      txt="    [${spin:k:1}] $((el / 60)):$(printf '%02d' $((el % 60)))${doing:+  $doing}"
+      [ ${#txt} -lt "$w" ] || txt="${txt:0:$((w - 4))}..."
+      printf '\r\033[K%s' "$txt"
+    fi
+    sleep 0.5
   done
+  [ "$IA_TTY" != 1 ] || printf '\r\033[K'
 }
 # ia_job <action> <job dir> <host to log in to...>: the job through --watch with IA_ARGS; prints its end
 ia_job() {
@@ -2498,7 +2709,7 @@ ia_job() {
     "${IA_ARGS[@]}" 3<"$IA_NS" 4<"$IA_NS" 5< <(ia_fd5 "${f5[0]:-}") </dev/null >/dev/null 2>&1 &
   IA_WPID=$! IA_FRESH=""
   IA_CFG="" IA_CP=""   # the watch logs out and removes the folder
-  ia_progress "$jd"
+  ia_progress "$jd" "$act"
   while kill -0 "$IA_WPID" 2>/dev/null; do wait "$IA_WPID" 2>/dev/null; done
   trap ia_quit INT
   ia_end "$jd"
@@ -2507,26 +2718,31 @@ ia_jobval() { sed -n "s/^$2=//p" "$1/job" 2>/dev/null | head -n 1; }
 ia_end() {   # the job's end as its job file says it
   local jd=$1 st m e
   st=$(ia_jobval "$jd" status) m=$(ia_jobval "$jd" message) e=$(ia_jobval "$jd" error_action)
-  ia_say "  Result: ${st:-unknown}${m:+. $m}"
-  [ -z "$e" ] || [ "$st" = success ] || ia_say "  What to do: $e"
+  case $st in
+    success) ia_say "  $C_G${C_B}Result: finished successfully.$C_0" ;;
+    rolled_back) ia_say "  $C_Y${C_B}Result: the changes were undone.$C_0" ;;
+    cancelled) ia_say "  $C_Y${C_B}Result: cancelled.$C_0" ;;
+    interrupted) ia_say "  $C_R${C_B}Result: interrupted.$C_0" ;;
+    fail) ia_say "  $C_R${C_B}Result: failed.$C_0" ;;
+    rollback_failed) ia_say "  $C_R${C_B}Result: the undo failed.$C_0" ;;
+    *) ia_say "  $C_R${C_B}Result: the job ended with the status ${st:-unknown}.$C_0" ;;
+  esac
+  [ -z "$m" ] || [ "$st" = success ] || ia_wrap 2 "Reason: $m"
+  [ -z "$e" ] || [ "$st" = success ] || ia_wrap 2 "What to do: $e"
   [ "$st" = success ]
 }
-# ia_check_show <job dir>: errors and warnings of a check stage
+# ia_check_show <job dir>: the errors and the new warnings of a check stage
 ia_check_show() {
   local c=$1/check.json j it
   [ -f "$c" ] || return 0
   j=$(cat "$c")
-  while IFS= read -r it; do
-    ia_say "  Error $(ia_get "$it" code)$([ -n "$(ia_get "$it" node)" ] && echo " on $(ia_get "$it" node)"): $(ia_get "$it" message)"
-  done < <(printf '%s' "$j" | ia_jv errors | ia_items)
-  while IFS= read -r it; do
-    ia_say "  Warning $(ia_get "$it" code)$([ -n "$(ia_get "$it" node)" ] && echo " on $(ia_get "$it" node)"): $(ia_get "$it" message)"
-  done < <(printf '%s' "$j" | ia_jv warnings | ia_items)
+  ia_notes Errors < <(printf '%s' "$j" | ia_jv errors | ia_items | while IFS= read -r it; do printf '%s\037%s\n' "$(ia_get "$it" node)" "$(ia_get "$it" message)"; done)
+  ia_notes Warnings < <(printf '%s' "$j" | ia_jv warnings | ia_items | while IFS= read -r it; do printf '%s\037%s\n' "$(ia_get "$it" node)" "$(ia_get "$it" message)"; done)
 }
 ia_newjob() {   # a job folder of its own for each stage, as the manager makes it
   local d
   d=$IA_ROOT/$(ia_hex 16)
-  mkdir -m 700 "$d" || { ia_err "The job folder $d cannot be created."; return 1; }
+  mkdir -m 700 "$d" || { ia_err "The job folder $d could not be created. Check the free space and the permissions of \$CUBRID/tmp."; return 1; }
   printf '%s' "$d"
 }
 ia_hosts() {   # every node of the request, the existing ones first
@@ -2554,14 +2770,14 @@ ia_nameres_ok() { [ "$1" = auto ] || [ "$1" = cubrid_hosts ]; }
 ia_user_ok() { [ -z "$1" ] || ia_name "$1"; }
 ia_role_ok() { [ "$1" = slave ] || [ "$1" = replica ]; }
 ia_role_end_ok() { [ -z "$1" ] || ia_role_ok "$1"; }
-ia_dbs_ok() { local d; [ -n "$1" ] || return 1; for d in $1; do ia_name "$d" || return 1; done; }
+ia_dbs_ok() { local d a=(); read -r -a a <<< "$1"; [ ${#a[@]} -gt 0 ] || return 1; for d in "${a[@]}"; do ia_name "$d" || return 1; done; }
 # an answer that may be empty has no default (Enter keeps it empty); the value given before is shown in the question
-ia_was() { [ -z "$1" ] || printf ' The value given before was %s.' "$1"; }
-# ia_askv <var> <question> <default> <check> <what to enter> [what the brackets show]: a wrong answer is asked again
+ia_was() { [ -z "$1" ] || printf ' The previous value was %s. Enter it again to keep it.' "$1"; }
+# ia_askv <var> <question> <default> <check> <what to enter>: a wrong answer is asked again
 ia_askv() {
   local ia_v
   while :; do
-    ia_ask ia_v "$2" "$3" "${6:-}"
+    ia_ask ia_v "$2" "$3"
     "$4" "$ia_v" && break
     if [ -n "$ia_v" ]; then ia_say "  The answer \"$ia_v\" is not valid. Enter $5."
     else ia_say "  An empty answer is not valid here. Enter $5."; fi
@@ -2569,15 +2785,25 @@ ia_askv() {
   printf -v "$1" '%s' "$ia_v"
 }
 
+# ia_ask_pk <db>: the database user and password for the primary key check of <db> (none when left empty)
+ia_ask_pk() {
+  local u p
+  ia_askv u "  Which database user should be used to check the tables of $1? Press Enter to skip this check." "" ia_user_ok "a user name, or press Enter to skip the check"
+  [ -n "$u" ] || return 0
+  ia_secret p "  What is the password of the database user $u in $1? (The input is not shown.)"
+  IA_ACC+=("$1" "$u" "$p"); p=""
+}
+ia_acc_drop() { local i a=(); for (( i = 0; i < ${#IA_ACC[@]}; i += 3 )); do [ "${IA_ACC[i]}" = "$1" ] || a+=("${IA_ACC[@]:i:3}"); done; IA_ACC=("${a[@]}"); }
+
 # ---- the values of a node, asked again when its check fails
 ia_ask_existing() {   # ia_ask_existing <index in IA_EX> <role>
   local s=${IA_EX[$1]} h p u a
   IFS=: read -r h p u <<< "$s"
   ia_say "  The next questions are about the existing node $h ($2)."
   ia_askv p "  What is the SSH port of $h?" "${p:-22}" ia_port "a port number from 1 to 65535, for example 22"
-  ia_askv u "  Which OS user logs in to $h?" "${u:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"
-  ia_askv a "  What is the IP address of $h? Leave it empty to find $h by its host name.$(ia_was "${IA_ADDR[$h]:-}")" "" ia_addr_ok "an IPv4 address such as 192.168.1.12, or leave it empty" empty
-  unset "IA_ADDR[$h]"
+  ia_askv u "  Which OS user should be used to log in to $h over SSH?" "${u:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"
+  ia_askv a "  What is the IP address of $h? Press Enter without an address to connect by host name.$(ia_was "${IA_ADDR[$h]:-}")" "" ia_addr_ok "an IPv4 address such as 192.168.1.12, or press Enter to leave it empty"
+  unset "IA_ADDR[$h]" "IA_FP[$h]" "IA_PW[$h]" "IA_AUTH[$h]"   # a new address, port or user: its key and login again
   ia_node_from "$h" "$p" "$u" "$a"
   IA_EX[$1]="$h:$p:$u"
 }
@@ -2590,14 +2816,15 @@ ia_ask_new() {
   elif [ "$1" -eq 0 ]; then
     ia_askv r "  What is the role of the first new node? Enter slave or replica." "" ia_role_ok "slave or replica"
   else
-    ia_askv r "  Do you want to add another new node? Enter slave or replica, or leave it empty to finish." "" ia_role_end_ok "slave or replica, or leave it empty to finish" empty
+    ia_askv r "  What is the role of the next new node? Enter slave or replica, or press Enter if there are no more nodes." "" ia_role_end_ok "slave or replica, or press Enter if there are no more nodes"
     [ -n "$r" ] || return 1
   fi
   ia_askv h "  What is the host name of the new $r?" "${3:-}" ia_name "a host name made of letters, digits, '.', '_' or '-', for example node2"
   ia_askv p "  What is the SSH port of $h?" "${4:-22}" ia_port "a port number from 1 to 65535, for example 22"
-  ia_askv u "  Which OS user logs in to $h?" "${5:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"
-  ia_askv a "  What is the IP address of $h? Leave it empty to find $h by its host name.$(ia_was "${IA_ADDR[$h]:-}")" "" ia_addr_ok "an IPv4 address such as 192.168.1.13, or leave it empty" empty
-  unset "IA_ADDR[$h]"
+  ia_askv u "  Which OS user should be used to log in to $h over SSH?" "${5:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"
+  ia_askv a "  What is the IP address of $h? Press Enter without an address to connect by host name.$(ia_was "${IA_ADDR[$h]:-}")" "" ia_addr_ok "an IPv4 address such as 192.168.1.13, or press Enter to leave it empty"
+  unset "IA_ADDR[$h]" "IA_FP[$h]" "IA_PW[$h]" "IA_AUTH[$h]"   # a new address, port or user: its key and login again
+  [ -z "${3:-}" ] || unset "IA_FP[$3]" "IA_PW[$3]" "IA_AUTH[$3]"
   ia_node_from "$h" "$p" "$u" "$a"
   IA_NEW[$1]="$r:$h:$p:$u"
 }
@@ -2606,15 +2833,20 @@ ia_ask_new() {
 IA_NR="" IA_HA="" IA_TL="" IA_BK="" IA_RBK=""
 ia_ask_opts() {   # ia_ask_opts <all|names|paths>
   if [ "$1" != paths ]; then
-    ia_given --name-resolution || ia_askv IA_NR "  How should CUBRID find the nodes by host name? Enter auto to let the job choose (it writes cubrid_hosts.conf only when this server becomes the master or a node already uses it), or cubrid_hosts to write the names into cubrid_hosts.conf on every node." "${IA_NR:-auto}" ia_nameres_ok "auto or cubrid_hosts"
+    if ! ia_given --name-resolution; then
+      ia_wrap 2 "CUBRID needs the IP address of each node's host name. It can read them from /etc/hosts (or DNS) or from \$CUBRID/conf/cubrid_hosts.conf."
+      ia_wrap 2 "auto: use cubrid_hosts.conf if this server is not in HA yet or a node already uses that file; otherwise use /etc/hosts as now, and write nothing."
+      ia_wrap 2 "cubrid_hosts: write the host names into cubrid_hosts.conf on every node. If the HA group uses /etc/hosts now, the whole group must be restarted."
+      ia_askv IA_NR "  Which one do you want to use, auto or cubrid_hosts?" "${IA_NR:-auto}" ia_nameres_ok "auto or cubrid_hosts"
+    fi
     ia_given --no-start-ha || { if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; }
   fi
   if [ "$1" = all ]; then
-    ia_given --transfer-limit-mb || ia_askv IA_TL "  How many MB per second may each backup transfer use? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit"
+    ia_given --transfer-limit-mb || ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit"
   fi
   if [ "$1" != names ]; then
-    ia_given --backup-path || ia_askv IA_BK "  In which folder on this server should the backup be made? Leave it empty to use \$CUBRID_DATABASES.$(ia_was "$IA_BK")" "" ia_path_ok "an absolute path such as /data/backup, or leave it empty" empty
-    ia_given --remote-backup-path || ia_askv IA_RBK "  In which folder on the new nodes should the backup be received? Leave it empty to use their \$CUBRID_DATABASES.$(ia_was "$IA_RBK")" "" ia_path_ok "an absolute path such as /data/backup, or leave it empty" empty
+    ia_given --backup-path || ia_askv IA_BK "  In which folder on this server should the backup be created? Press Enter to use \$CUBRID_DATABASES.$(ia_was "$IA_BK")" "" ia_path_ok "an absolute path such as /data/backup, or press Enter to leave it empty"
+    ia_given --remote-backup-path || ia_askv IA_RBK "  In which folder on the new nodes should the backup be stored? Press Enter to use \$CUBRID_DATABASES of each node.$(ia_was "$IA_RBK")" "" ia_path_ok "an absolute path such as /data/backup, or press Enter to leave it empty"
   fi
   IA_OPT=()
   ia_given --name-resolution || IA_OPT+=(--name-resolution "$IA_NR")
@@ -2644,11 +2876,12 @@ ia_full_args() {   # every node, the asked options: check_options, plan and run
 }
 # ia_check_node <ex|new> <index>: the check of one node, again with new values while the user wants
 ia_check_node() {
-  local s h a r p u jd rc hs
+  local s h a r p u jd rc hs k
   while :; do
     if [ "$1" = ex ]; then s=${IA_EX[$2]}; h=${s%%:*}; a=(--existing "$s"); r="an existing node"
     else s=${IA_NEW[$2]}; h=${s#*:}; h=${h%%:*}; a=(--new "$s"); r="a new ${s%%:*}"; fi
-    ia_banner "Check $h" "This step logs in to $h ($r) and checks it. It changes nothing."
+    if [ "$1" = ex ]; then k=$(( $2 + 1 )); else k=$(( ${#IA_EX[@]} + $2 + 1 )); fi
+    ia_banner 2 "Check each node: $h ($k of $(( ${#IA_EX[@]} + ${#IA_NEW[@]} )))" "This stage logs in to $h ($r) and checks it. Nothing is changed."
     ia_go
     jd=$(ia_newjob) || return 1
     mapfile -t hs < <(ia_ip_args "$h")
@@ -2656,7 +2889,7 @@ ia_check_node() {
     ia_job check_node "$jd" "$h"; rc=$?
     ia_check_show "$jd"
     [ $rc -eq 0 ] && return 0
-    ia_yn "  Do you want to change the values of $h and check it again?" y || return 1
+    ia_yn "  Do you want to enter the connection settings of $h again and repeat the check?" y || return 1
     if [ "$1" = ex ]; then ia_ask_existing "$2" "${IA_EXROLE[$2]:-node}"
     else IFS=: read -r r h p u <<< "$s"; ia_ask_new "$2" "$r" "$h" "$p" "$u"; fi
   done
@@ -2666,40 +2899,43 @@ ia_main() {
   local a v s h r p u jd st info rc it f i
   IA_DBARGS=() IA_HS=() IA_EXROLE=()
   trap ia_quit INT
-  [ -t 0 ] && [ -t 1 ] || { ia_err "This mode needs a terminal."; return 2; }
-  [ -n "${CUBRID:-}" ] || { ia_err "CUBRID is not set. Load the CUBRID environment first."; return 2; }
+  [ -t 0 ] && [ -t 1 ] || { ia_err "--interactive must be run in a terminal. Do not redirect its input or output."; return 2; }
+  [ -n "${CUBRID:-}" ] || { ia_err "The environment variable CUBRID is not set. Load the CUBRID environment and run the command again."; return 2; }
   IA_NS=$CUBRID/share/cms/ha_task.sh
-  [ -f "$IA_NS" ] || { ia_err "$IA_NS does not exist."; return 2; }
-  command -v setsid >/dev/null 2>&1 || { ia_err "This server has no setsid command."; return 2; }
+  [ -f "$IA_NS" ] || { ia_err "The file $IA_NS was not found. Check that the environment variable CUBRID points to the CUBRID installation folder."; return 2; }
+  command -v setsid >/dev/null 2>&1 || { ia_err "The setsid command was not found on this server. Install the util-linux package and run the command again."; return 2; }
   IA_SHA=$(sha256sum "$IA_NS" | cut -c1-64)
   IA_ROOT=$CUBRID/tmp/ha_add_nodes
-  mkdir -p "$IA_ROOT" || { ia_err "The folder $IA_ROOT cannot be created."; return 2; }
+  mkdir -p "$IA_ROOT" || { ia_err "The folder $IA_ROOT could not be created. Check the free space and the permissions of \$CUBRID/tmp."; return 2; }
   # the nodes and databases are asked about and logged in to here; the other options go to every stage as given
   while [ $# -gt 0 ]; do
     case $1 in
       --new|--existing|--node-ip|--db)
-        [ $# -ge 2 ] || { ia_err "$1 needs a value."; return 2; }
+        [ $# -ge 2 ] || { ia_err "The option $1 has no value. Enter a value after it."; return 2; }
         case $1 in
           --new) IFS=: read -r r h p u <<< "$2"
-                 [ -n "$u" ] || { ia_err "--new needs the form <slave|replica>:<host>:<port>:<user>."; return 2; }
+                 [ -n "$u" ] || { ia_err "The value of --new is not valid. Use the form <slave|replica>:<host>:<port>:<user>, for example slave:node2:22:cubrid."; return 2; }
                  IA_NEW+=("$2"); ia_node_from "$h" "$p" "$u" ;;
           --existing) IFS=: read -r h p u <<< "$2"
-                 [ -n "$u" ] || { ia_err "--existing needs the form <host>:<port>:<user>."; return 2; }
+                 [ -n "$u" ] || { ia_err "The value of --existing is not valid. Use the form <host>:<port>:<user>, for example node1:22:cubrid."; return 2; }
                  IA_EX+=("$2"); ia_node_from "$h" "$p" "$u" ;;
           --node-ip) IA_ADDR[${2%%=*}]=${2#*=} ;;
           --db) IA_DBS+=("$2") ;;
         esac
         shift 2 ;;
       --job-dir|--ssh-config|--node-script-sha256|--cms-port|--dba-passwords-fd5|--db-accounts-fd5|--abandon-node|--overwrite-changed|--confirm-abandon-unchecked)
-        ia_err "$1 cannot be used with --interactive."; return 2 ;;
+        ia_err "The option $1 cannot be used with --interactive. Remove it and run the command again."; return 2 ;;
       *) IA_REST+=("$1"); shift ;;
     esac
   done
   local dbs_given=${#IA_DBS[@]}
-  ia_say "This tool makes this server an HA master if it is not one yet, and adds slaves and replicas to its HA group. It runs on $(uname -n) as the OS user $IA_ME."
+  ia_colors
+  echo
+  ia_wrap 0 "${C_B}HA nodes$C_0: this tool adds slaves and replicas to the HA group of this server. If this server is not in HA yet, it first becomes the HA master. The tool is running on $(uname -n) as the OS user $IA_ME."
+  ia_stages
 
   # 1 this server
-  ia_banner "Check this server" "This step checks the state of this server, its HA group, its databases and the backup folder. It changes nothing."
+  ia_banner 1 "Check this server" "This stage checks the state of this server, its HA group, its databases and the backup folder. Nothing is changed."
   ia_go
   while :; do
     jd=$(ia_newjob) || return 1
@@ -2713,26 +2949,34 @@ ia_main() {
     # a single server: the databases to put into HA (asked, or asked again when the check refused them)
     [ "$st" = single ] && [ "$dbs_given" = 0 ] || return 1
     [ ${#IA_DBS[@]} -eq 0 ] || ia_yn "  Do you want to change the databases and check again?" y || return 1
-    ia_say "  This server is not in HA yet. Its databases are: $(awk 'NF && $1 !~ /^#/ { printf "%s ", $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null)"
+    ia_say "  This server is not in HA yet. The databases on this server are: $(awk 'NF && $1 !~ /^#/ { printf "%s ", $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null)"
     ia_askv v "  Which databases do you want to put into HA? Separate the names with spaces." "${IA_DBS[*]}" ia_dbs_ok "one or more database names separated by spaces"
     read -r -a IA_DBS <<< "$v"
   done
-  ia_say "  This server is $(uname -n). Its state is $st, its master is $(ia_get "$info" master_host), its HA group is $(ia_get "$info" ha_group) and its CUBRID version is $(ia_get "$info" version)."
+  IA_SRVST=$st IA_GROUP=$(ia_get "$info" ha_group)
+  echo
+  case $st in
+    single) ia_wrap 2 "This server ($(uname -n)) is not in an HA group yet. Its CUBRID version is $(ia_get "$info" version)." ;;
+    master) ia_wrap 2 "This server ($(uname -n)) is the master of the HA group $IA_GROUP. Its CUBRID version is $(ia_get "$info" version)." ;;
+    *) ia_wrap 2 "This server ($(uname -n)) is the $st in the HA group $IA_GROUP. The master is $(ia_get "$info" master_host), and the CUBRID version is $(ia_get "$info" version)." ;;
+  esac
   if [ "$st" = single ]; then IA_DLIST=("${IA_DBS[@]}"); else mapfile -t IA_DLIST < <(ia_list "$info" ha_db_list); fi
-  ia_say "  The databases in HA after the run: ${IA_DLIST[*]}"
+  ia_wrap 2 "These databases will be in HA after the run: ${IA_DLIST[*]}"
   # the primary key check: an account per database, asked once, used by this check and the plan
-  for s in "${IA_DLIST[@]}"; do
-    ia_askv u "  Which database account should check the primary keys of $s? Leave it empty to skip this check for $s." "" ia_user_ok "a user name, or leave it empty" empty
-    [ -n "$u" ] || continue
-    ia_secret p "  What is the password of $u in $s? (The input is not shown.)"
-    IA_ACC+=("$s" "$u" "$p"); p=""
-  done
-  if [ ${#IA_ACC[@]} -gt 0 ]; then
+  ia_wrap 2 "HA replicates only tables that have a primary key. A database user can check the tables of each database."
+  for s in "${IA_DLIST[@]}"; do ia_ask_pk "$s"; done
+  # a database whose check could not log in (pk_check_failed): its user asked again while the user wants
+  while [ ${#IA_ACC[@]} -gt 0 ]; do
     jd=$(ia_newjob) || return 1
-    ia_say "  This server is checked again, now with the primary key check of these accounts."
+    ia_say "  This server will now be checked again, including the primary keys of the tables."
     ia_job check_server "$jd"
     ia_check_show "$jd"
-  fi
+    f=$(ia_jv warnings < "$jd/check.json" 2>/dev/null | ia_items | while IFS= read -r it; do [ "$(ia_get "$it" code)" != pk_check_failed ] || ia_get "$it" message; done | sed 's/:.*//' | sort -u | tr '\n' ' ')
+    f=${f% }
+    [ -n "$f" ] || break
+    ia_yn "  The primary keys of $f could not be checked. Do you want to enter the database user again?" y || break
+    for s in $f; do ia_acc_drop "$s"; ia_ask_pk "$s"; done
+  done
 
   # the nodes: the group's own nodes as existing ones, then the new ones
   if [ ${#IA_EX[@]} -eq 0 ] && [ "$st" != single ]; then
@@ -2753,7 +2997,7 @@ ia_main() {
   for i in "${!IA_NEW[@]}"; do ia_check_node new "$i" || return 1; done
 
   # 3 options
-  ia_banner "Options" "The next questions are about how CUBRID finds the nodes by host name, whether HA starts on the new nodes, the transfer limit and the backup folders. Then all nodes are checked together. This changes nothing."
+  ia_banner 3 "Options" "The next questions are about where CUBRID reads the host names of the nodes, whether to start HA on the new nodes, the transfer limit and the backup folders. All nodes are then checked together. Nothing is changed in this stage."
   ia_ask_opts all
   while :; do
     ia_go
@@ -2766,10 +3010,17 @@ ia_main() {
     ia_ask_opts "$(ia_opts_failed "$jd")"
   done
   info=$(cat "$jd/check.json" 2>/dev/null)
-  ia_say "  CUBRID will find the nodes by host name through $(ia_get "$info" name_resolution). A full restart of the HA group is needed: $(ia_get "$info" full_restart)."
+  case $(ia_get "$info" name_resolution) in
+    cubrid_hosts) ia_say "  The host names of the nodes will be read from cubrid_hosts.conf." ;;
+    os_hosts) ia_say "  The host names of the nodes will be read from /etc/hosts (or DNS), as now." ;;
+  esac
+  case $(ia_get "$info" full_restart) in
+    true) ia_say "  The whole HA group must be restarted." ;;
+    false) ia_say "  The HA group does not need a full restart." ;;
+  esac
 
   # 4 plan
-  ia_banner "Plan" "This step runs every check again and lists the steps of the run. It changes nothing."
+  ia_banner 4 "Plan" "This stage runs the checks again for all nodes together and lists the steps of the run. Nothing is changed."
   while :; do
     ia_go
     ia_full_args
@@ -2777,11 +3028,14 @@ ia_main() {
     printf '%s\n' "${IA_ARGS[@]}" > "$jd/args"
     ia_job plan "$jd" "${IA_HS[@]}"; rc=$?
     info=$(cat "$jd/plan" 2>/dev/null)
-    [ -f "$jd/steps" ] && awk -F'\t' '{ printf "  %2d. %s%s%s\n", $1, $3, ($4 != "" ? " [" $4 "]" : ""), ($5 != "" ? " [" $5 "]" : "") }' "$jd/steps"
-    while IFS= read -r v; do ia_say "  Warning: $v"; done < <(ia_list "$info" warnings)
-    while IFS= read -r it; do
-      case $(ia_get "$it" status) in ok|not_logged_in) ;; *) ia_say "  The primary key check of $(ia_get "$it" db) ended with $(ia_get "$it" status). $(printf '%s' "$it" | ia_jv tables) $(ia_get "$it" message)" ;; esac
-    done < <(printf '%s' "$info" | ia_jv primary_key_check | ia_items)
+    if [ -f "$jd/steps" ]; then
+      IA_TOTAL=$(wc -l < "$jd/steps")
+      IA_NCHK=$(awk -F'\t' '$2 ~ /^(precheck|node_check_|preflight_)/ { n++ } END { print n + 0 }' "$jd/steps")
+      echo
+      ia_say "  ${C_B}The steps of the run$C_0"
+      awk -F'\t' '{ w = $4; if ($5 != "") w = w (w != "" ? ", " : "") $5; printf "  %3d. %s%s\n", $1, $3, (w != "" ? " (" w ")" : "") }' "$jd/steps"
+    fi
+    ia_notes Warnings < <(ia_list "$info" warnings | sed 's/^/\o037/')
     [ $rc -eq 0 ] && break
     ia_yn "  Do you want to change the options and check again?" y || { IA_ACC=(); return 1; }
     ia_ask_opts "$(ia_opts_failed "$jd")"
@@ -2789,21 +3043,21 @@ ia_main() {
   IA_ACC=()
 
   # 5 run
-  ia_banner "Run" "This step runs the steps above on the nodes. Press Ctrl-C to cancel the run; you can then undo what it changed."
+  ia_banner 5 "Run" "This stage runs the steps listed above and changes the nodes. It first repeats the checks (steps 1 to $IA_NCHK), because the nodes may have changed since the plan. You can press Ctrl-C to cancel the run. You will then be asked whether to undo the changes."
   while IFS= read -r f; do
     case $f in
       confirm_master_restart) v="The running databases of this server will restart, and the service stops for a while." ;;
       confirm_other_db_restart) v="The other running databases of this server, which stay outside HA, will restart too." ;;
       confirm_new_node_db_restart) v="Other databases running on a new node will restart. They stay outside HA." ;;
       confirm_full_restart) v="Every node of the HA group will stop and then start again from the old master, and the service stops for a while." ;;
-      confirm_old_records_removal) v="Records left by an earlier node of the same name (old_records in the plan) will be removed before the backup." ;;
-      *) v="The plan needs the confirmation $f." ;;
+      confirm_old_records_removal) v="An earlier node with the same name left replication records on some nodes. They will be removed before the backup." ;;
+      *) v="The plan needs your agreement to the following item: $f." ;;
     esac
     ia_yn "  $v Do you agree?" n k || { ia_forget; ia_say "Stopped. Nothing was changed."; return 0; }
     IA_CONF+=("--${f//_/-}")
   done < <(ia_list "$info" confirm_required)
   while IFS= read -r s; do
-    ia_secret p "  What is the password of dba in $s? Leave it empty if dba has no password. (The input is not shown.)"
+    ia_secret p "  What is the password of the database user dba in $s? Press Enter if dba has no password. (The input is not shown.)"
     IA_DBA+=("$s" "$p"); p=""
   done < <(ia_list "$info" dba_password_needed)
   ia_yn "  Do you want to run the steps now?" n k || { ia_forget; ia_say "Stopped. Nothing was changed."; return 0; }
@@ -2812,23 +3066,61 @@ ia_main() {
   printf '%s\n' "${IA_ARGS[@]}" > "$jd/args"
   ia_job run "$jd" "${IA_HS[@]}"; rc=$?
   IA_DBA=()
-  ia_say "  The job folder is $jd."
   st=$(ia_jobval "$jd" status)
-  if [ "$st" = success ]; then
-    v=$(ia_jobval "$jd" kept); [ -z "$v" ] || ia_say "  The old databases were kept aside here: $v"
-  elif [ "$st" = rolled_back ]; then
+  if [ "$st" = rolled_back ]; then
     rc=3   # undone by the job itself (--auto-rollback)
   elif [ "$st" = fail ] || [ "$st" = cancelled ] || [ "$st" = interrupted ]; then
     # 6 undo
-    if ia_yn "  Do you want to undo what the run changed (rollback)?" n k; then
-      ia_banner "Rollback" "This step undoes what the run changed, in reverse order."
+    if ia_yn "  Do you want to undo the changes made by this run?" n k; then
+      ia_banner 5 "Undo the run" "This stage undoes the changes of the run, in reverse order."
       IA_ARGS=()
       ia_job rollback "$jd" "${IA_HS[@]}"
       rc=1; [ "$(ia_jobval "$jd" status)" = rolled_back ] && rc=3
     fi
   fi
+  ia_summary "$jd"
   ia_forget
   return $rc
+}
+# ia_summary <run job folder>: what changed, from what this tool already has (the answers, the job file, its steps)
+ia_summary() {
+  local jd=$1 st s r h g added=() all=() n e
+  st=$(ia_jobval "$jd" status)
+  echo; ia_rule -
+  ia_say "$C_B What changed$C_0"
+  ia_rule -
+  for s in "${IA_NEW[@]}"; do r=${s%%:*} h=${s#*:} h=${h%%:*}; added+=("$h ($r)"); done
+  g=$IA_GROUP
+  if [ "$IA_SRVST" = single ]; then
+    g=cubrid; for (( n = 0; n < ${#IA_REST[@]}; n++ )); do [ "${IA_REST[$n]}" != --ha-group ] || g=${IA_REST[$((n + 1))]:-cubrid}; done
+  fi
+  case $st in
+    success)
+      [ "$IA_SRVST" != single ] || ia_wrap 2 "This server ($(uname -n)) became the master of the HA group $g, with the databases ${IA_DLIST[*]}."
+      ia_wrap 2 "Added to the HA group $g: $(printf '%s, ' "${added[@]}" | sed 's/, $//')."
+      if [ "$IA_SRVST" = single ]; then all=("$(uname -n) (master)"); else all=("$(uname -n) ($IA_SRVST)"); fi
+      for n in "${!IA_EX[@]}"; do all+=("${IA_EX[$n]%%:*}${IA_EXROLE[$n]:+ (${IA_EXROLE[$n]})}"); done
+      all+=("${added[@]}")
+      ia_wrap 2 "The HA group $g now has: $(printf '%s, ' "${all[@]}" | sed 's/, $//')."
+      s=$(ia_jobval "$jd" kept); [ -z "$s" ] || ia_wrap 2 "The old database folders were renamed and not deleted. They are at: $s"
+      ;;
+    rolled_back)
+      ia_wrap 2 "No node was added. The changes of the run were undone, so the HA group is as it was before the run." ;;
+    rollback_failed)
+      ia_wrap 2 "No node was added. The undo did not finish, so some changes of the run are still on the nodes."
+      e=$(ia_jobval "$jd" error_action)
+      [ -z "$e" ] || ia_wrap 2 "What to do next: $e" ;;
+    *)
+      n=$(awk -F'\t' '$6 == "done" && $2 !~ /^(precheck|node_check_|preflight_)/ { n++ } END { print n + 0 }' "$jd/steps" 2>/dev/null)
+      if [ "${n:-0}" = 0 ]; then
+        ia_wrap 2 "No node was added, and the run changed nothing on the nodes."
+      else
+        ia_wrap 2 "No node was added. The run finished $n steps that change the nodes, and those changes are still there."
+        e=$(ia_jobval "$jd" error_action)
+        [ -z "$e" ] || ia_wrap 2 "What to do next: $e"
+      fi ;;
+  esac
+  ia_wrap 2 "The job folder is $jd. Its log file has the details."
 }
 ia_main "$@"
 rc=$?
