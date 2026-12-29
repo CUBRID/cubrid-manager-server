@@ -1937,6 +1937,208 @@ exit $?
 }
 fi
 
+# =========================================================================== status.json
+# status_json_write <job dir>: status.json of the job (the manager answers status with it), made from the job file and
+# the state files with the fields, names and types the manager's status answered with before. Written to a temporary
+# file and renamed. The job writes it with every job file and state file it writes, the watch after it marks a killed
+# job. A write that fails leaves the last one (the job file stays the record of the status)
+sj_s() {   # SJ: <value> as a JSON string (other control characters dropped)
+  local v=$1
+  v=${v//\\/\\\\}; v=${v//\"/\\\"}; v=${v//$'\n'/\\n}; v=${v//$'\t'/\\t}; v=${v//$'\r'/\\r}; v=${v//[[:cntrl:]]/}
+  SJ="\"$v\""
+}
+sj_i() {   # SJ: the leading integer of <value>, 0 when it has none
+  if [[ $1 =~ ^[[:space:]]*(-?)0*([0-9]+) ]]; then SJ="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"; [ "$SJ" = -0 ] && SJ=0; else SJ=0; fi
+}
+sj_split() {   # SF: the fields of <line> split at <separator>, empty ones kept
+  local sep=$1 l=$2
+  SF=()
+  while :; do SF+=("${l%%"$sep"*}"); [[ $l == *"$sep"* ]] || break; l=${l#*"$sep"}; done
+}
+sj_words() {   # SJ: the words of <value> as a JSON array of strings
+  local w o="" a=()
+  read -ra a <<< "$1"
+  for w in "${a[@]}"; do sj_s "$w"; o+="${o:+,}$SJ"; done
+  SJ="[$o]"
+}
+sj_kv() { sj_s "${2-}"; SJO+=",\"$1\":$SJ"; }     # sj_kv <key> <value>: a string field
+sj_ki() { sj_i "${2-}"; SJO+=",\"$1\":$SJ"; }     # sj_ki <key> <value>: an integer field
+sj_kb() { if [ "${2-}" = "$3" ]; then SJO+=",\"$1\":true"; else SJO+=",\"$1\":false"; fi; }   # sj_kb <key> <value> <true value>
+status_json_write() {
+  local d=$1 kvl st ea u node kind path e o line cur=0 fp=0 n=0 SJ SJO="" SF=() steps="" sid=() snode=() sdb=() r
+  local -A J=()
+  [ -n "$d" ] && [ -f "$d/job" ] || return 0
+  while IFS= read -r kvl || [ -n "$kvl" ]; do [[ $kvl == *=* ]] && J[${kvl%%=*}]=${kvl#*=}; done < "$d/job"
+  st=${J[status]:-}
+  ea=${J[error_action]:-}
+  [ -z "$ea" ] && [ -n "${J[error]:-}" ] && ea=$(action_for "${J[error]}")
+  sj_s "$INTERFACE_VERSION"; SJO="{\"interface\":$SJ"
+  sj_kv uuid "${J[uuid]:-${d##*/}}"; sj_kv action "${J[action]:-}"; sj_kv job "${J[job]:-}"; sj_kv job_status "$st"
+  if [ "$st" = interrupted ]; then sj_kv phase done; else sj_kv phase "${J[phase]:-}"; fi
+  sj_ki case "${J[case]:-}"; sj_kv error "${J[error]:-}"; sj_kv message "${J[message]:-}"; sj_kv error_action "$ea"
+  sj_kv detail "${J[detail]:-}"
+  if [ "$st" = rollback_blocked ]; then
+    sj_kv blocked_node "${J[blocked_node]:-}"; sj_kv blocked_command "${J[blocked_command]:-}"; sj_kv blocked_reason "${J[blocked_reason]:-}"
+  fi
+  if [ -n "${J[rollback_failed_node]:-}" ]; then
+    sj_kv rollback_failed_node "${J[rollback_failed_node]}"; sj_kv rollback_failed_command "${J[rollback_failed_command]:-}"
+    sj_kv rollback_failed_output "${J[rollback_failed_output]:-}"
+  fi
+  sj_ki started_at "${J[started_at]:-}"; sj_ki ended_at "${J[ended_at]:-}"
+  [ -n "${J[downtime_sec]:-}" ] && sj_ki downtime_sec "${J[downtime_sec]}"
+  [ -n "${J[full_downtime_sec]:-}" ] && sj_ki full_restart_downtime_sec "${J[full_downtime_sec]}"
+  # what the running job waits for without a time limit, and since when (epoch: the screen counts from the manager's now)
+  if [ "$st" = running ] && [ -n "${J[waiting_for]:-}" ]; then
+    sj_kv waiting_for "${J[waiting_for]}"; sj_kv waiting_node "${J[waiting_node]:-}"; sj_ki waiting_since "${J[waiting_since]:-}"
+    sj_kv boot_state "${J[boot_state]:-}"
+    if [ -n "${J[recovery_percent]:-}" ]; then sj_ki recovery_percent "${J[recovery_percent]}"; sj_kv recovery_phase "${J[recovery_phase]:-}"; fi
+  fi
+  sj_kv left_starting "${J[left_starting]:-}"
+  if [ -n "${J[rollback_stopped_node]:-}" ] || [ -n "${J[rollback_remaining]:-}" ]; then
+    sj_kv rollback_stopped_step "${J[rollback_stopped_step]:-}"; sj_kv rollback_stopped_node "${J[rollback_stopped_node]:-}"
+    sj_kv rollback_remaining "${J[rollback_remaining]:-}"; sj_kv rollback_left_starting "${J[rollback_left_starting]:-}"
+  fi
+  sj_words "${J[db_names]:-}"; SJO+=",\"db_names\":$SJ"
+  sj_words "${J[kept]:-}"; SJO+=",\"kept_db_paths\":$SJ"
+  # "<node> <kind> <path>" entries, ";" between them
+  for r in unrestored:unrestored abandoned:abandoned_actions; do
+    o=""
+    sj_split ';' "${J[${r#*:}]:-}"
+    for u in "${SF[@]}"; do
+      read -r node kind path <<< "$u"
+      [ -n "$node" ] || continue
+      sj_s "$node"; e="{\"node\":$SJ"; sj_s "$kind"; e+=",\"kind\":$SJ"; sj_s "$path"; o+="${o:+,}$e,\"path\":$SJ}"
+    done
+    SJO+=",\"${r%%:*}\":[$o]"
+  done
+  sj_words "${J[abandoned_nodes]:-}"; SJO+=",\"abandoned_nodes\":$SJ"
+  o=""
+  if [ -f "$d/preflight_failures" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 4 ] || continue
+      sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"path\":$SJ"; sj_s "${SF[2]}"; e+=",\"reason\":$SJ"
+      sj_s "${SF[3]}"; o+="${o:+,}$e,\"detail\":$SJ}"
+    done < "$d/preflight_failures"
+  fi
+  SJO+=",\"preflight_failures\":[$o]"
+  o=""
+  if [ -f "$d/restart_pending" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 2 ] && [ -n "${SF[0]}" ] || continue
+      sj_s "${SF[0]}"; e="{\"host\":$SJ"; path=${SF[2]-}
+      sj_split ',' "${SF[1]}"; kind=""; for u in "${SF[@]}"; do sj_s "$u"; kind+="${kind:+,}$SJ"; done
+      sj_s "$path"; o+="${o:+,}$e,\"reasons\":[$kind],\"detail\":$SJ}"
+    done < "$d/restart_pending"
+  fi
+  SJO+=",\"restart_pending\":[$o]"
+  o=""
+  if [ -f "$d/node_checks" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 2 ] && [ -n "${SF[0]}" ] || continue
+      sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"code\":$SJ"; sj_s "${SF[2]-}"; e+=",\"message\":$SJ"
+      sj_s "${SF[3]-}"; o+="${o:+,}$e,\"action\":$SJ}"
+    done < "$d/node_checks"
+  fi
+  SJO+=",\"node_checks\":[$o]"
+  o=""
+  if [ -f "$d/repl_checks" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 9 ] && [ -n "${SF[0]}" ] || continue
+      sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"db_name\":$SJ"
+      if [ "${SF[2]}" = yes ]; then e+=",\"replication_verified\":true"; else e+=",\"replication_verified\":false"; fi
+      sj_s "${SF[3]}"; e+=",\"master_eof_lsa\":$SJ"; sj_s "${SF[4]}"; e+=",\"copied_append_lsa\":$SJ"
+      sj_s "${SF[5]}"; e+=",\"applied_final_lsa\":$SJ"; sj_s "${SF[6]}"; e+=",\"copy_delay_pages\":$SJ"
+      sj_s "${SF[7]}"; e+=",\"apply_delay_pages\":$SJ"; sj_s "${SF[8]}"; e+=",\"message\":$SJ"
+      sj_s "${SF[9]-}"; e+=",\"target_lsa\":$SJ"; sj_s "${SF[10]-}"; o+="${o:+,}$e,\"basis\":$SJ}"
+    done < "$d/repl_checks"
+  fi
+  SJO+=",\"replication_checks\":[$o]"
+  sj_words "${J[lost_nodes]:-}"; SJO+=",\"lost_nodes\":$SJ"
+  if [ -n "${J[error]:-}" ] || [ -n "${J[fail_step]:-}" ]; then
+    sj_i "${J[fail_no]:-}"; e="{\"no\":$SJ"; sj_s "${J[fail_stage]:-}"; e+=",\"stage\":$SJ"; sj_s "${J[fail_step]:-}"; e+=",\"step\":$SJ"
+    sj_s "${J[fail_node]:-}"; e+=",\"node\":$SJ"; sj_s "${J[fail_command]:-}"; e+=",\"command\":$SJ"
+    sj_s "${J[error]:-}"; e+=",\"cause\":$SJ"; sj_s "${J[fail_stderr]:-}"; e+=",\"stderr\":$SJ"; sj_s "$ea"
+    SJO+=",\"failure\":$e,\"action\":$SJ}"
+  fi
+  sj_kv undone "${J[undone]:-}"; sj_kb group_down "${J[group_down]:-}" yes
+  sj_kv auto_rollback "${J[auto_rollback]:-}"; sj_kv auto_rollback_result "${J[auto_rollback_result]:-}"
+  sj_kv auto_rollback_note "${J[auto_rollback_note]:-}"
+  # old_records "node:role:db:host:folder:folder_exists:copied_log_path:replication_running", ";" between them
+  o=""
+  sj_split ';' "${J[old_records]:-}"
+  for u in "${SF[@]}"; do
+    sj_split ':' "$u"; [ ${#SF[@]} -eq 8 ] && [ -n "${SF[0]}" ] || continue
+    sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"role\":$SJ"; sj_s "${SF[2]}"; e+=",\"db\":$SJ"
+    sj_s "${SF[3]}"; e+=",\"host\":$SJ"; sj_s "${SF[4]}"; e+=",\"folder\":$SJ"
+    if [ "${SF[5]}" = 1 ]; then e+=",\"folder_exists\":true"; else e+=",\"folder_exists\":false"; fi
+    sj_s "${SF[6]}"; e+=",\"copied_log_path\":$SJ"
+    if [ -n "${SF[6]}" ]; then e+=",\"row\":true"; else e+=",\"row\":false"; fi
+    if [ "${SF[7]}" != 0 ]; then e+=",\"replication_running\":true}"; else e+=",\"replication_running\":false}"; fi
+    o+="${o:+,}$e"
+  done
+  SJO+=",\"old_records\":[$o]"
+  o=""
+  sj_split ';' "${J[old_records_result]:-}"
+  for u in "${SF[@]}"; do
+    sj_split ':' "$u"; [ ${#SF[@]} -eq 4 ] && [ -n "${SF[0]}" ] || continue
+    sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"kind\":$SJ"; sj_s "${SF[2]}"; e+=",\"db\":$SJ"
+    sj_i "${SF[3]}"; o+="${o:+,}$e,\"count\":$SJ}"
+  done
+  SJO+=",\"old_records_removed\":[$o]"
+  for r in old_records_restored backup_left changed_files changed_kept self_started cancel_ignored fr_changed sa_utilities \
+           stalled_takeover stalled_stopped_nodes stalled_unstopped nodes_not_seen port_blocked listener_left; do
+    sj_kv "$r" "${J[$r]:-}"
+  done
+  if [ -n "${J[rollback_not_started]:-}" ]; then
+    sj_kv rollback_not_started "${J[rollback_not_started]}"; sj_kv rollback_not_started_message "${J[rollback_not_started_message]:-}"
+  fi
+  if [ -n "${J[cleanup_not_started]:-}" ]; then
+    sj_kv cleanup_not_started "${J[cleanup_not_started]}"; sj_kv cleanup_not_started_message "${J[cleanup_not_started_message]:-}"
+  fi
+  sj_kv not_removed "${J[not_removed]:-}"
+  sj_kv rollback_result "${J[rollback_result]:-}"; sj_kv rollback_warnings "${J[rollback_warnings]:-}"; sj_kv run_warnings "${J[run_warnings]:-}"
+  o=""
+  if [ -f "$d/changes" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 4 ] && [ -n "${SF[0]}" ] || continue
+      sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"stage\":$SJ"; sj_s "${SF[2]}"; e+=",\"step\":$SJ"
+      sj_s "${SF[3]}"; e+=",\"kind\":$SJ"; sj_s "${SF[4]-}"; e+=",\"path\":$SJ"; sj_s "${SF[5]-}"; o+="${o:+,}$e,\"detail\":$SJ}"
+    done < "$d/changes"
+  fi
+  SJO+=",\"changes\":[$o]"
+  o=""
+  if [ -f "$d/maybe_running" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 2 ] && [ -n "${SF[0]}" ] || continue
+      sj_s "${SF[0]}"; e="{\"node\":$SJ"; sj_s "${SF[1]}"; e+=",\"what\":$SJ"; sj_s "${SF[2]-}"; o+="${o:+,}$e,\"detail\":$SJ}"
+    done < "$d/maybe_running"
+  fi
+  SJO+=",\"remote_maybe_running\":[$o]"
+  # steps; step_no: the running step, else the first failed one; while it runs or after it was killed, between two
+  # steps the next one (after the last one: the last one)
+  if [ -f "$d/steps" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      sj_split $'\t' "$line"; [ ${#SF[@]} -ge 7 ] || continue
+      n=$((n + 1))
+      sj_i "${SF[0]}"; e="{\"no\":$SJ"; sj_s "${SF[1]}"; e+=",\"id\":$SJ"; sj_s "${SF[2]}"; e+=",\"title\":$SJ"
+      sj_s "${SF[3]}"; e+=",\"node\":$SJ"; sj_s "${SF[4]}"; e+=",\"db\":$SJ"; sj_s "${SF[5]}"; e+=",\"state\":$SJ"
+      sj_s "${SF[6]}"; e+=",\"detail\":$SJ"; sj_s "${SF[7]-}"; steps+="${steps:+,}$e,\"stage\":$SJ}"
+      sid[n]=${SF[1]} snode[n]=${SF[3]} sdb[n]=${SF[4]}
+      { [ "${SF[5]}" = running ] || { [ $cur = 0 ] && [ "${SF[5]}" = failed ]; }; } && cur=$n
+      [ $fp = 0 ] && [ "${SF[5]}" = pending ] && fp=$n
+    done < "$d/steps"
+  fi
+  if [ $cur = 0 ] && [ $n -gt 0 ] && { [ "$st" = running ] || [ "$st" = interrupted ]; }; then
+    if [ $fp -gt 0 ]; then cur=$fp; else cur=$n; fi
+  fi
+  SJO+=",\"steps\":[$steps],\"step_count\":$n,\"step_no\":$cur"
+  sj_kv step "${sid[cur]-}"; sj_kv step_node "${snode[cur]-}"; sj_kv step_db "${sdb[cur]-}"
+  SJO+="}"
+  { printf '%s\n' "$SJO" > "$d/status.json.tmp.$$" && mv -f "$d/status.json.tmp.$$" "$d/status.json"; } 2>/dev/null \
+    || rm -f "$d/status.json.tmp.$$" 2>/dev/null
+  return 0
+}
+
 # =========================================================================== watch mode
 # Runs the job (this file, already open on fd 3, hashed by the manager) and, however it ends,
 # closes the job's ssh connections (one ControlMaster per node) and removes their socket folder.
@@ -2013,7 +2215,7 @@ mark_interrupted() {
 }
 
 main() {
-  local cfg="" cp="" pid h
+  local cfg="" cp="" pid h a prev=""
   while [ $# -gt 0 ]; do
     case $1 in
       --ssh-config) cfg=$2; shift 2 ;;
@@ -2035,6 +2237,7 @@ main() {
   # the handler makes wait return early: wait again until the script is gone
   while kill -0 "$pid" 2>/dev/null; do wait "$pid"; done
   mark_interrupted "$@"
+  for a in "$@"; do [ "$prev" = --job-dir ] && status_json_write "$a"; prev=$a; done
   [ -n "$cfg" ] || return 0
   # the node blocks only (not patterns such as the common "Host *")
   for h in $(awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "$cfg"); do
@@ -2335,14 +2538,14 @@ job_write() {   # swapped in only when the whole file was written (a full disk k
     if [ $ok = 1 ]; then
       for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")" >> "$tmp" 2>/dev/null || { ok=0; break; }; done
     fi
-    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/job" 2>/dev/null && return 0
+    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/job" 2>/dev/null && { status_json_write "$JOB_DIR"; return 0; }
     rm -f "$tmp"
     [ "$try" = 1 ] && state_full
   done
   # a folder made read-only still lets the existing file be written over: the state goes there directly (not on a full
   # disk, where a half-written file would replace the last good state)
   if [ ! -w "$JOB_DIR" ] && [ -w "$JOB_DIR/job" ]; then
-    { for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")"; done; } > "$JOB_DIR/job" 2>/dev/null && return 0
+    { for k in "${!JOB[@]}"; do printf '%s=%s\n' "$k" "$(one_line "${JOB[$k]}")"; done; } > "$JOB_DIR/job" 2>/dev/null && { status_json_write "$JOB_DIR"; return 0; }
   fi
   return 1
 }
@@ -2360,7 +2563,7 @@ steps_write() {
           "${S_STATE[$i]}" "$(one_line "${S_DETAIL[$i]}")" "${S_STAGE[$i]:-}" >> "$tmp" 2>/dev/null || { ok=0; break; }
       done
     fi
-    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps" 2>/dev/null && return 0
+    [ $ok = 1 ] && mv -f "$tmp" "$JOB_DIR/steps" 2>/dev/null && { status_json_write "$JOB_DIR"; return 0; }
     rm -f "$tmp"
     [ "$try" = 1 ] && state_full
   done
@@ -2368,7 +2571,7 @@ steps_write() {
     { for i in "${!S_ID[@]}"; do
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$((i + 1))" "${S_ID[$i]}" "${S_TITLE[$i]}" "${S_NODE[$i]}" "${S_DB[$i]}" \
           "${S_STATE[$i]}" "$(one_line "${S_DETAIL[$i]}")" "${S_STAGE[$i]:-}"
-      done; } > "$JOB_DIR/steps" 2>/dev/null && return 0
+      done; } > "$JOB_DIR/steps" 2>/dev/null && { status_json_write "$JOB_DIR"; return 0; }
   fi
   return 1
 }
@@ -3449,7 +3652,7 @@ hosts_step() {
     codes+="${codes:+,}broker_restart"
     detail+="${detail:+; }the broker's CAS keep the old lookups until cubrid broker restart"
   fi
-  [ -n "$codes" ] && printf '%s\t%s\t%s\n' "$h" "$codes" "$detail" >> "$JOB_DIR/restart_pending"
+  [ -n "$codes" ] && printf '%s\t%s\t%s\n' "$h" "$codes" "$detail" >> "$JOB_DIR/restart_pending" && status_json_write "$JOB_DIR"
   return 0
 }
 
@@ -3787,10 +3990,10 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
 nc_set() {   # nc_set <node> <code> <message>
   local f="$JOB_DIR/node_checks" tmp="$JOB_DIR/node_checks.tmp" line
   line="$1"$'\t'"$2"$'\t'"$(one_line "$3")"$'\t'"$(action_for "$2")"
-  { [ -f "$f" ] && awk -F'\t' -v n="$1" '$1 != n' "$f"; printf '%s\n' "$line"; } > "$tmp" && mv -f "$tmp" "$f"
+  { [ -f "$f" ] && awk -F'\t' -v n="$1" '$1 != n' "$f"; printf '%s\n' "$line"; } > "$tmp" && mv -f "$tmp" "$f" && status_json_write "$JOB_DIR"
 }
 
-pf_note() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(one_line "$4")" >> "$JOB_DIR/preflight_failures"; }
+pf_note() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$(one_line "$4")" >> "$JOB_DIR/preflight_failures" && status_json_write "$JOB_DIR"; }
 
 # pf_ports <new node> (U07): the HA ports between the nodes before anything changes. TCP cubrid_port_id from the new
 # node to the master (its cub_master answers) and from every existing node to the new node (a short listener there, or
@@ -5044,7 +5247,7 @@ RB_FAILS="" RB_FAIL_NODE="" RB_FAIL_CMD="" RB_FAIL_OUT="" RB_HA_NODES=""
 repl_put() {
   local i=$REPL_INFO
   REPL_LINES+=("$1"$'\t'"$2"$'\t'"$3"$'\t'"$(kv "$i" MASTER_EOF)"$'\t'"$(kv "$i" COPIED_APPEND)"$'\t'"$(kv "$i" APPLIED_FINAL)"$'\t'"$(kv "$i" COPY_DELAY)"$'\t'"$(kv "$i" APPLY_DELAY)"$'\t'"$(one_line "$4")"$'\t'"$TARGET_LSA"$'\t'"${5:-}")
-  printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks"
+  printf '%s\n' "${REPL_LINES[@]}" > "$JOB_DIR/repl_checks.tmp" && mv -f "$JOB_DIR/repl_checks.tmp" "$JOB_DIR/repl_checks" && status_json_write "$JOB_DIR"
 }
 lsa_lt() { ! lsa_ge "$1" "$2"; }
 # repl_pids <host> <db>: "<copylogdb pid> <applylogdb pid>" of the replication from the master ("none" when missing)
@@ -5553,7 +5756,7 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
 write_changes() {   # write_changes <failed step no>
   local out="$JOB_DIR/changes" tmp="$JOB_DIR/changes.tmp" line n step h kind args a kk pp dd
   : > "$tmp" || return 1
-  [ -s "$UNDO" ] || { mv -f "$tmp" "$out"; return 0; }
+  [ -s "$UNDO" ] || { mv -f "$tmp" "$out" && status_json_write "$JOB_DIR"; return 0; }
   while IFS= read -r line; do
     IFS=$'\t' read -r _ n step h kind args <<< "$line"
     IFS=$'\t' read -ra a <<< "$args"
@@ -5589,7 +5792,7 @@ write_changes() {   # write_changes <failed step no>
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$h" "${S_STAGE[$((step - 1))]:-}" "${S_ID[$((step - 1))]:-}" "$kk" "$pp" "$(one_line "$dd")" >> "$tmp"
   done < <(grep '^U' "$UNDO")
-  mv -f "$tmp" "$out"
+  mv -f "$tmp" "$out" && status_json_write "$JOB_DIR"
 }
 
 # report_stop <index of the step where the job stopped>: what failed, where, and what to do; nothing is undone
