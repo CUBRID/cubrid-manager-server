@@ -567,7 +567,7 @@ CBRD-29163은 CBRD-27508 (HA 시스템 클래스 추가) 과 CBRD-28648 (`broker
 | 호스트 이름 | `$HOSTNAME`으로 환원 |
 | `getenv`의 `osinfo_detail` | 이 호스트의 os-release로 만든 기대값과 같으면 `$OSINFO_DETAIL`로 환원 (아래 설명) |
 | `VOLATILE_KEYS`의 키 | 값을 `<volatile>`로 치환 |
-| `VOLATILE_PATTERNS`에 걸리는 문자열 | `<timestamp>` / `<date>` / `_<tmpid>`로 치환 |
+| `VOLATILE_PATTERNS`에 걸리는 문자열 | `<timestamp>` / `<date>` / `_<tmpid>` / `<size>` 등으로 치환 |
 | `UNORDERED_LISTS`의 목록 | 정해진 항목으로 정렬 (`getlogfileinfo`의 `logfile`, `dbspaceinfo`의 로그 볼륨, `classinfo`의 `class`, `userinfo`의 `user`) |
 | `compactdb`의 `log.line` | 각 pass의 클래스 줄을 이름순으로 정렬하고 `<n> instances.`, `<n> objects processed.`의 수를 `<count>`로 치환 |
 
@@ -600,6 +600,7 @@ VERSION이 없으면 PRETTY_NAME, "NAME VERSION_ID", NAME 순으로 대신한다
 | `2026/08/21 08:12:27`, `2026.08.21.08.12` | `getbrokerdiagdata`, `backupdbinfo` |
 | `2026.08.21` | 로그 목록의 `lastupdate` |
 | `log_run_res_142_1787267549_943250_982` | `executecasrunner`, `analyzecaslog`의 임시 파일 |
+| `Memory Hard Limit:           171.88 MB`, `Max Plan Size:               42.97 MB` | `plandump`의 플랜 캐시 한도. 엔진의 계산식에 따라 달라지므로 수만 `<size>`로 치환 |
 
 새 케이스를 넣고 `-fc`가 계속 실패하면, 출력된 "첫 번째로 달라진 줄"을 보고 키를
 `VOLATILE_KEYS`에 넣거나 모양을 `VOLATILE_PATTERNS`에 추가한다.
