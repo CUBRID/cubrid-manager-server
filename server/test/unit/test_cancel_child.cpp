@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -75,6 +76,27 @@ now_msec (void)
 
   clock_gettime (CLOCK_MONOTONIC, &now);
   return (long long) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* makes waitpid () fail as if another thread had reaped the child */
+static volatile bool is_waitpid_failing = false;
+
+/* used by cm_cancel_child.cpp too, instead of that of the C library */
+extern "C" pid_t
+waitpid (pid_t pid, int *status, int options)
+{
+  pid_t reaped = wait4 (pid, status, options, NULL);
+
+  if (is_waitpid_failing && reaped > 0)
+    {
+      if (status != NULL)
+	{
+	  *status = 0;
+	}
+      errno = ECHILD;
+      return -1;
+    }
+  return reaped;
 }
 
 /* ------------------------------------------------------------ the utility */
@@ -554,6 +576,20 @@ test_signal_after_work (void)
   check (run.m_control.get_status ().cancel_dropped, "signal after work: the cancel is dropped");
 }
 
+/* the utility failed, but its exit status is lost: that must not be taken for a success */
+static void
+test_lost_exit_status (void)
+{
+  utility_run run ("exit_3", LONG_GRACE_MSEC);
+
+  is_waitpid_failing = true;
+  run.start ();
+  run.join ();
+  is_waitpid_failing = false;
+  check (run.m_result == CANCEL_CHILD_WAIT_FAILED, "lost exit status: result");
+  check (run.m_control.get_status ().phase == CANCEL_PHASE_FINISHING, "lost exit status: phase");
+}
+
 /* whenever the cancel comes, what the request got and how the run ended must agree */
 static void
 test_cancel_races_with_end (void)
@@ -631,6 +667,7 @@ main (int argc, char **argv)
   test_cancel_after_end ("quick", 0);
   test_cancel_after_end ("exit_3", 3);
   test_signal_after_work ();
+  test_lost_exit_status ();
   test_cancel_races_with_end ();
 
   check (waitpid (-1, NULL, WNOHANG) < 0 && errno == ECHILD, "no child or zombie is left");

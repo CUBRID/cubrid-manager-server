@@ -445,7 +445,12 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 	}
     }
 
-  GetExitCodeProcess (process.m_handle, &exit_code);
+  if (!GetExitCodeProcess (process.m_handle, &exit_code))
+    {
+      /* the exit code is lost: 0 would be taken for a success */
+      control.begin_finishing ();
+      return CANCEL_CHILD_WAIT_FAILED;
+    }
   *exit_status = (int) exit_code;
   return finish_ended_child (control, terminated, is_left_process_terminated, exit_code == 0);
 }
@@ -705,6 +710,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 		       const char *stderr_file, cancel_child_control &control, int grace_msec, int *exit_status)
 {
   pid_t pid;
+  pid_t reaped_pid;
   int sent_signal = 0;
   bool is_left_process_signalled = false;
   long long sent_at = 0;
@@ -777,8 +783,19 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
       sleep_msec (CANCEL_CHILD_POLL_MSEC);
     }
 
-  while (waitpid (pid, exit_status, 0) < 0 && errno == EINTR)
-    ;
+  do
+    {
+      reaped_pid = waitpid (pid, exit_status, 0);
+    }
+  while (reaped_pid < 0 && errno == EINTR);
+
+  if (reaped_pid != pid)
+    {
+      /* the exit status is lost: 0 would be taken for a success */
+      *exit_status = 0;
+      control.begin_finishing ();
+      return CANCEL_CHILD_WAIT_FAILED;
+    }
   return finish_ended_child (control, sent_signal != 0, is_left_process_signalled,
 			     WIFEXITED (*exit_status) && WEXITSTATUS (*exit_status) == 0);
 }
