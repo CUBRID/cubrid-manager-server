@@ -1,0 +1,173 @@
+[
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "canceltest1",
+  "test_expect": "any"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "canceltest2",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "canceltest1",
+  "password": "cancel1",
+  "dbauth": [],
+  "casauth": "none",
+  "dbcreate": "admin",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "canceltest2",
+  "password": "cancel1",
+  "dbauth": [],
+  "casauth": "none",
+  "dbcreate": "admin",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "canceltest1",
+  "password": "cancel1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "login",
+  "id": "canceltest2",
+  "password": "cancel1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createdb",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "dbname": "cancelnewdb",
+  "numpage": "131072",
+  "pagesize": "16384",
+  "logsize": "16384",
+  "logpagesize": "16384",
+  "genvolpath": "$CUBRID_DATABASES/cancelnewdb/owner1",
+  "logvolpath": "$CUBRID_DATABASES/cancelnewdb/owner1",
+  "exvol": [],
+  "overwrite_config_file": "YES",
+  "charset": "en_US",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "$CASE_LOGIN_TOKEN#2",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "invalid uuid"
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_no_wait": true,
+  "test_value": {
+   "job-status": "running",
+   "cancellable": "yes"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "task": "canceltask",
+   "note": "none"
+  }
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "createdb was cancelled",
+  "test_value": {
+   "job-status": "error",
+   "error": "cancelled",
+   "task": "createdb"
+  },
+  "test_no_key": "cancellable",
+  "test_no_utility": "createdb cancelnewdb"
+ },
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "cancelnewdb",
+  "delbackup": "y",
+  "test_expect": "any"
+ },
+ {
+  "task": "createdb",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "dbname": "cancelnewdb",
+  "numpage": "131072",
+  "pagesize": "16384",
+  "logsize": "16384",
+  "logpagesize": "16384",
+  "genvolpath": "$CUBRID_DATABASES/cancelnewdb/owner2",
+  "logvolpath": "$CUBRID_DATABASES/cancelnewdb/owner2",
+  "exvol": [],
+  "overwrite_config_file": "YES",
+  "charset": "en_US",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "task": "canceltask",
+   "note": "none"
+  }
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "$CASE_LOGIN_TOKEN#1",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "createdb was cancelled",
+  "test_value": {
+   "job-status": "error",
+   "error": "cancelled",
+   "task": "createdb"
+  },
+  "test_no_key": "cancellable",
+  "test_no_utility": "createdb cancelnewdb"
+ },
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "cancelnewdb",
+  "delbackup": "y",
+  "test_expect": "any"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "canceltest1"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "canceltest2"
+ }
+]

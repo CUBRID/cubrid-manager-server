@@ -1,0 +1,43 @@
+[
+ {
+  "task": "restoredb",
+  "token": "",
+  "dbname": "cancelsrcdb",
+  "date": "none",
+  "level": "0",
+  "partial": "n",
+  "pathname": "$CUBRID_DATABASES/cancelsrcdb/backup/cancel_backup",
+  "recoverypath": "none",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "task": "canceltask",
+   "note": "none"
+  },
+  "test_wait_utility": "restoredb cancelsrcdb",
+  "test_sleep": 0.3
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "restoredb was cancelled. ",
+  "test_value": {
+   "job-status": "error",
+   "error": "cancelled",
+   "task": "restoredb"
+  },
+  "test_no_key": "cancellable",
+  "test_no_utility": "restoredb cancelsrcdb"
+ }
+]

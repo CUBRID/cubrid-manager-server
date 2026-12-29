@@ -1,0 +1,6 @@
+{
+ "task": "login",
+ "id": "admin",
+ "password": "admin",
+ "clientver": "8.4"
+}

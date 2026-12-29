@@ -1,0 +1,10 @@
+{
+ "task": "restoredb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "date": "none",
+ "level": "0",
+ "partial": "n",
+ "pathname": "$CUBRID_DATABASES/cancelsrcdb/backup/cancel_backup",
+ "recoverypath": "none"
+}

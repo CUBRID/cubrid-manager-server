@@ -59,6 +59,8 @@ checkdb_nullname,failure
 checkdb_async
 // the finished job of checkdb_async, looked up again by its uuid
 gettaskstatus_done
+// a finished job cannot be cancelled
+canceltask_done,failure
 startdb_async_fail,failure
 // the failed job of startdb_async_fail, looked up again by its uuid. If startdb
 // ignored "async" and failed synchronously, $LAST_ASYNC_UUID still holds the job
@@ -71,6 +73,11 @@ gettaskstatus_emptyuuid,failure
 gettaskstatus_negativeuuid,failure
 gettaskstatus_textuuid,failure
 gettaskstatus_notfound,failure
+canceltask_nouuid,failure
+canceltask_emptyuuid,failure
+canceltask_negativeuuid,failure
+canceltask_textuuid,failure
+canceltask_notfound,failure
 
 getdbsize
 gettransactioninfo

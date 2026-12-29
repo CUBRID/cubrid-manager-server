@@ -178,7 +178,7 @@ CMS serves only over TLS. It generates its own key pair (`conf/cm_ssl_cert.crt`,
 
 ## Asynchronous Task Execution
 
-Some tasks can be run in the background instead of blocking until they finish; see [Asynchronous Task Execution](async_readme.md) for the list of supported tasks, how to request async mode, and the related `cm.conf` settings.
+Some tasks can be run in the background instead of blocking until they finish; see [Asynchronous Task Execution](async_readme.md) for the list of supported tasks, how to request async mode, how to cancel a running job, and the related `cm.conf` settings.
 
 ## Paths in Request Samples
 
@@ -325,6 +325,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [getserverstatus](getserverstatus.md) | http | ADMIN |
 | [getserverinfo](getserverinfo.md) | http | any logged-in user |
 | [gettaskstatus](gettaskstatus.md) | http | the user who started the job |
+| [canceltask](canceltask.md) | http | the user who started the job, ADMIN |
 | [monitorprocess](monitorprocess.md) | socket, http | any logged-in user |
 | [gethoststat](gethoststat.md) | socket, http | any logged-in user |
 | [addstatustemplate](addstatustemplate.md) | socket, http | DBC, DBO, MON |

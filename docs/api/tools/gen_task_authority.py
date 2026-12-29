@@ -68,6 +68,8 @@ OVERRIDES = {
     # handled before the task tables are consulted
     "gettaskstatus": ("none (only the user who started the job gets its result)",
                       "the user who started the job"),
+    "canceltask": ("none (only the user who started the job, or a user with ADMIN)",
+                   "the user who started the job, ADMIN"),
     # built only in debug builds (#if !defined (NDEBUG)), CBRD-27829
     "generatecert": ("ADMIN (debug builds only)", "ADMIN (debug builds only)"),
     # likewise, CBRD-27831

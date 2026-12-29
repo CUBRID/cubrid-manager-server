@@ -1,0 +1,29 @@
+[
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "cancelnewdb",
+  "delbackup": "y",
+  "test_expect": "any"
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "cancelnewdb",
+  "numpage": "131072",
+  "pagesize": "16384",
+  "logsize": "16384",
+  "logpagesize": "16384",
+  "genvolpath": "$CUBRID_DATABASES/cancelnewdb/after",
+  "logvolpath": "$CUBRID_DATABASES/cancelnewdb/after",
+  "exvol": [],
+  "overwrite_config_file": "YES",
+  "charset": "en_US"
+ },
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "cancelnewdb",
+  "delbackup": "y"
+ }
+]

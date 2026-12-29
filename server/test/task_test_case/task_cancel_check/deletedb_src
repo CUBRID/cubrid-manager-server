@@ -1,0 +1,6 @@
+{
+ "task": "deletedb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "delbackup": "y"
+}

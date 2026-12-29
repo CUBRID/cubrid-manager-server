@@ -1,0 +1,14 @@
+{
+ "task": "createdb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "numpage": "131072",
+ "pagesize": "16384",
+ "logsize": "16384",
+ "logpagesize": "16384",
+ "genvolpath": "$CUBRID_DATABASES/cancelsrcdb",
+ "logvolpath": "$CUBRID_DATABASES/cancelsrcdb",
+ "exvol": [],
+ "overwrite_config_file": "YES",
+ "charset": "en_US"
+}

@@ -84,7 +84,7 @@ The in-memory table that backs [gettaskstatus](gettaskstatus.md) lookups.
 
 | **Key** | **Description** |
 | --- | --- |
-| uuid | the job's uuid, usable with [gettaskstatus](gettaskstatus.md) |
+| uuid | the job's uuid, usable with [gettaskstatus](gettaskstatus.md) by the user who started the job, and with [canceltask](canceltask.md) by an administrator too |
 | task | name of the task the job is running |
 | db_name | database name(s) the job is running against |
 | requester_id | id of the user who started the job |

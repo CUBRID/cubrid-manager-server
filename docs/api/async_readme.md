@@ -75,7 +75,7 @@ Check `note` for the reason and retry the request later. (This exclusivity check
 
 The bookkeeping updates that the tasks above perform on `cmdb.pass` and the auto-job config files run off CMS's global request-serialization lock, so they do not delay unrelated requests while waiting on `file_resource_guard` (bounded to ~5 seconds; see above). The same is true of [setautoexecquery](setautoexecquery.md) itself: like every task except [getserverstatus](getserverstatus.md), it is dispatched entirely off that global lock, so a slow `file_resource_guard` wait on `autoexecquery.conf` - for example, contention from another `setautoexecquery` call, or from a `deletedb`/`renamedb`/`copydb`/`updateuser` bookkeeping update racing on the same file - only delays requests waiting on that same lock. It no longer blocks unrelated requests such as a `gettaskstatus` poll.
 
-Only three things run under CMS's global request-serialization lock: token and authority validation, `gettaskstatus` handling, and `getserverstatus` (which reads its counters directly with no locking of its own and relies on the lock being held for that). All three are short, in-memory operations with no file or network I/O, so this lock is never held for long.
+Only four things run under CMS's global request-serialization lock: token and authority validation, `gettaskstatus` handling, `canceltask` handling (it only records the request; the thread of the job ends the processes), and `getserverstatus` (which reads its counters directly with no locking of its own and relies on the lock being held for that). All four are short operations with no network I/O (a refused or accepted `canceltask` writes one line to the error log), so this lock is never held for long.
 
 This is a deliberate check-then-act gap, not a bug: a task's authority is validated while that lock is held, but the task itself then runs after the lock is released. A permission change (e.g. an `updateuser` call demoting or removing the user) that lands in that window won't be picked up until the *next* request - a request already past the check can still run with the authority it had at check time. The window is narrow and the impact is limited to that one in-flight request, so this is accepted as a reasonable trade-off against serializing every task's execution behind a single global lock.
 
@@ -85,7 +85,7 @@ These tasks share a second failure mode unrelated to locking: if `autojobs.conf`
 
 ## Timeout Fallback
 
-`http_timeout` (see [Configuration](#configuration) below) is not specific to the 25 async-capable tasks above, but it is not universal either: it only covers tasks that CMS dispatches through the legacy, nvplist-based task table (looked up via `ut_get_task_info`). That includes every one of the 25 async-capable tasks above whenever their request just didn't set `"async":"yes"`, plus most other tasks not documented under [Async-Capable Tasks](#async-capable-tasks). It does **not** cover the smaller set of JSON-native "extended" tasks that CMS instead runs inline, synchronously, on the same thread that received the HTTP request - among them `getserverstatus`, `gettaskstatus`, `sendmail`, `automail`, `execautostart`, `setautoexecquery`, `adddbmtuser_new`, `getdberrorlog`, and a handful of other system/utility tasks.
+`http_timeout` (see [Configuration](#configuration) below) is not specific to the 25 async-capable tasks above, but it is not universal either: it only covers tasks that CMS dispatches through the legacy, nvplist-based task table (looked up via `ut_get_task_info`). That includes every one of the 25 async-capable tasks above whenever their request just didn't set `"async":"yes"`, plus most other tasks not documented under [Async-Capable Tasks](#async-capable-tasks). It does **not** cover the smaller set of JSON-native "extended" tasks that CMS instead runs inline, synchronously, on the same thread that received the HTTP request - among them `getserverstatus`, `gettaskstatus`, `canceltask`, `sendmail`, `automail`, `execautostart`, `setautoexecquery`, `adddbmtuser_new`, `getdberrorlog`, and a handful of other system/utility tasks.
 
 For a task covered by the fallback, every request - including one that never mentioned `async` at all - is run on its own worker thread while CMS waits for it, for up to `http_timeout` seconds, before responding. If the task hasn't finished by then, CMS does not keep waiting: it responds anyway, with a `uuid` and `job-status` just like a running async job, even though `status`/`note` read like a failure:
 
@@ -122,6 +122,30 @@ A `uuid` is only valid for a limited time after the job finishes; see `async_job
 
 To see the async subsystem's overall state instead of one specific job - how many slots are in use, which databases are currently busy, any long-running jobs - use [getserverstatus](getserverstatus.md).
 
+## Cancelling a Job
+
+A running job of one of these six tasks can be cancelled with [canceltask](canceltask.md), if it was started with `"async":"yes"`:
+
+[backupdb](backupdb.md), [copydb](copydb.md), [createdb](createdb.md), [loaddb](loaddb.md), [restoredb](restoredb.md), [unloaddb](unloaddb.md)
+
+```
+{
+  "task": "canceltask",
+  "token": "$TOKEN",
+  "uuid": "1877908931382247367"
+}
+```
+
+While the job is running, `cancellable` in the [gettaskstatus](gettaskstatus.md) response tells whether it can be cancelled now, and `cancellable-reason` why not. The user who started the job and an administrator can cancel it. An administrator finds the `uuid` of jobs running longer than `async_long_job_sec` in [getserverstatus](getserverstatus.md).
+
+1. Send `canceltask` with the `uuid` of the job. A `status` of `success` means that the cancel was accepted, not that the job has ended.
+2. Keep polling `gettaskstatus`. The job ends with `"job-status":"error"` and `"error":"cancelled"`, usually within a second, and after a little more than 10 seconds if the utility does not react to SIGTERM and has to be killed.
+3. Read `note`: CMS does not undo what the utility has done, and `note` tells what is left and what to do. See [What Is Left After a Cancel](canceltask.md#what-is-left-after-a-cancel).
+
+The job keeps its async slot and its database until all processes of the utility have ended, so another task is not started on a database that the cancelled utility still uses.
+
+A request that ran past `http_timeout` (see [Timeout Fallback](#timeout-fallback)) cannot be cancelled, even for the six tasks: use `"async":"yes"` for a task you may want to cancel. An orphan job (below) cannot be cancelled either, since `canceltask` does not find its `uuid`.
+
 ## Orphan Jobs After a CMS Restart
 
 Job tracking (the `uuid` -> job mapping [gettaskstatus](gettaskstatus.md) looks up) lives in CMS's memory only. It is not written to disk, and CMS does not reconcile or rediscover anything when it starts back up. If CMS is stopped and restarted while an async job is still running, that job becomes untracked - an *orphan job*.
@@ -148,7 +172,7 @@ The following parameters, configurable in `cm.conf`, control async job behavior:
 | --- | --- | --- | --- | --- |
 | max_num_async_task | Maximum number of async jobs that can run simultaneously on the server. | 1 | 8 | 12 |
 | async_job_ttl_sec | Number of seconds a completed job's `uuid` remains valid for [gettaskstatus](gettaskstatus.md) lookups, before it is dropped. | 60 (1 minute) | 3600 (1 hour) | 604800 (1 week) |
-| async_long_job_sec | Execution time, in seconds, after which CMS considers an async job to have been running for an excessive amount of time. CMS does not terminate the job when this threshold is exceeded; it only records that the job has run long. | 60 (1 minute) | 86400 (1 day) | 604800 (1 week) |
+| async_long_job_sec | Execution time, in seconds, after which CMS considers an async job to have been running for an excessive amount of time. CMS does not terminate the job when this threshold is exceeded; it only records that the job has run long. Use [canceltask](canceltask.md) to end it. | 60 (1 minute) | 86400 (1 day) | 604800 (1 week) |
 
 ### Example
 
@@ -169,5 +193,6 @@ async_long_job_sec=259200
 ## See Also
 
 * [gettaskstatus](gettaskstatus.md)
+* [canceltask](canceltask.md)
 * [getserverstatus](getserverstatus.md)
 * [CUBRID Manager Server API Manual](README.md)

@@ -1,0 +1,19 @@
+{
+ "task": "unloaddb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "targetdir": "$CUBRID_DATABASES/cancelsrcdb",
+ "usehash": "no",
+ "hashdir": "none",
+ "target": "both",
+ "class": [],
+ "ref": "no",
+ "classonly": "no",
+ "delimit": "no",
+ "estimate": "none",
+ "prefix": "none",
+ "cach": "none",
+ "lofile": "none",
+ "dbuser": "dba",
+ "dbpasswd": ""
+}
