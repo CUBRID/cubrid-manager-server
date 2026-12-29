@@ -6888,7 +6888,12 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "loaddb_err_tmp", TS_LOADDB, PATH_MAX);
 
+#if defined(WINDOWS)
   retval = run_child_env (argv, RUN_FOREGROUND, NULL, tmpfile, cubrid_err_file, &exit_status);    /* loaddb */
+#else
+  /* an empty stdin: loaddb prompts for a missing password, see run_child_with_msg () */
+  retval = run_child_env (argv, RUN_FOREGROUND, "/dev/null", tmpfile, cubrid_err_file, &exit_status);    /* loaddb */
+#endif
 
   if (retval < 0)
     {
