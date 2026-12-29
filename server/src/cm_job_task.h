@@ -298,6 +298,10 @@ typedef struct
 
 } T_FSERVER_TASK_INFO;
 
+class cancel_child_control;
+
+void set_thread_cancel_control (cancel_child_control *control);
+
 int ts_userinfo (nvplist *in, nvplist *out, char *_dbmt_error);
 int ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error);
 int ts_delete_user (nvplist *req, nvplist *res, char *_dbmt_error);

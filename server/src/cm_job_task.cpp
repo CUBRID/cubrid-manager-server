@@ -76,6 +76,7 @@
 #include "cm_ssl_cert.h"
 #include "cm_db_user_sql.h"
 #include "cm_arg_limit.h"
+#include "cm_cancel_child.h"
 #if !defined(WINDOWS)
 #include "cm_os_release.h"
 #endif
@@ -454,6 +455,8 @@ static char *_get_format_time ();
 static void read_stdout_stderr_as_err (char *tmp_out_file, char *tmp_err_file,
 				       char *_dbmt_error);
 static void set_child_exit_error (const char *util_name, int exit_status, char *_dbmt_error);
+static CANCEL_CHILD_RESULT run_task_utility (const char *const argv[], const char *stdin_file, char *stdout_file,
+    char *stderr_file, int *exit_status);
 static int run_child_with_msg (const char *const argv[], int wait_flag,
 			       char *task_name, char *stdout_file, char *_dbmt_error,
 			       const char *envp[] = NULL);
@@ -552,6 +555,61 @@ set_child_exit_error (const char *util_name, int exit_status, char *_dbmt_error)
     }
 #endif
   snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s failed with exit status: %d", util_name, exit_status);
+}
+
+/*
+ * the control of the job this thread runs, or NULL when the job cannot be
+ * cancelled. A thread runs one job, so a task gets it here and not through
+ * T_TASK_FUNC, which all tasks share.
+ */
+static thread_local cancel_child_control *thread_cancel_control = NULL;
+
+/*
+ * set_thread_cancel_control () - make run_task_utility () of this thread run
+ *   the utility with control.
+ *
+ *   control(in): the control of the job, or NULL when the job ends. It must
+ *                be alive until then.
+ */
+void
+set_thread_cancel_control (cancel_child_control *control)
+{
+  thread_cancel_control = control;
+}
+
+/*
+ * run_task_utility () - run the utility of a task in cancellable_tasks [] and
+ *   wait for it: with run_cancellable_child () if the job can be cancelled,
+ *   otherwise with run_child_env () as the other tasks do.
+ *
+ *   A task calls this once, for its main utility: the job cannot be cancelled
+ *   after it (CANCEL_PHASE_FINISHING).
+ *
+ *   return: CANCEL_CHILD_EXITED only when the utility ended by itself, and
+ *           then exit_status is for ut_child_exited_ok (). With any other
+ *           value the task must not go on to what follows the utility.
+ */
+static CANCEL_CHILD_RESULT
+run_task_utility (const char *const argv[], const char *stdin_file, char *stdout_file, char *stderr_file,
+		  int *exit_status)
+{
+  CANCEL_CHILD_RESULT result;
+
+  if (thread_cancel_control == NULL)
+    {
+      return (run_child_env (argv, RUN_FOREGROUND, stdin_file, stdout_file, stderr_file, exit_status) < 0)
+	     ? CANCEL_CHILD_START_FAILED : CANCEL_CHILD_EXITED;
+    }
+
+  result = run_cancellable_child (argv, stdin_file, stdout_file, stderr_file, *thread_cancel_control,
+				  CANCEL_CHILD_GRACE_MSEC, exit_status);
+  if (result == CANCEL_CHILD_START_FAILED || result == CANCEL_CHILD_WAIT_FAILED)
+    {
+      /* the arguments are not logged: they can hold a password */
+      LOG_ERROR ("run_task_utility (): %s of %s failed", (result == CANCEL_CHILD_START_FAILED) ? "start" : "wait",
+		 argv[1]);
+    }
+  return result;
 }
 
 /*
@@ -3181,6 +3239,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   int argc = 0;
   int gen_dir_created, log_dir_created, ext_dir_created;
   int exit_status = 0;
+  CANCEL_CHILD_RESULT run_result;
   char *overwrite_exvol_file = NULL;
   bool donot_overwrite_exvol = false;
   bool extvol_file_exists = false;
@@ -3566,7 +3625,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (createdb_err_file, sco.dbmt_tmp_dir, "createdb_err_file", TS_CREATEDB, PATH_MAX);
 
-  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, createdb_err_file, &exit_status);    /* createdb */
+  run_result = run_task_utility (argv, NULL, NULL, createdb_err_file, &exit_status);    /* createdb */
 
   if (read_error_file (createdb_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) < 0)
     {
@@ -3607,7 +3666,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
     }
   unlink (createdb_err_file);
 
-  if (retval < 0)
+  if (run_result == CANCEL_CHILD_START_FAILED)
     {
       int pos, len, i;
       char *tn, *tv;
@@ -3641,6 +3700,13 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	    }
 	}
 
+      sprintf (_dbmt_error, "%s", argv[0]);
+      return ERR_SYSTEM_CALL;
+    }
+
+  /* createdb was started, so the files are left as they are; see below */
+  if (run_result != CANCEL_CHILD_EXITED)
+    {
       sprintf (_dbmt_error, "%s", argv[0]);
       return ERR_SYSTEM_CALL;
     }
@@ -4676,6 +4742,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
   int i = -1;
   int retval = -1;
   int exit_status = 0;
+  CANCEL_CHILD_RESULT run_result;
   int cmdb_pass_sync_failed = 0;
   bool src_delete_failed = false;
   char src_delete_error[DBMT_ERROR_MSG_SIZE];
@@ -4877,7 +4944,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "copydb_err_tmp", TS_COPYDB, PATH_MAX);
 
-  retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status);    /* copydb */
+  run_result = run_task_utility (argv, NULL, NULL, cubrid_err_file, &exit_status);    /* copydb */
   if (adv_flag)
     {
       unlink (tmpfile);
@@ -4894,7 +4961,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
     {
       unlink (cubrid_err_file);
     }
-  if (retval < 0)
+  if (run_result != CANCEL_CHILD_EXITED)
     {
       strcpy (_dbmt_error, argv[0]);
       return ERR_SYSTEM_CALL;
@@ -4950,6 +5017,7 @@ ts_copydb (nvplist *req, nvplist *res, char *_dbmt_error)
       argv[3] = NULL;
 
       gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "copydb_del_err_tmp", TS_COPYDB, PATH_MAX);
+      /* not run_task_utility (): the deletion of the source must not be cancelled */
       retval = run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status);    /* deletedb */
 
       /*
@@ -6164,7 +6232,7 @@ ts_backupdb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "backupdb_err_tmp", TS_BACKUPDB, PATH_MAX);
 
-  if (run_child_env (argv, RUN_FOREGROUND, inputfilepath, NULL, cubrid_err_file, &exit_status) < 0)
+  if (run_task_utility (argv, inputfilepath, NULL, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
     {
       /* backupdb */
       strcpy (_dbmt_error, argv[0]);
@@ -6491,7 +6559,7 @@ ts_unloaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "unloaddb_err_tmp", TS_UNLOADDB, PATH_MAX);
 
-  if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &exit_status) < 0)
+  if (run_task_utility (argv, NULL, NULL, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
     {
       /* unloaddb */
       strcpy (_dbmt_error, argv[0]);
@@ -6778,7 +6846,6 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
   T_DB_SERVICE_MODE db_mode;
   char *dbuser, *dbpasswd;
   char cubrid_err_file[PATH_MAX];
-  int retval = -1;
   char cmd_name[CUBRID_CMD_NAME_LEN];
   const char *argv[32];
   int argc = 0;
@@ -6965,9 +7032,8 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "loaddb_err_tmp", TS_LOADDB, PATH_MAX);
 
-  retval = run_child_env (argv, RUN_FOREGROUND, NULL, tmpfile, cubrid_err_file, &exit_status);    /* loaddb */
-
-  if (retval < 0)
+  /* loaddb */
+  if (run_task_utility (argv, NULL, tmpfile, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
     {
       if (access (cubrid_err_file, F_OK) == 0)
 	{
@@ -7274,7 +7340,7 @@ ts_restoredb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "restoredb_err_tmp", TS_RESTOREDB, PATH_MAX);
 
-  if (run_child_env (argv, RUN_FOREGROUND, NULL, NULL, cubrid_err_file, &status) < 0)
+  if (run_task_utility (argv, NULL, NULL, cubrid_err_file, &status) != CANCEL_CHILD_EXITED)
     {
       strcpy_limit (_dbmt_error, argv[0], DBMT_ERROR_MSG_SIZE);
       if (access (cubrid_err_file, F_OK) == 0)

@@ -43,6 +43,7 @@
 #include "cm_log.h"
 #include "cm_mon_stat.h"
 #include "cm_job_task.h"
+#include "cm_cancel_child.h"
 
 using namespace std;
 
@@ -571,6 +572,22 @@ static const char *async_capable_tasks[] =
   NULL
 };
 
+/*
+ * task names that may be cancelled while their utility runs. Each of them is
+ * also in async_capable_tasks [] and runs its utility with
+ * run_task_utility () (cm_job_task.cpp).
+ */
+static const char *cancellable_tasks[] =
+{
+  "backupdb",
+  "copydb",
+  "createdb",
+  "loaddb",
+  "restoredb",
+  "unloaddb",
+  NULL
+};
+
 class async_request
 {
   public:
@@ -585,6 +602,8 @@ class async_request
     bool holds_async_slot;
     bool holds_timeout_fallback_slot;
     bool is_long_async_job;
+    bool is_cancellable;                /* started with "async":"yes" and in cancellable_tasks [] */
+    cancel_child_control cancel_control;        /* used only if is_cancellable */
 #ifndef WINDOWS
     pthread_mutex_t *mutex;
     pthread_cond_t *cond;
@@ -597,6 +616,23 @@ is_async_capable_task (const string &task_name)
   for (int i = 0; async_capable_tasks[i] != NULL; i++)
     {
       if (task_name == async_capable_tasks[i])
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * is_cancellable_task () - true if task_name is in cancellable_tasks []
+ */
+static bool
+is_cancellable_task (const string &task_name)
+{
+  for (int i = 0; cancellable_tasks[i] != NULL; i++)
+    {
+      if (task_name == cancellable_tasks[i])
 	{
 	  return true;
 	}
@@ -1165,6 +1201,10 @@ cm_async_request_handler (void *lpArg)
 
   cli_request = nv_create (5, NULL, "\n", ":", "\n");
   cli_response = nv_create (5, NULL, "\n", ":", "\n");
+  if (async_param->is_cancellable)
+    {
+      set_thread_cancel_control (&async_param->cancel_control);
+    }
   try
     {
       json_to_nv (request, NULL, cli_request);
@@ -1183,6 +1223,12 @@ cm_async_request_handler (void *lpArg)
 		 "while processing an async task.");
       response["status"] = STATUS_FAILURE;
       response["note"] = "internal server error";
+    }
+  if (async_param->is_cancellable)
+    {
+      set_thread_cancel_control (NULL);
+      /* for a task that failed before it ran its utility */
+      async_param->cancel_control.begin_finishing ();
     }
 
   nv_destroy (cli_request);
@@ -1352,6 +1398,7 @@ cm_execute_request_async (Json::Value &request, Json::Value &response,
   pstmt->holds_async_slot = no_wait;
   pstmt->holds_timeout_fallback_slot = false;
   pstmt->is_long_async_job = false;
+  pstmt->is_cancellable = no_wait && is_cancellable_task (task_name);
   {
     cm_lock_guard lg;
     pstmt->uuid = next_async_uuid ();
@@ -1489,6 +1536,7 @@ cm_execute_request_async (Json::Value &request, Json::Value &response,
   pstmt->holds_async_slot = no_wait;
   pstmt->holds_timeout_fallback_slot = false;
   pstmt->is_long_async_job = false;
+  pstmt->is_cancellable = no_wait && is_cancellable_task (task_name);
 
   {
     cm_lock_guard lg;
