@@ -5510,7 +5510,7 @@ build_steps() {
       [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the existing node" "$h" ""
     done
     for h in $(existing_order) "${NEW_HOST[@]}"; do
-      step_add S18 full_rest "Full restart: start the databases, broker and gateway that ran before, and the manager if it stopped" "$h" ""
+      step_add S18 full_rest "Full restart: start the other databases, broker and gateway that ran before, and the manager if it stopped" "$h" ""
     done
   elif [ ${#NEW_SLAVES[@]} -ge 1 ]; then
     for h in $(existing_order); do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
