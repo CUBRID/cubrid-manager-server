@@ -45,10 +45,10 @@
 #     --no-start-ha                   prepare the new nodes but do not start HA on them
 #     --transfer-limit-mb <n>         send each backup at most <n> MB (MiB) per second (default 16, as the manual's
 #                                     scp -l 131072; 0: no limit) to spare the backup source's disk and network
-#     --name-resolution <cubrid_hosts|os_hosts>   how CUBRID finds the nodes by name (default cubrid_hosts: the job
-#                                     writes the names to every node's $CUBRID/conf/cubrid_hosts.conf and sets
-#                                     use_user_hosts=yes; os_hosts: the OS (/etc/hosts, DNS) as before, nothing written).
-#                                     A node already on use_user_hosts=yes makes it cubrid_hosts anyway.
+#     --name-resolution <auto|cubrid_hosts>   how CUBRID finds the nodes by name (default auto: the OS (/etc/hosts,
+#                                     DNS) as before, nothing written, unless a node is already on use_user_hosts=yes;
+#                                     cubrid_hosts, or such a node: the job writes the names to every node's
+#                                     $CUBRID/conf/cubrid_hosts.conf and sets use_user_hosts=yes)
 #     --node-ip <host>=<ipv4>         the address of a node (the one the manager logged in to); repeat
 #     --hosts-entry <name>=<ipv4>     the address of another name the nodes look up; repeat
 #     --confirm-full-restart          adding to a running HA group whose nodes take new host names: every node stops
@@ -2158,7 +2158,7 @@ ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo li
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 SERVICE_HB=yes REPL_SEC=300
 CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
-DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=cubrid_hosts NODE_IP_ARG=() HOSTS_ARG=()
+DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=auto NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
     --job-dir) JOB_DIR=$2; shift 2 ;;
@@ -2809,7 +2809,7 @@ parse_inputs() {
   case ${hm,,} in on|yes|replica) HA_PORT_ID=${hpc:-59901} ;; esac
   HA_PORT_ID=${HA_PORT_ID:-${hpc:-59901}}
   valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id (or ha_port_id of cubrid_ha.conf)"; return 1; }
-  case $NAME_RES in cubrid_hosts|os_hosts) ;; *) fail usage "bad --name-resolution $NAME_RES"; return 1 ;; esac
+  case $NAME_RES in auto|cubrid_hosts) ;; *) fail usage "bad --name-resolution $NAME_RES (auto or cubrid_hosts)"; return 1 ;; esac
   for s in "${NODE_IP_ARG[@]}"; do
     h=${s%%=*} p=${s#*=}
     valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --node-ip $s"; return 1; }
@@ -3166,17 +3166,41 @@ name_add() {   # name_add <name> <used_by>
 }
 node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a key (kv takes the first)
 
-name_check() {
-  local h k v x n ip info vals loop count cnt=0 all=("$L" "${EX_HOST[@]}" "${NEW_HOST[@]}") ask=()
-  local -A byn=() seen_ip=()
+# name_mode: how the nodes find each other by name, once every node was read: cubrid_hosts when asked for or when a
+# node is already on use_user_hosts=yes (its names come from cubrid_hosts.conf, so every node gets the file), else
+# os_hosts (/etc/hosts, DNS; nothing written)
+name_mode() {
+  [ -z "$NAME_USED" ] || return 0
+  local h
   NAME_USED=$NAME_RES
-  for h in "${all[@]}"; do
+  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
     is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || continue
     if [ "$NAME_USED" != cubrid_hosts ]; then
       NAME_USED=cubrid_hosts
       WARN+=("$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node")
     fi
   done
+  [ "$NAME_USED" = cubrid_hosts ] || NAME_USED=os_hosts
+}
+# os_names_check: with os_hosts every node has to find every node's name (nothing is written for them); a node that
+# cannot refuses the job (precheck_failed, OS_NAME_NODE). After the node checks (name_mode needs every node)
+OS_NAME_NODE=""
+os_names_check() {
+  name_mode
+  [ "$NAME_USED" = os_hosts ] || return 0
+  local h
+  for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+    OS_NAME_NODE=$h
+    on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
+    [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
+  done
+  OS_NAME_NODE=""
+}
+
+name_check() {
+  local h k v x n ip info vals loop count cnt=0 all=("$L" "${EX_HOST[@]}" "${NEW_HOST[@]}") ask=()
+  local -A byn=() seen_ip=()
+  name_mode
   for h in "${all[@]}"; do name_add "$h" ha_node; done
   name_add localhost localhost
   for x in "${EXTRA_NAMES[@]}"; do name_add "$x" request; done
@@ -3557,11 +3581,6 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   env_match "$h" "$cb"
   local servers
   servers=$(kv "$OUT" SERVERS)
-  # with cubrid_hosts the names come from the job's table (name_check), so a name the OS does not know is no refusal
-  if [ "$NAME_RES" = os_hosts ] && [ "$PARTIAL" = 0 ]; then
-    on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
-    [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
-  fi
   if [ "$kind" = existing ]; then
     local info=${NODE_INFO[$h]}
     [ "$(kv "$info" HA_NODE_LIST)" = "$NODE_LIST" ] || { fail precheck_failed "$h: ha_node_list is $(kv "$info" HA_NODE_LIST), this server has $NODE_LIST (they must be the same, in the same order)"; return 1; }
@@ -6667,6 +6686,7 @@ if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = c
     ck_end fail
   fi
   if [ "$ACTION" = check_options ]; then
+    os_names_check || { ck_err "$FAIL_CODE" "$OS_NAME_NODE" "$FAIL_MSG"; [ -n "$OS_NAME_NODE" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"; ck_end fail; }
     name_check
     archive_check
     fr_decide
@@ -6718,6 +6738,17 @@ for i in "${!S_ID[@]}"; do
     finish fail
   fi
 done
+# names through the OS: every node has to find them (decided now that every node was read)
+if [ ${#ENV_MISMATCH[@]} -eq 0 ] && ! os_names_check; then
+  jd_check_fail "the name check${OS_NAME_NODE:+ on $OS_NAME_NODE}"
+  for i in "${!S_ID[@]}"; do
+    [ "${S_ID[$i]}" = node_check ] && [ "${S_NODE[$i]}" = "$OS_NAME_NODE" ] || continue
+    step_set "$i" failed "$FAIL_MSG"; fill_fail "$i"
+  done
+  [ -n "$OS_NAME_NODE" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"
+  JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE")
+  finish fail
+fi
 jd_after_checks
 if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
   ENV_FAIL_MSG=$(env_mismatch_msg)
