@@ -575,7 +575,7 @@ static const char *async_capable_tasks[] =
 /*
  * task names that may be cancelled while their utility runs. Each of them is
  * also in async_capable_tasks [] and runs its utility with
- * run_task_utility () (cm_job_task.cpp).
+ * run_cancellable_task () (cm_job_task.cpp).
  */
 static const char *cancellable_tasks[] =
 {
