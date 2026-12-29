@@ -2887,7 +2887,9 @@ D=() NODE_LIST="" REPLICA_LIST="" SYNC_MODE="" HA_CONF_LOCAL="" UP_BEFORE=() OTH
 SRC_STATE=master
 NEW_SLAVES=() NEW_REPLICAS=()
 declare -A DB_VOL=() DB_LOG=() DB_LOB=() DB_HOSTS=() PK_STATUS=() PK_TABLES=() PK_MSG=()
-WARN=()
+WARN=() WARN_C=() WARN_N=()
+# warn <code> <node> <message>: a warning (the plan's warnings are the messages; check.json has code and node too)
+warn() { WARN+=("$3"); WARN_C+=("$1"); WARN_N+=("$2"); }
 
 st_precheck() {
   local want_master=$MASTER_HOST
@@ -2940,7 +2942,7 @@ st_precheck() {
     [ -n "$MASTER_HOST" ] || { fail precheck_failed "no master in the heartbeat list here: $(printf '%s\n' "$OUT" | grep -E '^[[:space:]]*Node ' | tr -s ' ' | tr '\n' ';')"; return 1; }
     [[ " $(list_hosts "$NODE_LIST") " == *" $MASTER_HOST "* ]] || { fail precheck_failed "the master $MASTER_HOST is not in ha_node_list ($NODE_LIST)"; return 1; }
     if [ "$LOCAL_STATE" = replica ]; then
-      WARN+=("the backup source $L is a replica: the engine removes its archive logs freely (force_remove_log_archives=yes), so a long backup there can fail; for a large database run the job on the master or a slave")
+      warn backup_on_replica "$L" "the backup source $L is a replica: the engine removes its archive logs freely (force_remove_log_archives=yes), so a long backup there can fail; for a large database run the job on the master or a slave"
     fi
   fi
   if [ -n "$want_master" ] && [ "$want_master" != "$MASTER_HOST" ]; then
@@ -3004,7 +3006,7 @@ st_precheck() {
     read -r _ DB_VOL[$db] DB_HOSTS[$db] DB_LOG[$db] DB_LOB[$db] <<< "$line"
     valid_path "${DB_VOL[$db]:-x}" && valid_path "${DB_LOG[$db]:-x}" || { fail precheck_failed "databases.txt has no usable line for $db"; return 1; }
     if grep -qs "^$db[[:space:]]" "$CUBRID/conf/autobackupdb.conf" "$CUBRID/conf/autoaddvoldb.conf"; then
-      WARN+=("$db has automatic backup or volume adding set in the manager; avoid running them while this job runs")
+      warn manager_auto_jobs "$L" "$db has automatic backup or volume adding set in the manager; avoid running them while this job runs"
     fi
   done
   # how HA runs here before the job (the rollback's HA check); a single server has none
@@ -3017,11 +3019,11 @@ st_precheck() {
     IFS=$'\t' read -r _ st rest < <(awk -F'\t' -v d="$db" '$1 == d' "$JOB_DIR/pk_check" 2>/dev/null)
     case ${st:-} in
       ok) PK_STATUS[$db]=ok; PK_TABLES[$db]=$rest
-          [ -n "$rest" ] && WARN+=("$db: tables without a primary key are not replicated: $rest") ;;
+          [ -n "$rest" ] && warn pk_missing "$L" "$db: tables without a primary key are not replicated: $rest" ;;
       partial) PK_STATUS[$db]=partial; PK_TABLES[$db]=$rest
-          WARN+=("$db: not a dba account, only part of the tables checked${rest:+; without a primary key: $rest}") ;;
-      failed) PK_STATUS[$db]=failed; PK_MSG[$db]=$rest; WARN+=("$db: primary keys not checked ($rest)") ;;
-      *) PK_STATUS[$db]=not_logged_in; WARN+=("$db: primary keys not checked (not logged in)") ;;
+          warn pk_partial "$L" "$db: not a dba account, only part of the tables checked${rest:+; without a primary key: $rest}" ;;
+      failed) PK_STATUS[$db]=failed; PK_MSG[$db]=$rest; warn pk_check_failed "$L" "$db: primary keys not checked ($rest)" ;;
+      *) PK_STATUS[$db]=not_logged_in; warn pk_not_logged_in "$L" "$db: primary keys not checked (not logged in)" ;;
     esac
   done
   BK_PATH=${BK_PATH:-$CUBRID_DATABASES}; BK_PATH=${BK_PATH%/}; [[ $BK_PATH == */ha_add_nodes_backup ]] || BK_PATH+=/ha_add_nodes_backup
@@ -3040,7 +3042,7 @@ st_precheck() {
   fi
   local noest=()
   for db in "${D[@]}"; do [ -n "${DB_EST[$db]:-}" ] || noest+=("$db"); done
-  [ ${#noest[@]} -eq 0 ] || WARN+=("the used size of ${noest[*]} could not be read (cubrid spacedb): the plan shows only the size of the volume folder")
+  [ ${#noest[@]} -eq 0 ] || warn db_size_unknown "$L" "the used size of ${noest[*]} could not be read (cubrid spacedb): the plan shows only the size of the volume folder"
   [ "${free:-0}" -gt "$need" ] || { fail no_room "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
   for i in "${!NEW_HOST[@]}"; do NODE_LOCAL[${NEW_HOST[$i]}]=0; done
@@ -3078,7 +3080,7 @@ ARV_CHECK=()   # "db<TAB>force<TAB>max<TAB>count<TAB>per hour<TAB>window s<TAB>s
 # archive that is really gone fails S14 (archive_gone).
 archive_check() {
   local line db force max cnt first last per win need st msg
-  on_node "$MASTER_HOST" 60 0 archive_info "${D[@]}" || { WARN+=("the master's archive logs could not be checked: $(one_line "$OUT" | cut -c1-200)"); return 0; }
+  on_node "$MASTER_HOST" 60 0 archive_info "${D[@]}" || { warn archive_check_failed "$MASTER_HOST" "the master's archive logs could not be checked: $(one_line "$OUT" | cut -c1-200)"; return 0; }
   # the window: the transfer at the limit (upper bound; 100 MB/s without a limit) and 10 minutes for backup, restore
   # and the first copy
   local rate=$(( TRANSFER_MB > 0 ? TRANSFER_MB * 1048576 : 104857600 )) others
@@ -3107,7 +3109,7 @@ archive_check() {
     fi
     [ "$force" = yes ] && [ "$max" != 2147483647 ] && [ "$st" = ok ] && { st=warn; msg="force_remove_log_archives=yes on the master: archives are removed beyond log_max_archives=$max whatever the slaves still need; $msg"; }
     ARV_CHECK+=("$db"$'\t'"$force"$'\t'"$max"$'\t'"$cnt"$'\t'"$per"$'\t'"$win"$'\t'"$st"$'\t'"$msg")
-    [ "$st" = warn ] && WARN+=("$db on $MASTER_HOST: $msg")
+    [ "$st" = warn ] && warn archive_warning "$MASTER_HOST" "$db on $MASTER_HOST: $msg"
   done <<< "$OUT"
 }
 
@@ -3123,7 +3125,7 @@ compare_env() {
     [ -n "$hc" ] && theirs=${theirs//$hc/\$CUBRID}
     [ "$mine" = "$theirs" ] && continue
     ENV_DIFF+=("$h"$'\t'"$key"$'\t'"$theirs"$'\t'"$mine")
-    WARN+=("$h: $key differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})")
+    warn env_differs "$h" "$h: $key differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})"
   done
 }
 
@@ -3174,7 +3176,7 @@ compare_ha_params() {
     mine=${a[$k]-}; theirs=${b[$k]-}
     [ "$mine" = "$theirs" ] && continue
     HA_DIFF+=("$h"$'\t'"$k"$'\t'"$theirs"$'\t'"$mine")
-    WARN+=("$h: cubrid_ha.conf $k differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})")
+    warn ha_param_differs "$h" "$h: cubrid_ha.conf $k differs from this server (there: ${theirs:-not set}; here: ${mine:-not set})"
   done
 }
 
@@ -3220,7 +3222,7 @@ name_mode() {
     is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" || continue
     if [ "$NAME_USED" != cubrid_hosts ]; then
       NAME_USED=cubrid_hosts
-      WARN+=("$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node")
+      warn user_hosts_in_use "$h" "$h already finds names with cubrid_hosts.conf (use_user_hosts=yes): the job writes the names to cubrid_hosts.conf on every node"
     fi
   done
   [ "$NAME_USED" = cubrid_hosts ] || NAME_USED=os_hosts
@@ -3260,7 +3262,7 @@ name_check() {
   done
   for k in "${H_NAMES[@]}"; do valid_name "${H_DISP[$k]}" && ask+=("${H_DISP[$k]}"); done
   for h in "${all[@]}"; do
-    if ! on_node "$h" 60 0 getent_ips "${ask[@]}"; then WARN+=("$h: the names could not be looked up there: $(w=$(call_why); [ "$CANCEL_KILLED" = 1 ] && w="cancelled"; printf '%s' "${w:-no output, exit $RC}")"); continue; fi
+    if ! on_node "$h" 60 0 getent_ips "${ask[@]}"; then warn name_lookup_failed "$h" "$h: the names could not be looked up there: $(w=$(call_why); [ "$CANCEL_KILLED" = 1 ] && w="cancelled"; printf '%s' "${w:-no output, exit $RC}")"; continue; fi
     while read -r x n ip; do [ "$x" = IP ] && [ "$ip" != - ] && byn["$h ${n,,}"]=$ip; done <<< "$OUT"
   done
   for k in "${H_NAMES[@]}"; do
@@ -3312,7 +3314,7 @@ name_check() {
         esac
         NAME_FAIL_MSG+="${NAME_FAIL_MSG:+; }${H_DISP[$k]}: ${H_MSG[$k]}"
       elif [ "${H_PROB[$k]}" != unresolved ] && [ "${H_PROB[$k]}" != invalid_name ]; then
-        WARN+=("${H_DISP[$k]}: ${H_MSG[$k]}")
+        warn "hosts_${H_PROB[$k]}" "" "${H_DISP[$k]}: ${H_MSG[$k]}"
       fi
     fi
   done
@@ -3363,7 +3365,7 @@ hosts_step() {
   log "$h cubrid_hosts.conf: added ${added:-nothing}, use_user_hosts was ${was:-no}"
   # row 200: the names were loaded, but a node not yet in HA cannot try its peer: said in the plan's warnings and log
   if [[ $OUT == *"PRETEST settings_only"* ]]; then
-    WARN+=("$h: cubrid_hosts.conf was loaded, but the peer name could not be tried there (HA is not on yet): it is tried when HA starts")
+    warn peer_not_tried "$h" "$h: cubrid_hosts.conf was loaded, but the peer name could not be tried there (HA is not on yet): it is tried when HA starts"
     log "$h: the new cubrid_hosts.conf loaded; the peer name was not tried (ha_mode is not on there yet)"
   fi
   # the full restart restarts this node's cub_master and broker: nothing left pending
@@ -3757,14 +3759,14 @@ pf_ports() {
     else
       got=$OUT; lt="$h:$CUBRID/tmp/ha_port_listen.$tag (pid $(printf '%s\n' "$lst" | sed -n 's/^LISTEN //p'), ends by itself after 90 s)"
       JOB[listener_left]+="${JOB[listener_left]:+; }$lt"; job_write
-      WARN+=("the port test listener on $h could not be stopped: $lt")
+      warn port_listener_left "$h" "the port test listener on $h could not be stopped: $lt"
     fi
     for x in $(existing_order); do
       [[ $got == *"GOT $tag-$x"* ]] || blocked+="$x -> $h UDP $up (nothing arrived); "
     done
   fi
   nc+="$h -> the existing nodes UDP $up (their cub_master holds the port); "
-  WARN+=("$h: HA ports not checked: ${nc%; }")
+  warn ports_not_checked "$h" "$h: HA ports not checked: ${nc%; }"
   if [ -n "$blocked" ]; then
     JOB[port_blocked]+="${JOB[port_blocked]:+; }${blocked%; }"; job_write
     pf_note "$h" "ports" port_blocked "${blocked%; }"
@@ -6635,7 +6637,7 @@ ck_info_options() {
     "$(name_nodes_json)" "$(hosts_table_json)" "$([ "$FR_NEED" = 1 ] && echo true || echo false)"
 }
 write_check() {   # write_check <ok|fail>: check.json of this stage
-  local stage=${ACTION#check_} node="" e c n m w first=1 tmp="$JOB_DIR/check.json.tmp"
+  local stage=${ACTION#check_} node="" e c n m i first=1 tmp="$JOB_DIR/check.json.tmp"
   [ "$ACTION" = check_node ] && node="${NEW_HOST[0]:-${EX_HOST[0]:-}}"
   {
     printf '{"interface":%s,"stage":%s,"node":%s,"result":%s,"errors":[' "$(json_str "$INTERFACE_VERSION")" "$(json_str "$stage")" \
@@ -6647,9 +6649,9 @@ write_check() {   # write_check <ok|fail>: check.json of this stage
     done
     printf '],"warnings":['
     first=1
-    for w in "${WARN[@]}"; do
+    for i in "${!WARN[@]}"; do
       [ $first = 1 ] || printf ','; first=0
-      printf '{"code":"","node":"","message":%s}' "$(json_str "$w")"
+      printf '{"code":%s,"node":%s,"message":%s}' "$(json_str "${WARN_C[$i]}")" "$(json_str "${WARN_N[$i]}")" "$(json_str "${WARN[$i]}")"
     done
     printf '],"info":'
     case $stage in
