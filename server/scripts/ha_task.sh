@@ -3266,6 +3266,15 @@ node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a ke
 # name_mode: how the nodes find each other by name, once every node was read: cubrid_hosts when asked for or when a
 # node is already on use_user_hosts=yes (its names come from cubrid_hosts.conf, so every node gets the file), else
 # os_hosts (/etc/hosts, DNS; nothing written)
+# hosts_code <problem>: the code of a name problem, the same as an error (cubrid_hosts) or a warning (os_hosts)
+hosts_code() {
+  case $1 in
+    unresolved|loopback) echo hosts_unresolved ;;
+    inconsistent) echo hosts_inconsistent ;;
+    conflict|ip_shared) echo hosts_conflict ;;
+    *) echo hosts_invalid ;;
+  esac
+}
 # name_auto: what --name-resolution auto comes to with these nodes (cubrid_hosts when one is on use_user_hosts=yes)
 name_auto() {
   local h
@@ -3364,15 +3373,10 @@ name_check() {
     if [ -n "${H_PROB[$k]}" ]; then
       cnt=$((cnt + 1))
       if [ "$NAME_USED" = cubrid_hosts ]; then
-        [ -n "$NAME_FAIL_CODE" ] || case ${H_PROB[$k]} in
-          unresolved|loopback) NAME_FAIL_CODE=hosts_unresolved ;;
-          inconsistent) NAME_FAIL_CODE=hosts_inconsistent ;;
-          conflict|ip_shared) NAME_FAIL_CODE=hosts_conflict ;;
-          *) NAME_FAIL_CODE=hosts_invalid ;;
-        esac
+        [ -n "$NAME_FAIL_CODE" ] || NAME_FAIL_CODE=$(hosts_code "${H_PROB[$k]}")
         NAME_FAIL_MSG+="${NAME_FAIL_MSG:+; }${H_DISP[$k]}: ${H_MSG[$k]}"
       elif [ "${H_PROB[$k]}" != unresolved ] && [ "${H_PROB[$k]}" != invalid_name ]; then
-        warn "hosts_${H_PROB[$k]}" "" "${H_DISP[$k]}: ${H_MSG[$k]}"
+        warn "$(hosts_code "${H_PROB[$k]}")" "" "${H_DISP[$k]}: ${H_MSG[$k]}"
       fi
     fi
   done
