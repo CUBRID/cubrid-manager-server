@@ -25,15 +25,20 @@
 #   ha_task.sh --ssh-prepare ... / --ssh-classify ...   host keys and login method of the nodes before the manager's
 #                                                 logins, and the code of a failed ssh call (ssh helper modes, below)
 #
-#   ha_task.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
+#   ha_task.sh <action> --job-dir <dir> [--ssh-config <file>] --node-script-sha256 <hex> [--cms-port <n>] [options]
+#     action: check_server, check_node, check_options, plan, run (the options below but --abandon-node,
+#     --overwrite-changed, --confirm-abandon-unchecked), rollback (only those three), cleanup (none). rollback and
+#     cleanup read the job's own options from <job dir>/args (the manager writes it when a plan or run starts) and
+#     cleanup the kept folders from its job file. An option another action does not take, or a value that is missing
+#     or starts with "-", is refused (invalid_request)
 #     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
 #                                     master of its heartbeat list); when given it has to be that node
 #     --db <db>                       (single server only) a database to put into HA; repeat for more
 #     --confirm-master-restart        (single server) the running databases restart
 #     --confirm-other-db-restart      (single server) databases staying single but running restart too
 #     --confirm-new-node-db-restart   other databases running on a new node restart (they stay single)
-#     --new <slave|replica>:<host>:<port>:<user>[:<fingerprint>]       a new node; repeat
-#     --existing <host>:<port>:<user>[:<fingerprint>]                  an existing node of the group; repeat
+#     --new <slave|replica>:<host>:<port>:<user>       a new node; repeat
+#     --existing <host>:<port>:<user>                  an existing node of the group; repeat
 #     --repl-log-home <path>          new nodes' replication log folder (default: this server's ha_copy_log_base, or
 #                                     $CUBRID_DATABASES; it has to be the same as this server's)
 #     --backup-path <path>            the backup goes under <path>/ha_add_nodes_backup (default <path>: $CUBRID_DATABASES)
@@ -55,14 +60,15 @@
 #                                     (heartbeat stop, databases, broker, gateway, cub_master; the manager keeps running) and starts again from the old master
 #     --repl-verify-sec <n>           each new node has to apply the master's log up to where it was when the check
 #                                     started within <n> seconds (default 300, 30 or more)
-#     --service-heartbeat <yes|no>    the nodes this job sets up (the promoted server, the new nodes) get heartbeat in
-#                                     cubrid.conf [service] service= (yes, the default) or not (no)
-#     --keep <host>:<path>            (cleanup) an old database folder a successful job kept aside; repeat
+#     --no-service-heartbeat          the nodes this job sets up (the promoted server, the new nodes) do not get
+#                                     heartbeat in cubrid.conf [service] service= (without it they do)
 #     --confirm-old-records-removal   (run) remove what an earlier node of a name being added left on the nodes (its
 #                                     log copy folders and applied positions, the plan's old_records), as the manual's
 #                                     steps for removing a slave do, before the backup
 #     --overwrite-changed             (rollback) put back the copies from before the job also over files that were
 #                                     changed after it (changed_after_job); each is kept as <file>.changed.<tag> first
+#     --abandon-node <host>           (rollback) a node gone for good: its undo lines are left and listed; repeat
+#     --confirm-abandon-unchecked     (rollback) abandon a node even when this server cannot check that it is gone
 #     --dba-passwords-fd5             (run) the dba password of each database comes on descriptor 5 from the manager
 #     --db-accounts-fd5               (check_server, plan) a database account per database for the primary key check
 #                                     comes on descriptor 5 from the manager
@@ -2155,57 +2161,93 @@ IN_ROLLBACK=0
 # it waits for (that start is ended there); the job ends as rollback_cancelled
 RB_CANCEL=0 RB_STOP_STEP="" RB_STOP_NODE=""
 
-usage() { echo "usage: $PROG <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options] (see the head of the file)"; }
+usage() { echo "usage: $PROG <check_server|check_node|check_options|plan|run|rollback|cleanup> --job-dir <dir> [--ssh-config <file>] --node-script-sha256 <hex> [options] (see the head of the file)"; }
 
 ACTION=${1:-}
 shift || true
+case $ACTION in
+  check_server|check_node|check_options|plan|run|rollback|cleanup) ;;
+  -h|--help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
 JOB_DIR="" SSH_CONFIG="" NODE_SHA="" MASTER_HOST="" HA_GROUP=cubrid HA_PORT_ID="" REPL_HOME="" BK_PATH="" RBK_PATH=""
 CONFIRM_RESTART=0 CONFIRM_OTHERS=0 CONFIRM_NEWDB=0 ROLLBACK_CONVERT=0 START_HA=1 AUTO_ROLLBACK=0 TRANSFER_MB=16
 CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 SERVICE_HB=yes REPL_SEC=300
-CONFIRM_OLDREC=0 DBA_PW_FD=0 DB_ACC_FD=0 OVERWRITE_CHANGED=0
+CONFIRM_OLDREC=0 DBA_PW_FD=0 DB_ACC_FD=0 OVERWRITE_CHANGED=0 CONFIRM_ABANDON_UNCHECKED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=auto NODE_IP_ARG=() HOSTS_ARG=()
-while [ $# -gt 0 ]; do
-  case $1 in
-    --job-dir) JOB_DIR=$2; shift 2 ;;
-    --ssh-config) SSH_CONFIG=$2; shift 2 ;;
-    --node-script-sha256) NODE_SHA=$2; shift 2 ;;
-    --master-host) MASTER_HOST=$2; shift 2 ;;
-    --db) DBS_ARG+=("$2"); shift 2 ;;
-    --confirm-master-restart) CONFIRM_RESTART=1; shift ;;
-    --confirm-other-db-restart) CONFIRM_OTHERS=1; shift ;;
-    --confirm-new-node-db-restart) CONFIRM_NEWDB=1; shift ;;
-    --new) NEW_SPEC+=("$2"); shift 2 ;;
-    --existing) EXIST_SPEC+=("$2"); shift 2 ;;
-    --abandon-node) ABANDON+=("$2"); shift 2 ;;
-    --repl-log-home) REPL_HOME=$2; shift 2 ;;
-    --backup-path) BK_PATH=$2; shift 2 ;;
-    --remote-backup-path) RBK_PATH=$2; shift 2 ;;
-    --ha-group) HA_GROUP=$2; shift 2 ;;
-    --ha-port-id) HA_PORT_ID=$2; shift 2 ;;
-    --rollback-convert) ROLLBACK_CONVERT=1; shift ;;
-    --auto-rollback) AUTO_ROLLBACK=1; shift ;;
-    --no-start-ha) START_HA=0; shift ;;
-    --transfer-limit-mb) TRANSFER_MB=$2; shift 2 ;;
-    --name-resolution) NAME_RES=$2; shift 2 ;;
-    --node-ip) NODE_IP_ARG+=("$2"); shift 2 ;;
-    --hosts-entry) HOSTS_ARG+=("$2"); shift 2 ;;
-    --confirm-full-restart) CONFIRM_FULL=1; shift ;;
-    --cms-port) CMS_PORT=$2; shift 2 ;;
-    --repl-verify-sec) REPL_SEC=$2; shift 2 ;;
-    --service-heartbeat) SERVICE_HB=$2; shift 2 ;;
-    --keep) KEEP_ARG+=("$2"); shift 2 ;;
-    --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
-    --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
-    --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
-    --db-accounts-fd5) DB_ACC_FD=1; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
-  esac
-done
-case $ACTION in check_server|check_node|check_options|plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
+# USAGE_ERR: the first argument error. Once the job folder is known nothing exits here: the job refuses it as
+# invalid_request after it holds the lock (a rollback or cleanup leaves the job as it was)
+USAGE_ERR=""
+uerr() { [ -n "$USAGE_ERR" ] || USAGE_ERR=$1; }
+# J: what the checks, plan and run take (and what plan and run keep in <job dir>/args); RB: what a rollback takes;
+# CMS: the manager's own, taken by every action, once each
+J_ARGS=" --master-host --db --new --existing --node-ip --hosts-entry --repl-log-home --backup-path --remote-backup-path --ha-group --ha-port-id --transfer-limit-mb --repl-verify-sec --name-resolution --no-start-ha --no-service-heartbeat --auto-rollback --rollback-convert --confirm-master-restart --confirm-other-db-restart --confirm-new-node-db-restart --confirm-full-restart --confirm-old-records-removal "
+RB_ARGS=" --abandon-node --overwrite-changed --confirm-abandon-unchecked "
+CMS_ARGS=" --job-dir --ssh-config --node-script-sha256 --cms-port --dba-passwords-fd5 --db-accounts-fd5 "
+VAL_ARGS=" --job-dir --ssh-config --node-script-sha256 --cms-port --master-host --db --new --existing --node-ip --hosts-entry --repl-log-home --backup-path --remote-backup-path --ha-group --ha-port-id --transfer-limit-mb --repl-verify-sec --name-resolution --abandon-node "
+CMS_SEEN=" "
+# take_args <options taken> <1: the manager's own too (the command line), 0: not (the args file)> <arguments...>
+take_args() {
+  local ok=$1 cms=$2 a v; shift 2
+  while [ $# -gt 0 ]; do
+    a=$1; shift; v=""
+    if [[ $VAL_ARGS == *" $a "* ]]; then
+      if [ $# -eq 0 ] || [[ $1 == -* ]]; then uerr "$a needs a value"; continue; fi
+      v=$1; shift
+    fi
+    if [ "$cms" = 1 ] && [[ $CMS_ARGS == *" $a "* ]]; then
+      [[ $CMS_SEEN == *" $a "* ]] && { uerr "$a is given twice"; continue; }
+      CMS_SEEN+="$a "
+    elif [ "$cms" = 1 ] && { [ "$a" = -h ] || [ "$a" = --help ]; }; then
+      usage; exit 0
+    elif [[ $ok != *" $a "* ]]; then
+      if [[ "$J_ARGS$RB_ARGS$CMS_ARGS" == *" $a "* ]]; then uerr "$ACTION does not take $a"; else uerr "unknown argument $a"; fi
+      continue
+    fi
+    case $a in
+      --job-dir) JOB_DIR=$v ;;
+      --ssh-config) SSH_CONFIG=$v ;;
+      --node-script-sha256) NODE_SHA=$v ;;
+      --cms-port) CMS_PORT=$v ;;
+      --dba-passwords-fd5) DBA_PW_FD=1 ;;
+      --db-accounts-fd5) DB_ACC_FD=1 ;;
+      --master-host) MASTER_HOST=$v ;;
+      --db) DBS_ARG+=("$v") ;;
+      --new) NEW_SPEC+=("$v") ;;
+      --existing) EXIST_SPEC+=("$v") ;;
+      --node-ip) NODE_IP_ARG+=("$v") ;;
+      --hosts-entry) HOSTS_ARG+=("$v") ;;
+      --repl-log-home) REPL_HOME=$v ;;
+      --backup-path) BK_PATH=$v ;;
+      --remote-backup-path) RBK_PATH=$v ;;
+      --ha-group) HA_GROUP=$v ;;
+      --ha-port-id) HA_PORT_ID=$v ;;
+      --transfer-limit-mb) TRANSFER_MB=$v ;;
+      --repl-verify-sec) REPL_SEC=$v ;;
+      --name-resolution) NAME_RES=$v ;;
+      --no-start-ha) START_HA=0 ;;
+      --no-service-heartbeat) SERVICE_HB=no ;;
+      --auto-rollback) AUTO_ROLLBACK=1 ;;
+      --rollback-convert) ROLLBACK_CONVERT=1 ;;
+      --confirm-master-restart) CONFIRM_RESTART=1 ;;
+      --confirm-other-db-restart) CONFIRM_OTHERS=1 ;;
+      --confirm-new-node-db-restart) CONFIRM_NEWDB=1 ;;
+      --confirm-full-restart) CONFIRM_FULL=1 ;;
+      --confirm-old-records-removal) CONFIRM_OLDREC=1 ;;
+      --abandon-node) ABANDON+=("$v") ;;
+      --overwrite-changed) OVERWRITE_CHANGED=1 ;;
+      --confirm-abandon-unchecked) CONFIRM_ABANDON_UNCHECKED=1 ;;
+    esac
+  done
+}
+case $ACTION in
+  rollback) take_args "$RB_ARGS" 1 "$@" ;;
+  cleanup) take_args " " 1 "$@" ;;
+  *) take_args "$J_ARGS" 1 "$@" ;;
+esac
 # PARTIAL: check_server and check_node get only part of the nodes; the checks that need every node (and the new nodes'
 # names) are left to check_options, plan and run
 PARTIAL=0; case $ACTION in check_server|check_node) PARTIAL=1 ;; esac
@@ -2226,14 +2268,22 @@ if [ "$DBA_PW_FD" = 1 ] || [ "$DB_ACC_FD" = 1 ]; then
   _v=""; _k=""; _u=""; _t=""
   exec 5<&-
 fi
-[[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
-[[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || { echo "$PROG: bad --repl-verify-sec (30 or more)" >&2; exit 2; }
-case $SERVICE_HB in yes|no) ;; *) echo "$PROG: bad --service-heartbeat" >&2; exit 2 ;; esac
 # the job (task ha_task): its name in the job file
 JOB_KIND=add_nodes
 [ -n "$JOB_DIR" ] || { echo "$PROG: --job-dir is required" >&2; exit 2; }
 valid_path "$JOB_DIR" || { echo "$PROG: bad --job-dir" >&2; exit 2; }
 mkdir -p "$JOB_DIR" || exit 2
+# rollback and cleanup: the options of the job they work on (one per line, as the manager kept them)
+if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
+  if [ -r "$JOB_DIR/args" ]; then
+    mapfile -t _sa < "$JOB_DIR/args"
+    take_args "$J_ARGS" 0 "${_sa[@]}"
+  else
+    uerr "the job's options ($JOB_DIR/args) cannot be read"
+  fi
+fi
+[[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || uerr "bad --transfer-limit-mb $TRANSFER_MB"
+[[ $REPL_SEC =~ ^[0-9]{1,5}$ ]] && [ "$REPL_SEC" -ge 30 ] || uerr "bad --repl-verify-sec $REPL_SEC (30 or more)"
 UUID=$(basename "$JOB_DIR")
 TAG="$UUID"
 LOG="$JOB_DIR/log"
@@ -2803,21 +2853,23 @@ declare -A GIVEN_IP=()
 EXTRA_NAMES=()   # --hosts-entry names: in the table even when no node looks them up
 ipv4_ok() { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ]; }
 parse_inputs() {
-  local s r h p u
+  local s r h p u x
   for s in "${NEW_SPEC[@]}"; do
-    IFS=: read -r r h p u _ <<< "$s"
-    [ "$r" = slave ] || [ "$r" = replica ] || { fail usage "bad --new $s (role slave or replica)"; return 1; }
-    valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail usage "bad --new $s"; return 1; }
+    IFS=: read -r r h p u x <<< "$s"
+    [ -z "$x" ] || { fail invalid_request "bad --new $s (<slave|replica>:<host>:<port>:<user>)"; return 1; }
+    [ "$r" = slave ] || [ "$r" = replica ] || { fail invalid_request "bad --new $s (role slave or replica)"; return 1; }
+    valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail invalid_request "bad --new $s"; return 1; }
     NEW_ROLE+=("$r"); NEW_HOST+=("$h"); NEW_PORT+=("$p"); NEW_USER+=("$u")
   done
   for s in "${EXIST_SPEC[@]}"; do
-    IFS=: read -r h p u _ <<< "$s"
-    valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail usage "bad --existing $s"; return 1; }
+    IFS=: read -r h p u x <<< "$s"
+    [ -z "$x" ] || { fail invalid_request "bad --existing $s (<host>:<port>:<user>)"; return 1; }
+    valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail invalid_request "bad --existing $s"; return 1; }
     EX_HOST+=("$h"); EX_PORT+=("$p"); EX_USER+=("$u")
   done
-  for s in "${DBS_ARG[@]}"; do valid_name "$s" || { fail usage "bad --db $s"; return 1; }; done
+  for s in "${DBS_ARG[@]}"; do valid_name "$s" || { fail invalid_request "bad --db $s"; return 1; }; done
   for s in "$REPL_HOME" "$BK_PATH" "$RBK_PATH"; do
-    [ -z "$s" ] || valid_path "$s" || { fail usage "bad path $s"; return 1; }
+    [ -z "$s" ] || valid_path "$s" || { fail invalid_request "bad path $s"; return 1; }
   done
   # ha_port_id: in a running HA group the one of cubrid_ha.conf here, 59901 when it has none (what its heartbeat uses;
   # a job adding nodes does not change it, so the port checks use it, not --ha-port-id); a single server becoming the
@@ -2827,25 +2879,25 @@ parse_inputs() {
   hm=$(ha_mode_of)
   case ${hm,,} in on|yes|replica) HA_PORT_ID=${hpc:-59901} ;; esac
   HA_PORT_ID=${HA_PORT_ID:-${hpc:-59901}}
-  valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail usage "bad --ha-group or --ha-port-id (or ha_port_id of cubrid_ha.conf)"; return 1; }
-  case $NAME_RES in auto|cubrid_hosts) ;; *) fail usage "bad --name-resolution $NAME_RES (auto or cubrid_hosts)"; return 1 ;; esac
+  valid_name "$HA_GROUP" && [[ $HA_PORT_ID =~ ^[0-9]{1,5}$ ]] || { fail invalid_request "bad --ha-group or --ha-port-id (or ha_port_id of cubrid_ha.conf)"; return 1; }
+  case $NAME_RES in auto|cubrid_hosts) ;; *) fail invalid_request "bad --name-resolution $NAME_RES (auto or cubrid_hosts)"; return 1 ;; esac
   for s in "${NODE_IP_ARG[@]}"; do
     h=${s%%=*} p=${s#*=}
-    valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --node-ip $s"; return 1; }
-    [[ " ${NEW_HOST[*]} ${EX_HOST[*]} " == *" $h "* ]] || { fail usage "--node-ip $h: not a node of the job"; return 1; }
+    valid_name "$h" && ipv4_ok "$p" || { fail invalid_request "bad --node-ip $s"; return 1; }
+    [[ " ${NEW_HOST[*]} ${EX_HOST[*]} " == *" $h "* ]] || { fail invalid_request "--node-ip $h: not a node of the job"; return 1; }
     GIVEN_IP[${h,,}]=$p
   done
   for s in "${HOSTS_ARG[@]}"; do
     EXTRA_NAMES+=("${s%%=*}")
     h=${s%%=*} p=${s#*=}
-    valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --hosts-entry $s"; return 1; }
+    valid_name "$h" && ipv4_ok "$p" || { fail invalid_request "bad --hosts-entry $s"; return 1; }
     GIVEN_IP[${h,,}]=$p
   done
-  case $ACTION in check_options|plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
-  [ "$ACTION" != check_node ] || [ $(( ${#NEW_HOST[@]} + ${#EX_HOST[@]} )) -eq 1 ] || { fail usage "check_node checks one node (one --new or one --existing)"; return 1; }
+  case $ACTION in check_options|plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail invalid_request "no new node (--new)"; return 1; } ;; esac
+  [ "$ACTION" != check_node ] || [ $(( ${#NEW_HOST[@]} + ${#EX_HOST[@]} )) -eq 1 ] || { fail invalid_request "check_node checks one node (one --new or one --existing)"; return 1; }
   local all=" " x
   for x in "${NEW_HOST[@]}" "${EX_HOST[@]}"; do
-    [[ $all == *" $x "* ]] && { fail usage "$x is listed twice"; return 1; }
+    [[ $all == *" $x "* ]] && { fail invalid_request "$x is listed twice"; return 1; }
     all+="$x "
   done
   return 0
@@ -2907,7 +2959,7 @@ st_precheck() {
   # the value in any case, as the engine takes it
   case ${mode,,} in
     on|yes)
-      [ ${#DBS_ARG[@]} -eq 0 ] || { fail usage "--db is for a single server; here the databases are ha_db_list"; return 1; }
+      [ ${#DBS_ARG[@]} -eq 0 ] || { fail invalid_request "--db is for a single server; here the databases are ha_db_list"; return 1; }
       NODE_LIST=$(kv "$OUT" HA_NODE_LIST); REPLICA_LIST=$(kv "$OUT" HA_REPLICA_LIST); SYNC_MODE=$(kv "$OUT" HA_SYNC)
       read -ra D <<< "$(kv "$OUT" HA_DB_LIST | tr ',:' '  ')"
       [ ${#D[@]} -ge 1 ] || { fail precheck_failed "ha_db_list is empty"; return 1; }
@@ -2920,7 +2972,7 @@ st_precheck() {
       done
       ;;
     replica)
-      [ ${#DBS_ARG[@]} -eq 0 ] || { fail usage "--db is for a single server; here the databases are ha_db_list"; return 1; }
+      [ ${#DBS_ARG[@]} -eq 0 ] || { fail invalid_request "--db is for a single server; here the databases are ha_db_list"; return 1; }
       NODE_LIST=$(kv "$OUT" HA_NODE_LIST); REPLICA_LIST=$(kv "$OUT" HA_REPLICA_LIST); SYNC_MODE=$(kv "$OUT" HA_SYNC)
       read -ra D <<< "$(kv "$OUT" HA_DB_LIST | tr ',:' '  ')"
       [ ${#D[@]} -ge 1 ] || { fail precheck_failed "ha_db_list is empty"; return 1; }
@@ -2952,9 +3004,9 @@ st_precheck() {
     [ "${NEW_ROLE[$i]}" = slave ] && NEW_SLAVES+=("${NEW_HOST[$i]}") || NEW_REPLICAS+=("${NEW_HOST[$i]}")
   done
   if [ "$LOCAL_STATE" = single ]; then
-    [ ${#DBS_ARG[@]} -ge 1 ] || { fail usage "this server is not HA: give the databases to put into HA with --db"; return 1; }
+    [ ${#DBS_ARG[@]} -ge 1 ] || { fail invalid_request "this server is not HA: give the databases to put into HA with --db"; return 1; }
     [ -z "$(kv "${NODE_INFO[$L]}" HA_NODE_LIST)" ] || { fail precheck_failed "cubrid_ha.conf already has ha_node_list; fix the HA settings by hand first"; return 1; }
-    [ ${#EX_HOST[@]} -eq 0 ] || { fail usage "a single server has no existing nodes"; return 1; }
+    [ ${#EX_HOST[@]} -eq 0 ] || { fail invalid_request "a single server has no existing nodes"; return 1; }
     D=("${DBS_ARG[@]}")
     for db in "${D[@]}"; do
       [ -z "$(conf_get "$CUBRID/conf/cubrid.conf" "[@$db]" ha_mode)" ] || { fail precheck_failed "cubrid.conf sets ha_mode in [@$db]; remove it first"; return 1; }
@@ -3897,7 +3949,7 @@ final_sync() {   # one value per ha_node_list node: the new slaves take the last
   printf '%s' "$s"
 }
 
-# service_after <host>: the [service] service= value the node gets (--service-heartbeat); empty: leave it as it is
+# service_after <host>: the [service] service= value the node gets (heartbeat unless --no-service-heartbeat); empty: leave it as it is
 # (no service= line there: CUBRID's own default applies, the job does not guess it)
 service_after() {
   local cur x out=() IFS=,
@@ -6116,7 +6168,7 @@ write_plan() {
       done
     fi
     printf ']}'
-    # cubrid.conf [service] service= of every node; "after" for the nodes the job sets up (--service-heartbeat)
+    # cubrid.conf [service] service= of every node; "after" for the nodes the job sets up (heartbeat unless --no-service-heartbeat)
     printf ',"service_heartbeat":{"setting":%s,"nodes":[' "$(json_str "$SERVICE_HB")"
     first3=1
     for x in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
@@ -6401,6 +6453,9 @@ fi
 # the job as it was, once the lock is held (another cleanup of the same job, refused busy, leaves this file alone): put
 # back if the cleanup is refused before it removes anything (cl_not_started)
 [ "$ACTION" = cleanup ] && { cp -f "$JOB_DIR/job" "$JOB_DIR/job.before_cleanup" 2>/dev/null || rm -f "$JOB_DIR/job.before_cleanup"; }
+# the arguments and descriptor 5 (refused here, with the lock held: a rollback or cleanup leaves the job as it was)
+[ -z "$USAGE_ERR" ] || { JOB[error]=invalid_request; JOB[message]="$USAGE_ERR"; finish fail; }
+[ -z "$FD5_BAD" ] || { JOB[error]=invalid_request; JOB[message]="$FD5_BAD"; finish fail; }
 # A5: only a successful job kept old databases aside; checked before anything is read (the job stays as it was)
 if [ "$ACTION" = cleanup ] && [ "${PREV_STATUS:-}" != success ]; then
   JOB[error]=not_success_job JOB[message]="only a successful job's kept databases can be removed"; finish fail
@@ -6418,7 +6473,6 @@ if [ -z "$NODE_SHA" ]; then
 fi
 
 if ! parse_inputs; then JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
-[ -z "$FD5_BAD" ] || { JOB[error]=invalid_request; JOB[message]="$FD5_BAD"; finish fail; }
 
 # rb_cl_version: this server's CUBRID version for node_login_check (plan and run read it in st_precheck)
 rb_cl_version() {
@@ -6556,6 +6610,7 @@ if [ "$ACTION" = cleanup ]; then
   removed=""
   declare -A cl_bad=()
   NODE_LOCAL[$L]=1
+  read -ra KEEP_ARG <<< "${JOB[kept]:-}"
   # the node scripts are checked before any of them runs; a node that fails keeps its folders (as a failed removal
   # does: the job stays successful, so the cleanup can be asked again), its reason in not_removed
   rb_cl_version || { JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
