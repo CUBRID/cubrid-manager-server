@@ -25,7 +25,7 @@
 
 #include "json/json.h"
 
-#if !defined(WINDOWS)
+#if !defined(WINDOWS) && !defined(AIX)
 int ext_ha_task (Json::Value &request, Json::Value &response);
 #endif
 

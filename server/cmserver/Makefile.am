@@ -71,11 +71,15 @@ cub_manager_SOURCES = \
         $(DBMT_DIR)/cm_smtp_client.cpp \
         $(DBMT_DIR)/cm_db_user_sql.cpp \
         $(DBMT_DIR)/cm_arg_limit.cpp \
-        $(DBMT_DIR)/cm_win_command_line.cpp \
-        $(DBMT_DIR)/cm_ha_add_nodes.cpp
-nodist_cub_manager_SOURCES = cm_ha_script_hash.h
+        $(DBMT_DIR)/cm_win_command_line.cpp
 cub_manager_CPPFLAGS = $(AM_CFLAGS) -DFSERVER_SLAVE -DJSON_SUPPORT -DEVENT__HAVE_OPENSSL -D_FILE_OFFSET_BITS=64 @EXTERNAL_INC@
-cub_manager_LDFLAGS = -lcubridcs @CMSTAT_LIB@ @CMDEP_LIB@ @EXTERNAL_LIB@ -lrt -lutil
+cub_manager_LDFLAGS = -lcubridcs @CMSTAT_LIB@ @CMDEP_LIB@ @EXTERNAL_LIB@ -lrt
+
+# The HA node-adding task is not built on AIX (no forkpty, no sha256sum): there ha_task is an undefined task
+if !BUILD_AIX
+cub_manager_SOURCES += $(DBMT_DIR)/cm_ha_add_nodes.cpp
+nodist_cub_manager_SOURCES = cm_ha_script_hash.h
+cub_manager_LDFLAGS += -lutil
 
 # The HA node-adding script ha_task.sh (one file, its modes chosen by arguments): its sha256 is built into cub_manager
 # (cm_ha_script_hash.h, as the CMake build makes it), and it is installed where the manager runs it from (share/cms)
@@ -95,3 +99,4 @@ hascript_SCRIPTS = $(HA_SCRIPT_DIR)/ha_task.sh
 # the manager refuses a script that others can change, or one in a folder they can change
 install-data-hook:
 	chmod 755 "$(DESTDIR)$(hascriptdir)" "$(DESTDIR)$(hascriptdir)/ha_task.sh"
+endif
