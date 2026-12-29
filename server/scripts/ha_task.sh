@@ -3156,6 +3156,16 @@ declare -A DB_VOL=() DB_LOG=() DB_LOB=() DB_HOSTS=() PK_STATUS=() PK_TABLES=() P
 WARN=() WARN_C=() WARN_N=()
 # warn <code> <node> <message>: a warning (the plan's warnings are the messages; check.json has code and node too)
 warn() { WARN+=("$3"); WARN_C+=("$1"); WARN_N+=("$2"); }
+# warn_items_json: the warnings as [{code, node, message}] (check.json's warnings, the plan's warning_items)
+warn_items_json() {
+  local i first=1
+  printf '['
+  for i in "${!WARN[@]}"; do
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"code":%s,"node":%s,"message":%s}' "$(json_str "${WARN_C[$i]}")" "$(json_str "${WARN_N[$i]}")" "$(json_str "${WARN[$i]}")"
+  done
+  printf ']'
+}
 
 st_precheck() {
   local want_master=$MASTER_HOST
@@ -6410,7 +6420,7 @@ write_plan() {
       printf '{"host":%s,"service":%s,"after":%s}' "$(json_str "$x")" "$(json_str "$cur")" "$(json_str "$after")"
     done
     printf ']}'
-    printf ',"warnings":%s,"auto_rollback":%s,"steps":[' "$(json_arr "${WARN[@]}")" "$(auto_rollback_json)"
+    printf ',"warnings":%s,"warning_items":%s,"auto_rollback":%s,"steps":[' "$(json_arr "${WARN[@]}")" "$(warn_items_json)" "$(auto_rollback_json)"
     for i in "${!S_ID[@]}"; do
       [ "$i" = 0 ] || printf ','
       printf '{"no":%s,"stage":%s,"id":%s,"title":%s,"node":%s,"db":%s,"actor":"script"}' "$((i + 1))" "$(json_str "${S_STAGE[$i]}")" \
@@ -7008,13 +7018,7 @@ write_check() {   # write_check <ok|fail>: check.json of this stage
       [ $first = 1 ] || printf ','; first=0
       printf '{"code":%s,"node":%s,"message":%s,"action":%s}' "$(json_str "$c")" "$(json_str "$n")" "$(json_str "$m")" "$(json_str "$(action_for "$c")")"
     done
-    printf '],"warnings":['
-    first=1
-    for i in "${!WARN[@]}"; do
-      [ $first = 1 ] || printf ','; first=0
-      printf '{"code":%s,"node":%s,"message":%s}' "$(json_str "${WARN_C[$i]}")" "$(json_str "${WARN_N[$i]}")" "$(json_str "${WARN[$i]}")"
-    done
-    printf '],"info":'
+    printf '],"warnings":%s,"info":' "$(warn_items_json)"
     case $stage in
       server) ck_info_server ;;
       node) ck_info_node "$node" ;;
