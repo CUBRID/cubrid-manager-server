@@ -7,6 +7,7 @@ Permissions required to run this task: one of DBC, DBO
 * `confname` other than the listed names writes `$CUBRID/conf/<confname>`; a protected file such as `cm.pass` is refused (see [File Access](README.md#file-access)).
 * An existing executable file is not rewritten: `writing to an executable file is not allowed` (see [File Access](README.md#file-access)).
 * Writing `cm.conf` or `databases.txt` (`confname` `cmconf` or `databases`, or any other `confname` that names one of them) requires ADMIN. Other users get `The user don't have authority to execute the task: setsysparam for cm.conf or databases.txt (ADMIN is required)`. Reading them with `getallsysparam` is not changed.
+* Writing `cubrid_broker.conf` requires BRK (or ADMIN) in addition. Other users get `The user don't have authority to execute the task: setsysparam for cubrid_broker.conf (BRK is required)`. A user who has only BRK changes the file with [broker_setparam](broker_setparam.md).
 
 ## Request JSON Syntax
 

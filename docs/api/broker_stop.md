@@ -2,7 +2,7 @@
 
 The broker_stop interface will stop a specified broker.
 
-Permissions required to run this task: one of DBC, DBO, BRK
+Permissions required to run this task: BRK
 
 ## Request JSON Syntax
 

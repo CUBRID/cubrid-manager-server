@@ -1,0 +1,635 @@
+[
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcdbc",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bcdbc",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "yes",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcdbc",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied"
+ },
+ {
+  "task": "startbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "stopbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcdbc"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcdbo",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bcdbo",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcdbo",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied"
+ },
+ {
+  "task": "startbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "stopbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcdbo"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcnone",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_bcnone",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "none",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcnone",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied"
+ },
+ {
+  "task": "startbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "stopbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcnone"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcmonitor",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_bcmonitor",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "monitor",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcmonitor",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "denied"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied"
+ },
+ {
+  "task": "startbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "stopbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcmonitor"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcbrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bcbrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcbrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "stopbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success"
+ },
+ {
+  "task": "startbroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_sleep": 10
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcbrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcadmin",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bcadmin",
+  "password": "authtest1",
+  "authoritylist": {
+   "admin": "yes"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bcadmin",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bcadmin"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bccas",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_bccas",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "admin",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_bccas",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "broker_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_restart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "deletebroker",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_changer",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_start",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "shard_stop",
+  "token": "$CASE_LOGIN_TOKEN",
+  "shardname": "authtest_noshard",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "broker_setparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bccas"
+ }
+]

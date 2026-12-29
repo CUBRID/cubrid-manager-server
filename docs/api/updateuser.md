@@ -2,7 +2,7 @@
 
 Update database user information.
 
-Permissions required to run this task: DBO
+Permissions required to run this task: one of DBC, DBO
 
 ## Request JSON Syntax
 
