@@ -2876,6 +2876,10 @@ ha_status (Json::Value &request, Json::Value &response)
 	  status = "interrupted";	/* the script is gone without finishing: `rollback` can undo what it did */
 	  /* the watcher marks the job file; when it is gone too (killed, a reboot), this does */
 	  mark_interrupted (dir, job);
+	}
+      /* every time, from the job file (whoever marked it): status.json may still be from before (the watcher died too) */
+      if (status == "interrupted")
+	{
 	  cms ("interrupted", job["message"], job["error_action"]);
 	}
       /* the watcher does this when the script ends, unless it died itself. Not while the script still runs: it writes
