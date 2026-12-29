@@ -16,10 +16,10 @@
 #
 # ha_task.sh - promote a single database server to an HA master and/or add slaves and replicas to an HA group.
 #
-# One file, four modes (chosen before anything else runs; each mode runs only its own part and ends):
-#   ha_task.sh <plan|run|rollback|cleanup> ...   the job (options below), on the server the manager is on
+# One file, several modes (chosen before anything else runs; each mode runs only its own part and ends):
+#   ha_task.sh <action> ...                       the job (actions and options below), on the server the manager is on
 #   ha_task.sh --node                             one action on a node, the call on stdin (node mode, below)
-#   ha_task.sh --watch --ssh-config <file> --cp-dir <folder> -- <job arguments...>
+#   ha_task.sh --watch [--ssh-config <file> --cp-dir <folder>] -- <job arguments...>
 #                                                 runs the job and, however it ends, logs out of the nodes (watch mode)
 #   HA_TASK_MODE=askpass ha_task.sh <prompt>      SSH_ASKPASS for the manager's ssh logins (askpass mode)
 #   ha_task.sh --interactive [job options]       asks on this terminal and runs the stages as the manager does
@@ -458,13 +458,6 @@ node_undo_sha() {
     echo "SHA $sum $b $1"
     shift 2
   done
-}
-
-node_drop_backups() {   # node drop_backups <tag> <path>... : after success, remove the kept copies
-  local tag=$1 p
-  shift
-  for p in "$@"; do rm -f "$p.bak.$tag" "$p.new.$tag"; done
-  rm -f "$(journal_file)"
 }
 
 node_info() {
@@ -1404,7 +1397,6 @@ allowed() {
     sa_utils) names_ok "$@" ;;
     sha_files) [ $# -ge 1 ] && { for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     undo_sha) [ $# -ge 2 ] && [ $(( $# % 2 )) -eq 0 ] && while [ $# -ge 2 ]; do is_conf "$1" && tag_ok "$2" || return 1; shift 2; done ;;
-    drop_backups) tag_ok "$1" && { shift; for p in "$@"; do is_conf "$p" || return 1; done; } ;;
     mkdir) for p in "$@"; do valid_path "$p" && { under_backup "$p" || [ "$p" = "$(copy_base)" ]; } || return 1; done ;;
     recv|recv_size) valid_path "$1" && under_backup "$1" ;;
     remove) for p in "$@"; do valid_path "$p" && { under_backup "$p" || is_marked "$p" || is_copy_dir "$p" || in_journal "$p"; } || return 1; done ;;
@@ -1445,7 +1437,6 @@ node_dispatch() {
     port_listen_end) node_port_listen_end "$@" ;;
     port_probe) node_port_probe "$@" ;;
     undo_sha) node_undo_sha "$@" ;;
-    drop_backups) node_drop_backups "$@" ;;
     server_start) node_server_start "$@" ;;
     server_ensure) node_server_ensure "$@" ;;
     server_stop) node_server_stop "$@" ;;
@@ -1543,7 +1534,7 @@ action_for() {
     account_no_shell|remote_shell_failed) echo "Check the account's login shell on the node" ;;
     cubrid_not_found) echo "Give the account that has CUBRID installed" ;;
     node_script_missing) echo "Install the CUBRID package with the manager on the node" ;;
-    node_script_version_mismatch|version_mismatch) echo "Install the same CUBRID version on every node" ;;
+    version_mismatch) echo "Install the same CUBRID version on every node" ;;
     node_script_tampered) echo "Put back the packaged ha_task.sh and find out who changed it" ;;
     node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
@@ -1562,7 +1553,7 @@ action_for() {
     hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
     hosts_loopback) echo "A name has only a loopback address (127.x) on the nodes: give its real address (the node's IP, or a hosts entry), then run again" ;;
     hosts_ip_shared) echo "Two names have the same address, and cubrid_hosts.conf keeps one name per address: give each name its own address, then run again" ;;
-    hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename it or choose the OS name resolution" ;;
+    hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename the node" ;;
     name_pretest_failed) echo "CUBRID on that node could not use the new cubrid_hosts.conf (both files were put back): check the message and the node's name settings" ;;
     archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
     command_failed) echo "See the command and its message on the node" ;;
@@ -1581,14 +1572,19 @@ action_for() {
     verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
     copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
     master_start_stalled) echo "Another node tried to become the master while the old master was starting after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check the HA status and logs of the nodes. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
-    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
+    confirm_master_restart) echo "Confirm that the running databases of this server restart (confirm_master_restart), then run again" ;;
+    confirm_other_db_restart) echo "Confirm that the databases of this server that stay single but run restart too (confirm_other_db_restart), then run again" ;;
+    confirm_new_node_db_restart) echo "Confirm that the other databases running on the new node restart (confirm_new_node_db_restart), then run again" ;;
+    not_success_job) echo "Nothing to remove: only a job that ended successfully kept old databases aside" ;;
+    internal) echo "An error of ha_task.sh itself: keep the job folder and report it" ;;
+    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart), then run again" ;;
     restart_needed_for_names) echo "Run again with HA started, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
     master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
     old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
     confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
     dba_password_needed) echo "Give the dba password of each database in the plan's dba_password_needed (an empty one when dba has none)" ;;
     dba_login_failed) echo "Check the dba password of that database (nothing was removed; the job does not try again)" ;;
-    changed_after_job) echo "Files this job changed were changed again after it (changed_files: host:path): putting back the copies from before the job would lose those changes. Look at them first; then roll back again with overwrite_changed=yes (each such file is kept as <file>.changed.<tag> before the copy from before the job is put back; take the wanted changes from there afterwards), or edit them back to what the job left and roll back again" ;;
+    changed_after_job) echo "Files this job changed were changed again after it (changed_files: host:path): putting back the copies from before the job would lose those changes. Look at them first; then roll back again with overwrite_changed (each such file is kept as <file>.changed.<tag> before the copy from before the job is put back; take the wanted changes from there afterwards), or edit them back to what the job left and roll back again" ;;
     old_records_failed) echo "See the message: on that node remove what is left by hand (the folder, then DELETE FROM the apply info table WHERE copied_log_path = the path, with csql --sysadm, on a slave or replica with --write-on-standby too), then run again" ;;
     no_pty_tool) echo "Install the script command (util-linux) on this server: csql asks for the dba password only on a terminal, and script gives it one" ;;
     earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
@@ -2140,8 +2136,8 @@ status_json_write() {
   SJO+=",\"steps\":[$steps],\"step_count\":$n,\"step_no\":$cur"
   sj_kv step "${sid[cur]-}"; sj_kv step_node "${snode[cur]-}"; sj_kv step_db "${sdb[cur]-}"
   SJO+="}"
-  { printf '%s\n' "$SJO" > "$d/status.json.tmp.$$" && mv -f "$d/status.json.tmp.$$" "$d/status.json"; } 2>/dev/null \
-    || rm -f "$d/status.json.tmp.$$" 2>/dev/null
+  { printf '%s\n' "$SJO" > "$d/status.json.tmp.$BASHPID" && mv -f "$d/status.json.tmp.$BASHPID" "$d/status.json"; } 2>/dev/null \
+    || rm -f "$d/status.json.tmp.$BASHPID" 2>/dev/null
   return 0
 }
 
@@ -2199,9 +2195,10 @@ mark_interrupted() {
     fi
     at=${at:-before its first step}
   fi
-  # a plan changes nothing; a cleanup only removes the old database folders the job kept aside
-  case $(sed -n 's/^action=//p' "$f" | head -1) in
-    plan) tail="a plan changes nothing on the nodes" act="Run the plan again" ;;
+  # a plan or a check changes nothing; a cleanup only removes the old database folders the job kept aside
+  a=$(sed -n 's/^action=//p' "$f" | head -1)
+  case $a in
+    plan|check_server|check_node|check_options) tail="a $a changes nothing on the nodes" act="Run the $a again" ;;
     cleanup) tail="a cleanup only removes the old database folders the job kept aside, some may be gone already" act="Run the cleanup again: it removes the kept folders that are left" ;;
     *) tail="what it changed so far stays until it is rolled back"
        act="Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node" ;;
@@ -2840,7 +2837,7 @@ ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo li
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 SERVICE_HB=yes REPL_SEC=300
 CONFIRM_OLDREC=0 DBA_PW_FD=0 DB_ACC_FD=0 OVERWRITE_CHANGED=0 CONFIRM_ABANDON_UNCHECKED=0
-DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=auto NODE_IP_ARG=() HOSTS_ARG=()
+DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEPT=() NAME_RES=auto NODE_IP_ARG=() HOSTS_ARG=()
 # USAGE_ERR: the first argument error. Once the job folder is known nothing exits here: the job refuses it as
 # invalid_request after it holds the lock (a rollback or cleanup leaves the job as it was)
 USAGE_ERR=""
@@ -3512,8 +3509,8 @@ trap 'if [ "$RUN_DONE" = 1 ]; then RB_CANCEL=1; log "cancel requested: the autom
 
 # ------------------------------------------------ inputs
 
-NEW_HOST=() NEW_ROLE=() NEW_PORT=() NEW_USER=()
-EX_HOST=() EX_PORT=() EX_USER=() EX_ROLE=()
+NEW_HOST=() NEW_ROLE=() NEW_PORT=()
+EX_HOST=() EX_PORT=() EX_ROLE=()
 declare -A GIVEN_IP=()
 EXTRA_NAMES=()   # --hosts-entry names: in the table even when no node looks them up
 ipv4_ok() { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] && [ "${BASH_REMATCH[1]}" -le 255 ] && [ "${BASH_REMATCH[2]}" -le 255 ] && [ "${BASH_REMATCH[3]}" -le 255 ] && [ "${BASH_REMATCH[4]}" -le 255 ]; }
@@ -3524,13 +3521,13 @@ parse_inputs() {
     [ -z "$x" ] || { fail invalid_request "bad --new $s (<slave|replica>:<host>:<port>:<user>)"; return 1; }
     [ "$r" = slave ] || [ "$r" = replica ] || { fail invalid_request "bad --new $s (role slave or replica)"; return 1; }
     valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail invalid_request "bad --new $s"; return 1; }
-    NEW_ROLE+=("$r"); NEW_HOST+=("$h"); NEW_PORT+=("$p"); NEW_USER+=("$u")
+    NEW_ROLE+=("$r"); NEW_HOST+=("$h"); NEW_PORT+=("$p")
   done
   for s in "${EXIST_SPEC[@]}"; do
     IFS=: read -r h p u x <<< "$s"
     [ -z "$x" ] || { fail invalid_request "bad --existing $s (<host>:<port>:<user>)"; return 1; }
     valid_name "$h" && [[ $p =~ ^[0-9]{1,5}$ ]] && valid_name "$u" || { fail invalid_request "bad --existing $s"; return 1; }
-    EX_HOST+=("$h"); EX_PORT+=("$p"); EX_USER+=("$u")
+    EX_HOST+=("$h"); EX_PORT+=("$p")
   done
   for s in "${DBS_ARG[@]}"; do valid_name "$s" || { fail invalid_request "bad --db $s"; return 1; }; done
   for s in "$REPL_HOME" "$BK_PATH" "$RBK_PATH"; do
@@ -3603,7 +3600,7 @@ pk_check_all() {
 
 L=$(uname -n)
 LOCAL_STATE="" CASE_NO=0 VERSION=""
-D=() NODE_LIST="" REPLICA_LIST="" SYNC_MODE="" HA_CONF_LOCAL="" UP_BEFORE=() OTHERS_UP=() SINGLES=()
+D=() NODE_LIST="" REPLICA_LIST="" SYNC_MODE="" UP_BEFORE=() OTHERS_UP=() SINGLES=()
 SRC_STATE=master
 NEW_SLAVES=() NEW_REPLICAS=()
 declare -A DB_VOL=() DB_LOG=() DB_LOB=() DB_HOSTS=() PK_STATUS=() PK_TABLES=() PK_MSG=()
@@ -3719,16 +3716,16 @@ st_precheck() {
       [[ " $L ${want[*]} " != *" $h "* ]] || { fail precheck_failed "$h is already in the HA lists"; return 1; }
     done
     # the existing nodes in the order of the lists (slaves by priority, then replicas), whatever the input order
-    local oh=() op=() ou=() orl=() j
+    local oh=() op=() orl=() j
     for h in "${want[@]}"; do
       for j in "${!EX_HOST[@]}"; do
         [ "${EX_HOST[$j]}" = "$h" ] || continue
-        oh+=("$h"); op+=("${EX_PORT[$j]}"); ou+=("${EX_USER[$j]}")
+        oh+=("$h"); op+=("${EX_PORT[$j]}")
         if [ "$h" = "$MASTER_HOST" ]; then orl+=(master)
         elif [[ " $(list_hosts "$NODE_LIST") " == *" $h "* ]]; then orl+=(slave); else orl+=(replica); fi
       done
     done
-    EX_HOST=("${oh[@]}"); EX_PORT=("${op[@]}"); EX_USER=("${ou[@]}"); EX_ROLE=("${orl[@]}")
+    EX_HOST=("${oh[@]}"); EX_PORT=("${op[@]}"); EX_ROLE=("${orl[@]}")
   fi
   for db in "${D[@]}"; do
     local line
@@ -3920,7 +3917,7 @@ compare_ha_params() {
 NAME_USED=""
 H_NAMES=() H_ENTRIES=()   # lower-case keys in order; "name=ip" for hosts_write
 declare -A H_DISP=() H_USED=() H_IP=() H_BYNODE=() H_PROB=() H_MSG=() H_CONS=() F_LINE=() F_IP=()
-NAME_FAIL_CODE="" NAME_FAIL_MSG=""
+NAME_FAIL_CODE="" NAME_FAIL_MSG="" NAME_ERRS=()   # NAME_ERRS: "code<TAB>message" per name (check.json errors)
 RP_PLAN=()   # "host<TAB>reason codes" the plan expects (a cub_master that keeps running on the old content)
 
 is_yes() { case ${1,,} in yes|y|1|true|on) return 0 ;; esac; return 1; }
@@ -4056,6 +4053,7 @@ name_check() {
       if [ "$NAME_USED" = cubrid_hosts ]; then
         [ -n "$NAME_FAIL_CODE" ] || NAME_FAIL_CODE=$(hosts_code "${H_PROB[$k]}")
         NAME_FAIL_MSG+="${NAME_FAIL_MSG:+; }${H_DISP[$k]}: ${H_MSG[$k]}"
+        NAME_ERRS+=("$(hosts_code "${H_PROB[$k]}")"$'\t'"${H_DISP[$k]}: ${H_MSG[$k]}")
       elif [ "${H_PROB[$k]}" != unresolved ] && [ "${H_PROB[$k]}" != invalid_name ]; then
         warn "$(hosts_code "${H_PROB[$k]}")" "" "${H_DISP[$k]}: ${H_MSG[$k]}"
       fi
@@ -6636,7 +6634,7 @@ json_str() {
 # the failures that the automatic rollback leaves alone (status auto_rollback_note, plan auto_rollback.not_undone)
 AR_STALLED_WHY="master_start_stalled: another node tried to become the master while the old master was starting after the full restart; undoing would start the other nodes first and one of them would become the master, so the job stops there"
 AR_STATE_WHY="state_write_failed: the job's folder on this server cannot be written (its disk is full or read-only), and the undo log is kept there too; nothing is undone until there is room again"
-AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed=yes)"
+AR_CHANGED_WHY="changed_after_job: a file the job changed was changed again after it; putting back the copy from before the job would lose that change, so the user decides (rollback with overwrite_changed)"
 AR_BLOCKED_WHY="no_response or a lost connection under a command that may still run on a node: nothing is undone on top of it (rollback_blocked) until the command has ended there"
 AR_GONE_WHY="connection_gone: the connection to a node broke during the job, and the automatic rollback cannot log in to that node again (the passwords are used once for the logins and not kept): if that node has changes to undo, the other nodes are undone and that node waits for a rollback with the passwords (rollback_blocked); the restart of the HA group from the old master (it stops and starts every node) waits as well, so a group stopped by the job stays stopped until then (group_down)"
 # auto_rollback_json: the plan's view of the automatic rollback (run with auto_rollback=yes)
@@ -7002,7 +7000,7 @@ rb_not_started() {
   JOB[message]="${JOB[message_before_rollback]:+${JOB[message_before_rollback]}; }the rollback did not start ($code: $msg)"
   JOB[error_action]="The rollback did not start: $act${JOB[action_before_rollback]:+. Then, as before: ${JOB[action_before_rollback]}}"
   # no room for the new file: the job's own file comes back as it was (a rename needs no room), not the rollback's
-  job_write || mv -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/job" 2>/dev/null
+  job_write || { mv -f "$JOB_DIR/job.before_rollback" "$JOB_DIR/job" 2>/dev/null; status_json_write "$JOB_DIR"; }
   rm -f "$JOB_DIR/job.before_rollback"
   [ -s "$JOB_DIR/inflight.before_rollback" ] && mv -f "$JOB_DIR/inflight.before_rollback" "$JOB_DIR/inflight"
   lock_edit lock_free_fn
@@ -7019,7 +7017,7 @@ cl_not_started() {
   JOB=()
   while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_cleanup"
   JOB[cleanup_not_started]=$code JOB[cleanup_not_started_message]=$msg
-  job_write || mv -f "$JOB_DIR/job.before_cleanup" "$JOB_DIR/job" 2>/dev/null
+  job_write || { mv -f "$JOB_DIR/job.before_cleanup" "$JOB_DIR/job" 2>/dev/null; status_json_write "$JOB_DIR"; }
   rm -f "$JOB_DIR/job.before_cleanup"
   lock_edit lock_free_fn
   close_masters
@@ -7160,7 +7158,7 @@ if [[ $_kb =~ ^[0-9]+$ ]] && [ "$_kb" -lt 65536 ]; then
 fi
 # A5: only a successful job kept old databases aside; checked before anything is read (the job stays as it was)
 if [ "$ACTION" = cleanup ] && [ "${PREV_STATUS:-}" != success ]; then
-  JOB[error]=not_success_job JOB[message]="only a successful job's kept databases can be removed"; finish fail
+  JOB[error]=not_success_job JOB[message]="only a successful job's kept databases can be removed" JOB[error_action]=$(action_for not_success_job); finish fail
 fi
 [ "$ACTION" = cleanup ] && job_write
 # check_server reads this server only: no login. A rollback without one may only reach this server (every other node
@@ -7351,27 +7349,25 @@ if [ "$ACTION" = rollback ]; then
   finish rollback_failed
 fi
 if [ "$ACTION" = cleanup ]; then
-  # the old databases kept aside by a successful job: "kept" of its job file, given again by the manager
-  removed=""
+  # the old databases kept aside by a successful job: "kept" of its job file
   declare -A cl_bad=()
   NODE_LOCAL[$L]=1
-  read -ra KEEP_ARG <<< "${JOB[kept]:-}"
+  read -ra KEPT <<< "${JOB[kept]:-}"
   # the node scripts are checked before any of them runs; a node that fails keeps its folders (as a failed removal
   # does: the job stays successful, so the cleanup can be asked again), its reason in not_removed
   rb_cl_version || { JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
-  for k in "${KEEP_ARG[@]}"; do
+  for k in "${KEPT[@]}"; do
     h=${k%%:*}
     [ -n "${cl_bad[$h]+x}" ] || [ -n "${N_CUBRID[$h]:-}" ] || [ "$h" = "$L" ] && continue
     node_login_check "$h" || cl_bad[$h]=$FAIL_MSG
   done
   CL_BEGUN=1; rm -f "$JOB_DIR/job.before_cleanup"
-  for k in "${KEEP_ARG[@]}"; do
+  for k in "${KEPT[@]}"; do
     h=${k%%:*}; p=${k#*:}
     [[ $p == *".ha_add_nodes_"* ]] && valid_path "$p" || continue
     if [ -n "${cl_bad[$h]+x}" ]; then JOB[not_removed]="${JOB[not_removed]:+${JOB[not_removed]}; }$k (${cl_bad[$h]})"; continue; fi
-    on_node "$h" 600 0 remove "$p" && removed+=" $k"
+    on_node "$h" 600 0 remove "$p"
   done
-  JOB[removed]=$removed
   finish success
 fi
 
@@ -7573,7 +7569,7 @@ if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = c
     name_check
     archive_check
     fr_decide
-    [ -n "$NAME_FAIL_CODE" ] && ck_err "$NAME_FAIL_CODE" "" "$NAME_FAIL_MSG"
+    for e in "${NAME_ERRS[@]}"; do ck_err "${e%%$'\t'*}" "" "${e#*$'\t'}"; done
     [ -n "$FR_REFUSE" ] && ck_err restart_needed_for_names "" "$FR_REFUSE"
     [ ${#CK_ERR[@]} -eq 0 ] || ck_end fail
   fi
@@ -7669,16 +7665,16 @@ fi
 if [ "$ACTION" = plan ]; then finish success; fi
 
 if [ "$LOCAL_STATE" = single ]; then
-  [ "$CONFIRM_RESTART" = 1 ] || { JOB[error]=confirm_master_restart; JOB[message]="the running databases restart: ${UP_BEFORE[*]:-none}"; finish fail; }
+  [ "$CONFIRM_RESTART" = 1 ] || { JOB[error]=confirm_master_restart; JOB[message]="the running databases restart: ${UP_BEFORE[*]:-none}"; JOB[error_action]=$(action_for confirm_master_restart); finish fail; }
   if [ ${#OTHERS_UP[@]} -ge 1 ] && [ "$CONFIRM_OTHERS" != 1 ]; then
-    JOB[error]=confirm_other_db_restart; JOB[message]="also restart (staying single): ${OTHERS_UP[*]}"; finish fail
+    JOB[error]=confirm_other_db_restart; JOB[message]="also restart (staying single): ${OTHERS_UP[*]}"; JOB[error_action]=$(action_for confirm_other_db_restart); finish fail
   fi
 fi
 
 if [ "$START_HA" = 1 ] && [ "$CONFIRM_NEWDB" != 1 ]; then
   for h in "${NEW_HOST[@]}"; do
     if [ -n "${N_OTHERS_UP[$h]// /}" ]; then
-      JOB[error]=confirm_new_node_db_restart; JOB[message]="$h: also restart (staying single): ${N_OTHERS_UP[$h]}"; finish fail
+      JOB[error]=confirm_new_node_db_restart; JOB[message]="$h: also restart (staying single): ${N_OTHERS_UP[$h]}"; JOB[error_action]=$(action_for confirm_new_node_db_restart); finish fail
     fi
   done
 fi
