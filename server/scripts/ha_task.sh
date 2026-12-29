@@ -2163,7 +2163,7 @@ mode_is() { printf '%s\n' "$1" | grep -qxF "$2 $3"; }
 UNDO="$JOB_DIR/undo"
 undo_add() {   # undo_add <step no> <host> <kind> [args...] (no tabs in values)
   local n
-  n=$(( $(grep -c '^U' "$UNDO" 2>/dev/null || echo 0) + 1 ))
+  n=$(grep -c '^U' "$UNDO" 2>/dev/null); n=$(( ${n:-0} + 1 ))
   local IFS=$'\t'
   if ! printf 'U\t%s\t%s\t%s\t%s\n' "$n" "$1" "$2" "${*:3}" >> "$UNDO"; then
     UNDO_FAILED=1
