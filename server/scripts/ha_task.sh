@@ -74,7 +74,11 @@
 # hash of this file (the same file on every node).
 
 # build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
-SCRIPT_VERSION=5.0.0-20261223.1
+SCRIPT_VERSION=5.0.0-20261229.1
+# the interface between the manager and this file (arguments, result files): <major>.<minor>; the manager refuses a
+# script whose major differs from its own. The major goes up only when a meaning changes or goes
+INTERFACE_VERSION=1.0
+if [ "${1:-}" = --interface-version ]; then echo "$INTERFACE_VERSION"; exit 0; fi
 
 # =========================================================================== node mode
 # The node side of the job: one action per call on an HA node (or on this server), started by
@@ -1776,7 +1780,10 @@ while [ $# -gt 0 ]; do
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
   esac
 done
-case $ACTION in plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
+case $ACTION in check_server|check_node|check_options|plan|run|rollback|cleanup) ;; *) usage >&2; exit 2 ;; esac
+# PARTIAL: check_server and check_node get only part of the nodes; the checks that need every node (and the new nodes'
+# names) are left to check_options, plan and run
+PARTIAL=0; case $ACTION in check_server|check_node) PARTIAL=1 ;; esac
 # the dba passwords: read once into memory (never exported, never in JOB or the log), then the pipe is closed
 declare -A DBA_PW=()
 if [ "$DBA_PW_FD" = 1 ]; then
@@ -2399,7 +2406,8 @@ parse_inputs() {
     valid_name "$h" && ipv4_ok "$p" || { fail usage "bad --hosts-entry $s"; return 1; }
     GIVEN_IP[${h,,}]=$p
   done
-  case $ACTION in plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
+  case $ACTION in check_options|plan|run) [ ${#NEW_HOST[@]} -ge 1 ] || { fail usage "no new node (--new)"; return 1; } ;; esac
+  [ "$ACTION" != check_node ] || [ $(( ${#NEW_HOST[@]} + ${#EX_HOST[@]} )) -eq 1 ] || { fail usage "check_node checks one node (one --new or one --existing)"; return 1; }
   local all=" " x
   for x in "${NEW_HOST[@]}" "${EX_HOST[@]}"; do
     [[ $all == *" $x "* ]] && { fail usage "$x is listed twice"; return 1; }
@@ -2511,6 +2519,7 @@ st_precheck() {
     for h in $(list_hosts "$NODE_LIST"); do [ "$h" = "$L" ] || want+=("$h"); done
     [ -z "$REPLICA_LIST" ] || for h in $(list_hosts "$REPLICA_LIST"); do [ "$h" = "$L" ] || want+=("$h"); done
     for h in "${want[@]}"; do
+      [ "$PARTIAL" = 1 ] && continue
       [[ " ${EX_HOST[*]} " == *" $h "* ]] || { fail precheck_failed "$h is in this server's HA lists; give it with --existing so it learns the new nodes"; return 1; }
     done
     for h in "${EX_HOST[@]}"; do
@@ -2592,6 +2601,8 @@ check_ha_values() {
 
 # ------------------------------------------------ S2 node checks
 
+declare -A N_SCRIPT_VERSION=()   # each node's script version line (check_node shows it)
+PF_PATHS=()   # "host<TAB>path<TAB>writable true|false<TAB>free bytes<TAB>bytes needed on its filesystem" (check_node)
 declare -A N_CUBDB=() N_HOME=() N_MASTER=() N_COPYBASE=() N_OTHERS_UP=() N_OTHERS_REG=() NV=() NLG=() NLOB=()
 ENV_DIFF=() HA_DIFF=()   # "host<TAB>key<TAB>its value<TAB>this server's value" (warnings, plan env_diffs / ha_param_diffs)
 ENV_MISMATCH=()          # the same form: account and paths that differ from this server (refusal, plan env_mismatch)
@@ -3064,6 +3075,7 @@ READ
   fi
   local sv sh sv_l
   sv=$(kv "$v" SCRIPT_VERSION); sh=$(kv "$v" SELF_SHA256)
+  N_SCRIPT_VERSION[$h]=$sv
   sv_l=$(sed -n 's/^SCRIPT_VERSION=//p' "$NODE_SCRIPT_L" | head -1)
   [ -n "$sh" ] || { fail ssh_failed "$h: cannot read the node script ($(one_line "$v" | tail -c 200))"; return 1; }
   # the CUBRID build first (a different build has a different node script); then the hash alone decides
@@ -3130,7 +3142,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
   local servers
   servers=$(kv "$OUT" SERVERS)
   # with cubrid_hosts the names come from the job's table (name_check), so a name the OS does not know is no refusal
-  if [ "$NAME_RES" = os_hosts ]; then
+  if [ "$NAME_RES" = os_hosts ] && [ "$PARTIAL" = 0 ]; then
     on_node "$h" 60 0 resolve $(all_names) || { fail precheck_failed "$h: $OUT"; return 1; }
     [ -z "$(kv "$OUT" UNRESOLVED)" ] || { fail precheck_failed "$h cannot resolve: $(kv "$OUT" UNRESOLVED)"; return 1; }
   fi
@@ -3148,7 +3160,7 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
       fi
     done
     N_COPYBASE[$h]=$(kv "$info" HA_COPY_LOG_BASE); N_COPYBASE[$h]=${N_COPYBASE[$h]:-${N_CUBDB[$h]}}
-    stale_copies "$h" "${EX_ROLE[$(for k in "${!EX_HOST[@]}"; do [ "${EX_HOST[$k]}" = "$h" ] && echo "$k"; done)]}" || return 1
+    [ "$PARTIAL" = 1 ] || stale_copies "$h" "${EX_ROLE[$(for k in "${!EX_HOST[@]}"; do [ "${EX_HOST[$k]}" = "$h" ] && echo "$k"; done)]}" || return 1
     [ "$ACTION" = run ] && ha_before_note "$h"
   else
     # a new node must not be in an HA setup (another group would lose this node)
@@ -3354,8 +3366,10 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     earlier_busy "$L" || return 1
     sa_check "$L" $SA_L_SERVERS || return 1
     # this server too, then one refusal with the findings of every node (the existing nodes were checked in S2)
-    stale_copies "$L" "$LOCAL_STATE" || return 1
-    stale_report || return 1
+    if [ "$PARTIAL" = 0 ]; then
+      stale_copies "$L" "$LOCAL_STATE" || return 1
+      stale_report || return 1
+    fi
     on_node "$L" 30 0 writable "$BK_PATH" || { fail precheck_failed "cannot check whether $BK_PATH is writable: $(call_why)"; return 1; }
     if [[ $OUT != OK* ]]; then
       read -r _ path anc <<< "$OUT"
@@ -3373,7 +3387,7 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     fail port_mismatch "$h: cubrid_port_id is ${np:-1523}, $L has ${mp:-1523}; they must be the same"
     return 1
   fi
-  pf_ports "$h" || return 1
+  [ "$PARTIAL" = 1 ] || pf_ports "$h" || return 1
   r=$(rbk_root "$h")
   local paths=() x
   for x in "$r" "${N_HOME[$h]}" $(for db in "${D[@]}"; do printf '%s %s ' "${NV[$h/$db]}" "${NLG[$h/$db]}"; done); do
@@ -3407,6 +3421,10 @@ st_preflight() {   # <host>: L tries its backup folder; a new node its receiving
     lg=$(stat -c %s "${DB_LOG[$db]}/${db}_lgat" 2>/dev/null || echo 0)
     pf_room_add "${N_HOME[$h]}" "$lg" "the copy of $db's active log"
   done
+  local pst ppath pfree pmnt
+  while read -r pst ppath pfree pmnt; do
+    [ "$pst" = OK ] && PF_PATHS+=("$h"$'\t'"$ppath"$'\t'true$'\t'"$pfree"$'\t'"${fs_need[$pmnt]:-0}")
+  done <<< "$wout"
   local m roomb=""
   for m in "${!fs_need[@]}"; do
     [ "${fs_free[$m]:-0}" -gt "${fs_need[$m]}" ] || roomb+="$m: ${fs_free[$m]:-0} bytes free, about ${fs_need[$m]} needed (${fs_what[$m]}); "
@@ -5490,6 +5508,38 @@ diff_json() {   # diff_json "host<TAB>key<TAB>value<TAB>local value"... : [{"hos
   printf ']'
 }
 
+# name_nodes_json / hosts_table_json: the name part of the plan (check_options shows the same)
+name_nodes_json() {
+  local first3=1 nh ni
+  printf '['
+  for nh in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+    ni=${NODE_INFO[$nh]:-}
+    [ $first3 = 1 ] || printf ','; first3=0
+    printf '{"host":%s,"use_user_hosts":%s,"hosts_file":%s,"cub_master":%s,"ip":%s}' "$(json_str "$nh")" \
+      "$(is_yes "$(kv "$ni" USE_USER_HOSTS)" && echo true || echo false)" "$([ "$(kv "$ni" HOSTS_FILE)" = yes ] && echo true || echo false)" \
+      "$([ "$(kv "$ni" CUB_MASTER)" = yes ] && echo true || echo false)" "$([ -n "${GIVEN_IP[${nh,,}]:-}" ] && json_str "${GIVEN_IP[${nh,,}]}" || echo null)"
+  done
+  printf ']'
+}
+hosts_table_json() {
+  local first3=1 hk bn hn hv
+  printf '['
+  for hk in "${H_NAMES[@]}"; do
+    [ $first3 = 1 ] || printf ','; first3=0
+    printf '{"name":%s,"ip":%s,"used_by":%s,"ip_by_node":{' "$(json_str "${H_DISP[$hk]}")" \
+      "$([ -n "${H_IP[$hk]}" ] && json_str "${H_IP[$hk]}" || echo null)" "$(json_arr ${H_USED[$hk]})"
+    bn=1
+    for hv in ${H_BYNODE[$hk]}; do
+      hn=${hv%%=*}
+      [ $bn = 1 ] || printf ','; bn=0
+      printf '%s:%s' "$(json_str "$hn")" "$(json_str "${hv#*=}")"
+    done
+    printf '},"consistent":%s,"problem":%s,"message":%s}' "${H_CONS[$hk]}" \
+      "$([ -n "${H_PROB[$hk]}" ] && json_str "${H_PROB[$hk]}" || echo null)" "$(json_str "${H_MSG[$hk]}")"
+  done
+  printf ']'
+}
+
 write_plan() {
   local i h db first=1 tmp="$JOB_DIR/plan.tmp" final_n final_r k=${#D[@]}
   final_n=$(final_node_list); final_r=$(final_replica_list)
@@ -5602,33 +5652,10 @@ write_plan() {
         "$(json_str "${f8[0]}")" "$(json_str "${f8[1]}")" "${f8[2]}" "${f8[3]}" "$([ "${f8[4]}" = - ] && echo null || echo "${f8[4]}")" "${f8[5]}" "$(json_str "${f8[6]}")" "$(json_str "${f8[7]}")"
     done
     printf ']}'
-    printf ',"name_resolution":%s,"name_resolution_used":%s,"name_nodes":[' "$(json_str "$NAME_RES")" "$(json_str "$NAME_USED")"
-    local first3=1 nh ni
-    for nh in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
-      ni=${NODE_INFO[$nh]:-}
-      [ $first3 = 1 ] || printf ','; first3=0
-      printf '{"host":%s,"use_user_hosts":%s,"hosts_file":%s,"cub_master":%s,"ip":%s}' "$(json_str "$nh")" \
-        "$(is_yes "$(kv "$ni" USE_USER_HOSTS)" && echo true || echo false)" "$([ "$(kv "$ni" HOSTS_FILE)" = yes ] && echo true || echo false)" \
-        "$([ "$(kv "$ni" CUB_MASTER)" = yes ] && echo true || echo false)" "$([ -n "${GIVEN_IP[${nh,,}]:-}" ] && json_str "${GIVEN_IP[${nh,,}]}" || echo null)"
-    done
-    printf '],"hosts_table":['
-    first3=1
-    local hk bn hn hv
-    for hk in "${H_NAMES[@]}"; do
-      [ $first3 = 1 ] || printf ','; first3=0
-      printf '{"name":%s,"ip":%s,"used_by":%s,"ip_by_node":{' "$(json_str "${H_DISP[$hk]}")" \
-        "$([ -n "${H_IP[$hk]}" ] && json_str "${H_IP[$hk]}" || echo null)" "$(json_arr ${H_USED[$hk]})"
-      bn=1
-      for hv in ${H_BYNODE[$hk]}; do
-        hn=${hv%%=*}
-        [ $bn = 1 ] || printf ','; bn=0
-        printf '%s:%s' "$(json_str "$hn")" "$(json_str "${hv#*=}")"
-      done
-      printf '},"consistent":%s,"problem":%s,"message":%s}' "${H_CONS[$hk]}" \
-        "$([ -n "${H_PROB[$hk]}" ] && json_str "${H_PROB[$hk]}" || echo null)" "$(json_str "${H_MSG[$hk]}")"
-    done
-    printf '],"restart_pending":['
-    first3=1
+    printf ',"name_resolution":%s,"name_resolution_used":%s,"name_nodes":%s,"hosts_table":%s' "$(json_str "$NAME_RES")" \
+      "$(json_str "$NAME_USED")" "$(name_nodes_json)" "$(hosts_table_json)"
+    printf ',"restart_pending":['
+    local first3=1 hv hn
     for hv in "${RP_PLAN[@]}"; do
       # the full restart restarts the existing nodes (cub_master and broker)
       [ "$FULL_RESTART" = 1 ] && fr_existing "${hv%%$'\t'*}" && continue
@@ -5909,7 +5936,7 @@ JOB[pid_start]=$(proc_start $$)
 JOB[task]=ha_task JOB[job]=$JOB_KIND
 if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then JOB[auto_rollback]=$([ "$AUTO_ROLLBACK" = 1 ] && echo yes || echo no); fi
 # the step table first, so the first state the manager sees already has a running step
-if [ "$ACTION" = plan ] || [ "$ACTION" = run ]; then
+if [ "$ACTION" != rollback ] && [ "$ACTION" != cleanup ]; then
   S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
   steps_write
 fi
@@ -5931,7 +5958,8 @@ if ! lock_edit lock_take_fn; then
   exit 1
 fi
 [ "$ACTION" = cleanup ] && job_write
-if [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
+# check_server reads this server only: no login
+if [ "$ACTION" != check_server ] && { [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; }; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
 [ -f "$NODE_SCRIPT_L" ] || { JOB[error]=node_script_missing; JOB[message]="$NODE_SCRIPT_L is missing"; finish fail; }
 # every action runs the node scripts, so every action checks them first (node_login_check)
 if [ -z "$NODE_SHA" ]; then
@@ -6110,6 +6138,192 @@ jd_after_checks() {
   JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; JOB[error_action]=$(action_for "$FAIL_CODE")
   finish fail
 }
+# copybase_local: where this server keeps its log copies (S18 checks there which copy folders the job makes; a new
+# node's replication log folder defaults to it)
+copybase_local() {
+  N_COPYBASE[$L]=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_copy_log_base)
+  [ -z "${N_COPYBASE[$L]}" ] && [ "$(kv "${NODE_INFO[$L]}" CUBRID_DATABASES_GIVEN)" = no ] && N_COPYBASE[$L]=.
+  N_COPYBASE[$L]=${N_COPYBASE[$L]:-$CUBRID_DATABASES}
+}
+
+# ------------------------------------------------ the check stages (check_server, check_node, check_options)
+# One stage of the screen's steps each; nothing changes. The result goes to check.json besides the job file:
+# {interface, stage, node, result, errors[{code,node,message,action}], warnings[{code,node,message}], info{...}}
+CK_ERR=()   # "code<TAB>node<TAB>message"
+ck_err() { CK_ERR+=("$1"$'\t'"$2"$'\t'"$3"); }
+ck_info_server() {
+  local h first=1 db st
+  printf '{"state":%s,"master_host":%s,"ha_group":%s,"ha_port_id":%s,"ha_db_list":%s,"group_nodes":[' \
+    "$(json_str "$LOCAL_STATE")" "$(json_str "$MASTER_HOST")" "$(json_str "$(list_group "$NODE_LIST")")" "$(json_str "$HA_PORT_ID")" \
+    "$([ "$LOCAL_STATE" = single ] && echo '[]' || json_arr "${D[@]}")"
+  if [ "$LOCAL_STATE" != single ]; then
+    for h in $(list_hosts "$NODE_LIST"); do
+      [ "$h" = "$L" ] && continue
+      [ $first = 1 ] || printf ','; first=0
+      printf '{"host":%s,"role":%s}' "$(json_str "$h")" "$(json_str "$([ "$h" = "$MASTER_HOST" ] && echo master || echo slave)")"
+    done
+    [ -z "$REPLICA_LIST" ] || for h in $(list_hosts "$REPLICA_LIST"); do
+      [ "$h" = "$L" ] && continue
+      [ $first = 1 ] || printf ','; first=0
+      printf '{"host":%s,"role":"replica"}' "$(json_str "$h")"
+    done
+  fi
+  printf '],"db_sizes":['
+  first=1
+  for db in "${D[@]}"; do
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"db":%s,"bytes":%s}' "$(json_str "$db")" "${DB_BYTES[$db]:-0}"
+  done
+  printf '],"version":%s,"pk_check":[' "$(json_str "$VERSION")"
+  first=1
+  for db in "${D[@]}"; do
+    st=${PK_STATUS[$db]:-}
+    case $st in ok|partial|failed) ;; *) continue ;; esac
+    [ $first = 1 ] || printf ','; first=0
+    printf '{"db":%s,"state":%s,"tables":%s,"message":%s}' "$(json_str "$db")" "$(json_str "$st")" \
+      "$(json_arr ${PK_TABLES[$db]:-})" "$(json_str "${PK_MSG[$db]:-}")"
+  done
+  printf ']}'
+}
+ck_info_node() {   # <host>
+  local h=$1 ni=${NODE_INFO[$1]:-} first=1 p
+  printf '{"host":%s,"login_shell":%s,"hostname":%s,"cubrid":%s,"cubrid_databases":%s,"version":%s,"script_version":%s,"use_user_hosts":%s,"paths":[' \
+    "$(json_str "$h")" "$(json_str "$(kv "$ni" LOGIN_SHELL)")" "$(json_str "$(kv "$ni" HOSTNAME)")" "$(json_str "$(kv "$ni" CUBRID)")" \
+    "$(json_str "$(kv "$ni" CUBRID_DATABASES)")" "$(json_str "$(kv "$ni" VERSION)")" "$(json_str "${N_SCRIPT_VERSION[$h]:-}")" \
+    "$(json_str "$(is_yes "$(kv "$ni" USE_USER_HOSTS)" && echo yes || echo no)")"
+  for p in "${PF_PATHS[@]}"; do
+    [ "${p%%$'\t'*}" = "$h" ] || continue
+    [ $first = 1 ] || printf ','; first=0
+    IFS=$'\t' read -r _ path wr fb nb <<< "$p"
+    printf '{"path":%s,"writable":%s,"free_bytes":%s,"need_bytes":%s}' "$(json_str "$path")" "$wr" "${fb:-0}" "${nb:-0}"
+  done
+  printf ']}'
+}
+ck_info_options() {
+  printf '{"name_resolution":%s,"name_nodes":%s,"hosts_table":%s,"full_restart":%s}' "$(json_str "$NAME_USED")" \
+    "$(name_nodes_json)" "$(hosts_table_json)" "$([ "$FR_NEED" = 1 ] && echo true || echo false)"
+}
+write_check() {   # write_check <ok|fail>: check.json of this stage
+  local stage=${ACTION#check_} node="" e c n m w first=1 tmp="$JOB_DIR/check.json.tmp"
+  [ "$ACTION" = check_node ] && node="${NEW_HOST[0]:-${EX_HOST[0]:-}}"
+  {
+    printf '{"interface":%s,"stage":%s,"node":%s,"result":%s,"errors":[' "$(json_str "$INTERFACE_VERSION")" "$(json_str "$stage")" \
+      "$(json_str "$node")" "$(json_str "$1")"
+    for e in "${CK_ERR[@]}"; do
+      c=${e%%$'\t'*}; e=${e#*$'\t'}; n=${e%%$'\t'*}; m=${e#*$'\t'}
+      [ $first = 1 ] || printf ','; first=0
+      printf '{"code":%s,"node":%s,"message":%s,"action":%s}' "$(json_str "$c")" "$(json_str "$n")" "$(json_str "$m")" "$(json_str "$(action_for "$c")")"
+    done
+    printf '],"warnings":['
+    first=1
+    for w in "${WARN[@]}"; do
+      [ $first = 1 ] || printf ','; first=0
+      printf '{"code":"","node":"","message":%s}' "$(json_str "$w")"
+    done
+    printf '],"info":'
+    case $stage in
+      server) ck_info_server ;;
+      node) ck_info_node "$node" ;;
+      options) ck_info_options ;;
+    esac
+    printf '}\n'
+  } > "$tmp" && mv -f "$tmp" "$JOB_DIR/check.json" || { rm -f "$tmp"; log "check.json could not be written"; }
+}
+# ck_end <ok|fail>: the job file's end with check.json first (fail: the first error is the job's error)
+ck_end() {
+  if [ "$1" = fail ]; then
+    [ ${#CK_ERR[@]} -gt 0 ] || ck_err "${FAIL_CODE:-precheck_failed}" "" "${FAIL_MSG:-}"
+    local e=${CK_ERR[0]}
+    JOB[error]=${e%%$'\t'*}; e=${e#*$'\t'}; JOB[message]=${e#*$'\t'}; JOB[error_action]=$(action_for "${JOB[error]}")
+    write_check fail
+    finish fail
+  fi
+  write_check ok
+  finish success
+}
+# ck_step <index> <command...>: one check as a step of the table; a failure ends the stage (its error, its node)
+ck_step() {
+  local i=$1 node
+  shift
+  node=${S_NODE[$i]}
+  step_set "$i" running
+  FAIL_CODE="" FAIL_MSG=""
+  if ! jd_check_fail "${S_ID[$i]}${node:+ $node}" && "$@"; then
+    step_set "$i" done
+    [ "${S_ID[$i]}" = node_check ] && nc_set "$node" ok ""
+    return 0
+  fi
+  [ "$FAIL_CODE" = job_dir_no_room ] || jd_check_fail "${S_ID[$i]}${node:+ $node}"
+  [ -n "$node" ] && [ "$node" != "$L" ] && nc_set "$node" "$FAIL_CODE" "$FAIL_MSG"
+  step_set "$i" failed "$FAIL_MSG"
+  fill_fail "$i"
+  ck_err "$FAIL_CODE" "$node" "$FAIL_MSG"
+  ck_end fail
+}
+ck_role_of() { local i; for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$1" ] && echo "${NEW_ROLE[$i]}"; done; }
+if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = check_options ]; then
+  S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
+  case $ACTION in
+    check_server) S_ID+=(preflight); S_TITLE+=("Try the backup folder"); S_NODE+=("$L"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3) ;;
+    check_node)
+      ckh=${NEW_HOST[0]:-${EX_HOST[0]:-}}
+      S_ID+=(node_check); S_TITLE+=("$([ ${#NEW_HOST[@]} -gt 0 ] && echo "Check a new node" || echo "Check an existing node")"); S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2)
+      if [ ${#NEW_HOST[@]} -gt 0 ]; then S_ID+=(preflight); S_TITLE+=("Try a transfer and the folders the restore writes"); S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3); fi ;;
+    check_options)
+      for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do S_ID+=(node_check); S_TITLE+=("Check a node"); S_NODE+=("$h"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2); done ;;
+  esac
+  steps_write
+  if ! st_precheck; then
+    jd_check_fail "the check of this server"
+    JOB[case]=$CASE_NO
+    step_set 0 failed "$FAIL_MSG"
+    fill_fail 0
+    ck_err "$FAIL_CODE" "" "$FAIL_MSG"
+    ck_end fail
+  fi
+  copybase_local
+  step_set 0 done
+  JOB[case]=$CASE_NO; JOB[db_names]="${D[*]}"; job_write
+  ENV_FAIL_MSG=""
+  for i in "${!S_ID[@]}"; do
+    [ "$i" = 0 ] && continue
+    if [ "$CANCEL" = 1 ]; then
+      JOB[error]=cancelled JOB[message]="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}: nothing was changed"
+      JOB[error_action]="Nothing was changed: check again when needed"; ck_err cancelled "" "${JOB[message]}"; write_check fail; finish cancelled
+    fi
+    h=${S_NODE[$i]}
+    case ${S_ID[$i]} in
+      preflight)
+        # account or paths differ (S2): the folders are not tried, the refusal below says what differs
+        [ ${#ENV_MISMATCH[@]} -gt 0 ] && break
+        ck_step "$i" st_preflight "$h" ;;
+      node_check)
+        if [[ " ${EX_HOST[*]} " == *" $h "* ]]; then ck_step "$i" st_node_check "$h" existing ""
+        else ck_step "$i" st_node_check "$h" new "$(ck_role_of "$h")"
+        fi ;;
+    esac
+  done
+  if [ ${#ENV_MISMATCH[@]} -gt 0 ]; then
+    for r in "${ENV_MISMATCH[@]}"; do
+      h=${r%%$'\t'*}
+      nc_set "$h" node_env_mismatch "$(env_mismatch_msg "$h")"
+      [[ $'\n'"${seen_env:-}"$'\n' == *$'\n'"$h"$'\n'* ]] && continue
+      seen_env+=$'\n'"$h"
+      ck_err node_env_mismatch "$h" "$(env_mismatch_msg "$h")"
+    done
+    ck_end fail
+  fi
+  if [ "$ACTION" = check_options ]; then
+    name_check
+    archive_check
+    fr_decide
+    [ -n "$NAME_FAIL_CODE" ] && ck_err "$NAME_FAIL_CODE" "" "$NAME_FAIL_MSG"
+    [ -n "$FR_REFUSE" ] && ck_err restart_needed_for_names "" "$FR_REFUSE"
+    [ ${#CK_ERR[@]} -eq 0 ] || ck_end fail
+  fi
+  ck_end ok
+fi
+
 # plan and run share the checks
 S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
 steps_write
@@ -6120,10 +6334,7 @@ if ! st_precheck; then
   fill_fail 0
   finish fail
 fi
-# where this server keeps its log copies (S18 checks there which copy folders the job makes)
-N_COPYBASE[$L]=$(conf_get "$CUBRID/conf/cubrid_ha.conf" "[common]" ha_copy_log_base)
-[ -z "${N_COPYBASE[$L]}" ] && [ "$(kv "${NODE_INFO[$L]}" CUBRID_DATABASES_GIVEN)" = no ] && N_COPYBASE[$L]=.
-N_COPYBASE[$L]=${N_COPYBASE[$L]:-$CUBRID_DATABASES}
+copybase_local
 build_steps
 S_STATE[0]=done
 steps_write
