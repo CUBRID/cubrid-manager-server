@@ -5500,7 +5500,7 @@ build_steps() {
     for h in $(existing_order); do step_add S17 existing_reload "Reload HA on the existing node (it learns the new nodes)" "$h" ""; done
   fi
   if [ "$FULL_RESTART" = 1 ]; then
-    for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, then the CUBRID service" "$h" ""; done
+    for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, the databases, broker, gateway and cub_master (the manager keeps running)" "$h" ""; done
     step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
     step_add S18 full_master_server "Full restart: wait until the old master's databases run (with the new names)" "$MASTER_HOST" ""
     for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S18 full_first_copylog "First copy of the replication log (from the restarted master)" "$h" "$db"; done; done
@@ -5510,14 +5510,14 @@ build_steps() {
       [ "$h" = "$MASTER_HOST" ] || step_add S18 full_start_existing "Full restart: start HA on the existing node" "$h" ""
     done
     for h in $(existing_order) "${NEW_HOST[@]}"; do
-      step_add S18 full_rest "Full restart: start the broker, manager and other databases that ran before" "$h" ""
+      step_add S18 full_rest "Full restart: start the databases, broker and gateway that ran before, and the manager if it stopped" "$h" ""
     done
   elif [ ${#NEW_SLAVES[@]} -ge 1 ]; then
     for h in $(existing_order); do step_add S18 existing_repl_start "Start replication of the new slaves" "$h" ""; done
   fi
   if [ "$START_HA" = 1 ]; then
     step_add S19 nodes_seen "Check that the nodes see each other (heartbeat)" "" ""
-    for h in "${NEW_HOST[@]}"; do step_add S19 verify "Check the new node" "$h" ""; done
+    for h in "${NEW_HOST[@]}"; do step_add S19 verify "Check that the new node is standby, copies the other nodes' logs and replicates from the master" "$h" ""; done
     step_add S20 verify_existing "Check that the existing nodes copy the new slaves' logs" "" ""
   fi
   step_add S21 cleanup "Remove the backup files" "" ""
