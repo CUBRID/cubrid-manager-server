@@ -704,7 +704,7 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `"test_needs_ipv6": true` | 이 요청은 IPv6 loopback (`::1`)이 있어야 한다. 가짜 SMTP 서버가 `::1`에 뜨지 못한 호스트에서는 요청을 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. `task_sendmail_check` 세트에서만 쓴다 (4.12) |
 | `"test_file_mode": {"<경로>": "<8진수>", ...}` | 응답을 받은 뒤 이 호스트의 각 파일(링크면 대상)의 모드가 그 값이어야 통과. 러너가 지우고 보낸다. 예: `{"$CUBRID/tmp/a.sh": "0755"}`. 거부된 쓰기가 파일을 그대로 두었는지, 새 파일의 모드를 확인할 때 쓴다. 모드 대신 `"none"`이면 그 경로가 없어야 통과(만들어지면 안 되는 파일). 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 빈 객체나 8진수도 `"none"`도 아닌 값은 오류로 실행을 멈춘다 |
 | `"test_no_wait": true` | 응답이 `"job-status":"running"`이어도 작업을 따라가지 않고 그 응답으로 판정한다. 러너가 지우고 보낸다. 실행 중인 작업에 요청을 보내는 케이스에 쓴다. 작업이 끝나기를 기다리려면 뒤에 이 key 없는 `gettaskstatus`를 둔다 (4.13) |
-| `"test_wait_utility": "<유틸리티> <db>"` | 보내기 전에 (`test_sleep`보다 먼저) 이 호스트에서 그 cubrid 유틸리티가 실행될 때까지 최대 10초 기다린다. 러너가 지우고 보낸다. 예: `"unloaddb cancelsrcdb"`. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다 (4.13) |
+| `"test_wait_utility": "<유틸리티> <db>"` | 보내기 전에 (`test_sleep`보다 먼저) 이 호스트에서 그 cubrid 유틸리티가 실행될 때까지 최대 120초 (`UTILITY_WAIT_SEC`) 기다린다. 그때까지 실행되지 않으면 요청을 보내지 않고 실패로 기록한다. 러너가 지우고 보낸다. 예: `"unloaddb cancelsrcdb"`. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다 (4.13) |
 | `"test_no_utility": "<유틸리티> <db>"` | 응답을 받은 뒤 이 호스트에 그 cubrid 유틸리티가 없어야 통과. 러너가 지우고 보낸다. 취소한 작업이 프로세스를 남기지 않았는지 확인한다. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다 (4.13) |
 | `"test_no_key": "<a.b.c>"` | 응답 JSON에 이 key 경로가 없어야 통과. 러너가 지우고 보낸다. `.`으로 key를 잇고, 경로 중간의 배열은 모든 원소를 찾는다(예: `userlist.user.@passwd`). 값이 무엇이든 key가 있으면 실패하므로 암호문 형태의 유출도 잡는다 |
 | `"test_value": {"<a.b.c>": <값>, ...}` | 응답 JSON의 각 key 경로 값이 `<값>`과 같아야 통과. 러너가 지우고 보낸다. 경로는 `test_no_key`와 같고, 경로 중간의 배열은 원소 하나라도 같으면 통과. JSON 타입까지 비교한다(`2`와 `"2"`, `true`와 `1`은 다르다). 기대값이 배열·객체이면 원소와 key까지 같은 방식으로 비교한다. 빈 객체(`{}`)는 아무것도 비교하지 않으므로 오류로 실행을 멈춘다. 예: `{"closed_sessions": 2}` |
@@ -982,6 +982,9 @@ gettaskstatus                               끝날 때까지 폴링하고 최종
 
 - 취소 요청이 `the job is already finished`로 실패하면 디스크가 빨라 유틸리티가 먼저 끝난 것이다.
   `createdb_src`의 `numpage`나 `test_tasks.py`의 `CANCEL_INPUT_ROWS`를 늘린다.
+- `unloaddb`는 유틸리티보다 먼저 `csql`로 비밀번호를 확인한다. 정지된 DB는 `csql`이 standalone 모드로 직접
+  열기 때문에 느린 디스크에서는 이 단계만 10초 넘게 걸릴 수 있다. 그래서 `cancel_unloaddb`는 `test_sleep`만으로
+  취소 시점을 맞추지 않고 `test_wait_utility`로 유틸리티가 뜨기를 기다린다.
 - 취소 뒤의 케이스가 `Database(...) is running in standalone mode`로 실패하면 끝난 유틸리티의 프로세스가
   zombie로 남은 것이다. CMS는 잠금 파일의 pid가 있으면 DB가 사용 중이라고 본다. pid 1이 zombie를 거두지
   않는 컨테이너에서 일어나므로 `docker run --init`으로 띄운다.

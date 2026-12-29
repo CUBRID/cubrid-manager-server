@@ -567,8 +567,8 @@ helper_procs = []
 #                                  host (removed before sending), so that the
 #                                  request reaches a job whose utility has
 #                                  started. If it does not start within
-#                                  UTILITY_WAIT_SEC, the request is sent anyway
-#                                  and its other checks fail
+#                                  UTILITY_WAIT_SEC, the request is not sent and
+#                                  is recorded as a failure
 #   "test_no_utility": "<utility> <db>"
 #                                  after the response, that cubrid utility must
 #                                  not run on this host (removed before
@@ -694,8 +694,11 @@ def value_mismatch(data, values):
     return None
 
 
-# How long "test_wait_utility" waits for the utility to start.
-UTILITY_WAIT_SEC = 10
+# How long "test_wait_utility" waits for the utility to start. It can take long:
+# unloaddb first checks the password with csql, which opens a stopped database
+# in standalone mode by itself, and on a slow disk that took more than 10
+# seconds.
+UTILITY_WAIT_SEC = 120
 
 
 def utility_pids(utility):
@@ -722,9 +725,13 @@ def utility_pids(utility):
 
 
 def wait_for_utility(utility):
+    """Whether `utility`, "<name> <db>", runs within UTILITY_WAIT_SEC."""
     deadline = time.time() + UTILITY_WAIT_SEC
-    while not utility_pids(utility) and time.time() < deadline:
+    while not utility_pids(utility):
+        if time.time() >= deadline:
+            return False
         time.sleep(0.02)
+    return True
 
 
 def file_mode_mismatch(modes):
@@ -1234,8 +1241,12 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         resolve_nested_tokens(req, case_tokens)
         if req.get("uuid") == CASE_ASYNC_UUID:
             req["uuid"] = case_async_uuid
-        if req_wait_utility:
-            wait_for_utility(req_wait_utility)
+        if req_wait_utility and not wait_for_utility(req_wait_utility):
+            record(label, taskfile, req.get("task", name), "not sent",
+                   "%r did not start within %d s"
+                   % (req_wait_utility, UTILITY_WAIT_SEC), req_expected,
+                   quiet=file_check)
+            continue
         if req_sleep:
             time.sleep(float(req_sleep))
         data = send_one(label, req, req_token, req_expected, taskfile,
