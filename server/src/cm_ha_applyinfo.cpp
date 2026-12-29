@@ -124,7 +124,8 @@ namespace
 
   bool valid_db_name (const string &s)
   {
-    if (s.empty () || s.size () > 64)
+    /* not '-' first: it would be an option of cub_admin applyinfo */
+    if (s.empty () || s.size () > 64 || s[0] == '-')
       {
 	return false;
       }
@@ -411,13 +412,23 @@ namespace
     close (po[0]);
     close (pe[0]);
     int st = 0;
-    while (waitpid (pid, &st, 0) < 0 && errno == EINTR)
+    pid_t wr;
+    while ((wr = waitpid (pid, &st, 0)) < 0 && errno == EINTR)
       {
 	;
       }
+    if (wr < 0)
+      {
+	/* how it ended is not known: not a success */
+	r.err += string ("\nwaitpid: ") + strerror (errno) + "\n";
+      }
     if (!r.timed_out)
       {
-	if (WIFEXITED (st))
+	if (wr < 0)
+	  {
+	    r.exit_code = -1;
+	  }
+	else if (WIFEXITED (st))
 	  {
 	    r.exit_code = WEXITSTATUS (st);
 	    r.exec_failed = (r.exit_code == 127 && r.out.empty ());
@@ -1206,6 +1217,18 @@ namespace
     return v;
   }
 
+  /* a pair that could not be run (an exception in its thread, or no thread started for it): failed */
+  Json::Value failed_pair (const pair_spec &p, const string &why)
+  {
+    Json::Value v;
+    pair_fields (p, v);
+    v["result"] = "failed";
+    Json::Value errors (Json::arrayValue);
+    add_error (errors, "all", "exec_failed", why);
+    v["errors"] = errors;
+    return v;
+  }
+
   /* run the pairs, PARALLEL at a time, each within pair_ms, all within total_ms (pairs not started by then: not_run) */
   vector<Json::Value> run_pairs (const string &cubrid, const vector<pair_spec> &pairs, bool raw, int pair_ms,
 				 int total_ms)
@@ -1222,30 +1245,60 @@ namespace
 	    {
 	      return;
 	    }
-	  long long left = total_ms - (now_ms () - t0);
-	  if (left < 1000)
+	  /* an exception left in this thread would end the manager (std::terminate): the pair fails instead */
+	  try
 	    {
-	      Json::Value v;
-	      pair_fields (pairs[i], v);
-	      v["result"] = "not_run";
-	      Json::Value errors (Json::arrayValue);
-	      add_error (errors, "all", "not_run", "not started: the request's time limit was reached");
-	      v["errors"] = errors;
-	      res[i] = v;
-	      continue;
+	      long long left = total_ms - (now_ms () - t0);
+	      if (left < 1000)
+		{
+		  Json::Value v;
+		  pair_fields (pairs[i], v);
+		  v["result"] = "not_run";
+		  Json::Value errors (Json::arrayValue);
+		  add_error (errors, "all", "not_run", "not started: the request's time limit was reached");
+		  v["errors"] = errors;
+		  res[i] = v;
+		  continue;
+		}
+	      res[i] = run_pair (cubrid, pairs[i], (int) (left < pair_ms ? left : pair_ms), raw);
 	    }
-	  res[i] = run_pair (cubrid, pairs[i], (int) (left < pair_ms ? left : pair_ms), raw);
+	  catch (const std::exception &e)
+	    {
+	      res[i] = failed_pair (pairs[i], string ("not run: ") + e.what ());
+	    }
+	  catch (...)
+	    {
+	      res[i] = failed_pair (pairs[i], "not run: an error in its thread");
+	    }
 	}
     };
     vector<std::thread> threads;
     int n = (int) (pairs.size () < (size_t) PARALLEL ? pairs.size () : PARALLEL);
+    threads.reserve ((size_t) n);	/* no reallocation while threads are in it */
     for (int i = 0; i < n; i++)
       {
-	threads.push_back (std::thread (work));
+	/* a thread that cannot be started: no more are started; the ones started take the pairs */
+	try
+	  {
+	    threads.emplace_back (work);
+	  }
+	catch (const std::exception &e)
+	  {
+	    LOG_WARN ("gethaapplyinfo: thread %d of %d not started: %s", i + 1, n, e.what ());
+	    break;
+	  }
       }
     for (size_t i = 0; i < threads.size (); i++)
       {
 	threads[i].join ();
+      }
+    /* no thread started at all: the pairs were not run */
+    for (size_t i = 0; i < res.size (); i++)
+      {
+	if (res[i].isNull ())
+	  {
+	    res[i] = failed_pair (pairs[i], "not run: no thread could be started for it");
+	  }
       }
     return res;
   }
@@ -1469,6 +1522,9 @@ ha_applyinfo_task (Json::Value &request, Json::Value &response)
       fill_from_hb (read_heartbeat (cubrid), &p);
     }
   Json::Value v = run_pair (cubrid, p, PAIR_LIMIT_MS, raw);
+  response["dbname"] = p.db;
+  response["remotehostname"] = p.node;
+  response["copylogpath"] = p.copy_log_path;
   old_values (v, response);
   response["collected_at"] = std::to_string ((long long) time (NULL));
   run_fields (v, response, true);
