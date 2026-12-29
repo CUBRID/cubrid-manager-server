@@ -22,6 +22,8 @@
 #   ha_task.sh --watch --ssh-config <file> --cp-dir <folder> -- <job arguments...>
 #                                                 runs the job and, however it ends, logs out of the nodes (watch mode)
 #   HA_TASK_MODE=askpass ha_task.sh <prompt>      SSH_ASKPASS for the manager's ssh logins (askpass mode)
+#   ha_task.sh --ssh-prepare ... / --ssh-classify ...   host keys and login method of the nodes before the manager's
+#                                                 logins, and the code of a failed ssh call (ssh helper modes, below)
 #
 #   ha_task.sh <plan|run|rollback|cleanup> --job-dir <dir> --ssh-config <file> [--node-script-sha256 <hex>] [options]
 #     --master-host <name>            the HA master's node name (default: this server; on a slave or a replica, the
@@ -1502,6 +1504,362 @@ node_main() {
 }
 
 node_main
+exit $?
+}
+fi
+
+# =========================================================================== ssh helper modes
+# The manager's ssh logins, the parts without a password, called through the descriptor the manager hashed. Neither
+# takes the lock or writes a job file; both print one JSON object.
+#   ha_task.sh --ssh-prepare --job-dir <dir> --run <hex8> --control-dir <dir>
+#     before the logins of every action. stdin: a line per node, <host> TAB <target> TAB <port> TAB <user> TAB
+#     <confirmed fingerprint, or nothing>. Per node: the host keys (no login), the confirmed one pinned in
+#     <dir>/known_hosts.<run>.<i>, the login method sshd allows; then the run's ssh settings <dir>/ssh_config.<run>
+#     (a Host block per node that is ok, ControlPath <control dir>/<i>; <i> counts the lines from 0).
+#     exit 0: every node is ok, 1: a node is not, 2: a wrong call or this server cannot (code says which)
+#   ha_task.sh --ssh-classify --host <host> --port <port>
+#     the error code of a failed ssh call, from what ssh printed (stdin; no password in it). exit 0
+if [ "${1:-}" = --ssh-prepare ] || [ "${1:-}" = --ssh-classify ]; then
+{
+# nothing that changes how ssh asks or what it reaches; ssh's messages in English (they are matched below)
+unset SSH_ASKPASS SSH_ASKPASS_REQUIRE SSH_AUTH_SOCK DISPLAY HA_ASKPASS_FIFO HA_TASK_MODE LANG LANGUAGE
+export LC_ALL=C
+umask 077
+
+sh_json() {
+  local s=$1
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
+  printf '"%s"' "$(printf '%s' "$s" | tr '\001-\037' ' ')"
+}
+
+# the last line with something on it, one line, at most 300 bytes
+sh_last_line() {
+  printf '%s\n' "$1" | tr '\001-\011\013-\037' ' ' | sed 's/^ *//; s/ *$//; /^$/d' | tail -n 1 | cut -c1-300
+}
+
+sh_action_for() {
+  case $1 in
+    local_ssh_missing) echo "Install the OpenSSH client (openssh-clients) on this server." ;;
+    name_unresolved) echo "Register the node's name in /etc/hosts or DNS on this server." ;;
+    port_refused) echo "Check that sshd runs on the node and that the port number is right." ;;
+    port_timeout) echo "Check the firewall and the network path to the node." ;;
+    hostkey_mismatch) echo "Find out why the node's host key changed, then confirm the fingerprint again." ;;
+    no_password_auth) echo "Allow PasswordAuthentication or KbdInteractiveAuthentication in the node's sshd." ;;
+    controlpath_too_long) echo "Install CUBRID under a shorter path." ;;
+    login_timeout) echo "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." ;;
+    ssh_failed) echo "See the message and the node's sshd log." ;;
+    *) echo "" ;;
+  esac
+}
+
+# an ssh failure before the login, by what ssh printed: SC_CODE, SC_MSG
+sh_classify() {
+  local h=$1 p=$2 e=$3 l
+  case $e in
+    *"Could not resolve hostname"*) SC_CODE=name_unresolved SC_MSG="$h: the name cannot be resolved on this server" ;;
+    *"Connection refused"*) SC_CODE=port_refused SC_MSG="$h: connection refused on port $p" ;;
+    *"timed out"*|*"No route to host"*|*"Network is unreachable"*) SC_CODE=port_timeout SC_MSG="$h: no answer on port $p" ;;
+    *"Host key verification failed"*|*"HOST IDENTIFICATION HAS CHANGED"*|*"host key is known"*)
+      SC_CODE=hostkey_mismatch SC_MSG="$h: the host key is not the confirmed one any more" ;;
+    *) l=$(sh_last_line "$e"); SC_CODE=ssh_failed SC_MSG="$h: ${l:-ssh ended without a message}" ;;
+  esac
+}
+
+sh_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; }
+sh_port() { [[ $1 =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; }
+
+if [ "$1" = --ssh-classify ]; then
+  shift
+  sh_h="" sh_p=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --host) [ $# -ge 2 ] && [ -z "$sh_h" ] || break; sh_h=$2; shift 2 ;;
+      --port) [ $# -ge 2 ] && [ -z "$sh_p" ] || break; sh_p=$2; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  if [ $# -gt 0 ] || ! sh_name "$sh_h" || ! sh_port "$sh_p"; then
+    printf '{ "node": %s, "code": "invalid_request", "message": "usage: --ssh-classify --host <host> --port <port>", "action": "" }\n' \
+      "$(sh_json "$sh_h")"
+    exit 2
+  fi
+  sh_classify "$sh_h" "$((10#$sh_p))" "$(head -c 1048576)"
+  printf '{ "node": %s, "code": %s, "message": %s, "action": %s }\n' "$(sh_json "$sh_h")" "$(sh_json "$SC_CODE")" \
+    "$(sh_json "$SC_MSG")" "$(sh_json "$(sh_action_for "$SC_CODE")")"
+  exit 0
+fi
+
+# ---- --ssh-prepare
+shift
+SP_DIR="" SP_RUN="" SP_CTL=""
+sp_out() {
+  # sp_out <code> <message> <exit>: this server cannot, no node was tried
+  printf '{ "interface": "1.0", "result": "fail", "code": %s, "message": %s, "config": "", "nodes": [] }\n' \
+    "$(sh_json "$1")" "$(sh_json "$2")"
+  exit "$3"
+}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --job-dir) [ $# -ge 2 ] && [ -z "$SP_DIR" ] || break; SP_DIR=$2; shift 2 ;;
+    --run) [ $# -ge 2 ] && [ -z "$SP_RUN" ] || break; SP_RUN=$2; shift 2 ;;
+    --control-dir) [ $# -ge 2 ] && [ -z "$SP_CTL" ] || break; SP_CTL=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+if [ $# -gt 0 ] || [[ ! $SP_DIR =~ ^/[A-Za-z0-9._/-]+$ ]] || [ ! -d "$SP_DIR" ] || [[ ! $SP_RUN =~ ^[0-9a-f]{8}$ ]] \
+  || [[ ! $SP_CTL =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  sp_out invalid_request "usage: --ssh-prepare --job-dir <dir> --run <8 hex digits> --control-dir <dir>" 2
+fi
+
+# the tools (the job needs setsid too)
+sp_find() {
+  local d
+  for d in /usr/bin /bin /usr/local/bin /usr/sbin; do
+    [ -x "$d/$1" ] && { printf '%s' "$d/$1"; return 0; }
+  done
+  return 1
+}
+SP_SSH=$(sp_find ssh) SP_KEYSCAN=$(sp_find ssh-keyscan)
+sp_missing=""
+for t in ssh ssh-keyscan setsid; do sp_find "$t" >/dev/null || sp_missing="${sp_missing:+$sp_missing }$t"; done
+[ -z "$sp_missing" ] || sp_out local_ssh_missing "this server has no $sp_missing" 2
+
+# the nodes
+SP_H=() SP_T=() SP_P=() SP_U=() SP_W=()
+sp_n=0
+while IFS= read -r sp_line || [ -n "$sp_line" ]; do
+  IFS=$'\t' read -r h t p u w x <<< "$sp_line"
+  sp_n=$((sp_n + 1))
+  if ! sh_name "$h" || ! sh_name "$t" || ! sh_port "$p" || ! sh_name "$u" || [ -n "$x" ] \
+    || { [ -n "$w" ] && [[ ! $w =~ ^SHA256:[A-Za-z0-9+/]{1,73}$ ]]; }; then
+    sp_out invalid_request "line $sp_n of the nodes is not <host> TAB <target> TAB <port> TAB <user> TAB [<SHA256:fingerprint>]" 2
+  fi
+  SP_H+=("$h") SP_T+=("$t") SP_P+=("$((10#$p))") SP_U+=("$u") SP_W+=("$w")
+done
+
+# The settings every ssh call of a run starts from (-F): the account's ~/.ssh/config is not read, the system's settings
+# (crypto policies) still are, after ours - the first value of a setting wins. Every way to log in is off: a command that
+# finds its ControlMaster gone ends with 255 instead of trying a login of its own.
+sp_common() {
+  local sys=/etc/ssh/ssh_config st
+  printf '%s\n' "Host *" "  IgnoreUnknown ChallengeResponseAuthentication" "  LogLevel INFO" "  CanonicalizeHostname no" \
+    "  ControlMaster no" "  BatchMode yes" "  PubkeyAuthentication no" "  GSSAPIAuthentication no" "  HostbasedAuthentication no" \
+    "  PasswordAuthentication no" "  KbdInteractiveAuthentication no" "  ChallengeResponseAuthentication no" "  ProxyJump none" \
+    "  StrictHostKeyChecking yes" "  GlobalKnownHostsFile /dev/null" "  UpdateHostKeys no" "  CheckHostIP no" "  ConnectTimeout 10" \
+    "  ServerAliveInterval 15" "  ServerAliveCountMax 12" "  ForwardAgent no" "  ForwardX11 no" "  ClearAllForwardings yes" \
+    "  EscapeChar none"
+  # ssh refuses a settings file that includes a file it cannot read, or one that others can write: a system file in
+  # such a state is left out (its settings are then not applied) rather than failing every call
+  st=$(stat -L -c '%u %a' "$sys" 2>/dev/null) || return 0
+  [ -f "$sys" ] && [ -r "$sys" ] || return 0
+  set -- $st
+  { [ "$1" = 0 ] || [ "$1" = "$(id -u)" ]; } && [ $((8#$2 & 8#022)) -eq 0 ] || return 0
+  echo "Include $sys"
+}
+sp_write() {
+  # sp_write <file> <text>: through a temporary file (a reader never sees half of it)
+  printf '%s' "$2" > "$1.tmp" && mv -f -- "$1.tmp" "$1" || { rm -f -- "$1.tmp"; return 1; }
+}
+SP_CFG=$SP_DIR/ssh_config.$SP_RUN
+SP_COMMON=$(sp_common)$'\n'
+sp_write "$SP_CFG" "$SP_COMMON" || sp_out ssh_failed "cannot write $SP_CFG" 2
+
+# The host key algorithms this server's ssh settings allow (the system's crypto policy comes in through the settings
+# file). An empty list when ssh does not tell: then nothing is left out. ssh cannot read the settings at all: no ssh call
+# of the run would work.
+if ! sp_g=$(timeout 5 "$SP_SSH" -F "$SP_CFG" -G ha_node </dev/null 2>"$SP_DIR/prep.$SP_RUN.err"); then
+  sp_e=$(cat "$SP_DIR/prep.$SP_RUN.err" 2>/dev/null); rm -f -- "$SP_DIR/prep.$SP_RUN.err"
+  sp_out ssh_failed "this server's ssh settings cannot be read: $(sh_last_line "$sp_e")" 2
+fi
+rm -f -- "$SP_DIR/prep.$SP_RUN.err"
+SP_ALLOWED=()
+sp_a=$(printf '%s\n' "$sp_g" | sed -n 's/^hostkeyalgorithms //p' | head -n 1)
+if [ -n "$sp_a" ]; then
+  IFS=, read -r -a SP_ALLOWED <<< "$sp_a"
+  for a in "${SP_ALLOWED[@]}"; do
+    case $a in ""|+*|-*|^*) SP_ALLOWED=(); break ;; esac
+  done
+fi
+SP_FIPS=no
+[ "$(cat /proc/sys/crypto/fips_enabled 2>/dev/null)" = 1 ] && SP_FIPS=yes
+# every step has its own limit (keys 12 s, methods 12 s); the whole stays under the minute a screen waits for an answer
+SP_END=$(( $(date +%s) + 55 ))
+sp_limit() {
+  local l=$(( SP_END - $(date +%s) ))
+  [ $l -gt 12 ] && l=12
+  [ $l -lt 1 ] && l=1
+  echo $l
+}
+
+# "SHA256:<base64 without padding>" of a public key given in base64, as ssh-keygen -l prints it
+sp_fp() {
+  local b=$1 hex
+  [ -n "$b" ] && [ $(( ${#b} % 4 )) -eq 0 ] && [ ${#b} -le 16384 ] || return 1
+  hex=$(printf '%s' "$b" | base64 -d 2>/dev/null | sha256sum; exit "${PIPESTATUS[1]}") || return 1
+  hex=${hex%% *}
+  printf 'SHA256:%s' "$(printf "$(printf '%s' "$hex" | sed 's/../\\x&/g')" | base64 -w0 | tr -d '=')"
+}
+
+# the signature algorithms ssh is held to for one host key type, out of what this server allows; "" when this server's
+# ssh cannot use the type (a FIPS system has no ed25519)
+sp_alg_for() {
+  local t=$1 m a out="" ok
+  [ "$t" = ssh-ed25519 ] && [ $SP_FIPS = yes ] && return 0
+  local mine=("$t")
+  [ "$t" = ssh-rsa ] && mine=(rsa-sha2-512 rsa-sha2-256)
+  for m in "${mine[@]}"; do
+    ok=no
+    [ ${#SP_ALLOWED[@]} -eq 0 ] && ok=yes
+    for a in "${SP_ALLOWED[@]}"; do [ "$a" = "$m" ] && ok=yes; done
+    [ $ok = yes ] && out=${out:+$out,}$m
+  done
+  printf '%s' "$out"
+}
+
+sp_rank() {
+  case $1 in ssh-ed25519) echo 0 ;; ecdsa-*) echo 1 ;; ssh-rsa) echo 2 ;; *) echo 3 ;; esac
+}
+
+# One node, in a subshell of its own: prints its JSON object; a node that is ok also gets its Host block into
+# <dir>/prep.<run>.<i>.cfg
+sp_node() {
+  local i=$1 h=${SP_H[$1]} t=${SP_T[$1]} p=${SP_P[$1]} u=${SP_U[$1]} want=${SP_W[$1]}
+  local code=ok msg="" ktype="" kfp="" kb="" auth="" alias="" alg="" kh="" ctl=$SP_CTL/$i
+  local KT=() KB=() KF=() out err rc spec ty b f k have best=-1 match=-1 types="" list
+  fail() { code=$1 msg="$h: $2"; }
+  scan() {
+    out=$(timeout "$(sp_limit)" "$SP_KEYSCAN" -T 10 -p "$p" "$t" </dev/null 2>/dev/null)
+    while read -r spec ty b _; do
+      [ -n "$spec" ] && [ "${spec#\#}" = "$spec" ] && [ -n "$b" ] || continue
+      f=$(sp_fp "$b") || continue
+      have=no
+      for k in "${!KT[@]}"; do [ "${KT[$k]}" = "$ty" ] && [ "${KF[$k]}" = "$f" ] && have=yes; done
+      [ $have = yes ] || { KT+=("$ty") KB+=("$b") KF+=("$f"); }
+    done <<< "$out"
+  }
+  # a unix socket path holds 108 bytes, and ssh adds a 17 character suffix while it creates the socket
+  if [ $(( ${#ctl} + 17 )) -ge 108 ]; then
+    fail controlpath_too_long "$ctl is too long for a socket"
+  elif ! getent ahosts "$t" >/dev/null 2>&1; then
+    fail name_unresolved "the name cannot be resolved on this server"
+  fi
+  if [ $code = ok ]; then
+    scan
+    if [ ${#KT[@]} -gt 0 ] && [ -n "$want" ]; then
+      have=no
+      for k in "${!KF[@]}"; do [ "${KF[$k]}" = "$want" ] && have=yes; done
+      # one key type may have missed its answer: a key that is merely missing is not a changed key
+      [ $have = yes ] || scan
+    fi
+    if [ ${#KT[@]} -eq 0 ]; then
+      err=$(timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$t" "$p" 2>&1); rc=$?
+      if [ $rc -eq 0 ]; then
+        fail ssh_failed "port $p answers, but no ssh host key came back"
+      elif [[ $err == *refused* ]]; then
+        fail port_refused "connection refused on port $p"
+      else
+        fail port_timeout "no answer on port $p"
+      fi
+    fi
+  fi
+  if [ $code = ok ]; then
+    for k in "${!KT[@]}"; do
+      types=${types:+$types, }${KT[$k]}
+      if [ -n "$(sp_alg_for "${KT[$k]}")" ] && { [ $best -lt 0 ] || [ "$(sp_rank "${KT[$k]}")" -lt "$(sp_rank "${KT[$best]}")" ]; }; then
+        best=$k
+      fi
+      [ "${KF[$k]}" = "$want" ] && match=$k
+    done
+    if [ $best -lt 0 ]; then
+      fail ssh_failed "this server's ssh settings allow none of the node's host key types ($types)"
+    elif [ -z "$want" ]; then
+      ktype=${KT[$best]} kfp=${KF[$best]}
+      code=hostkey_unknown msg="confirm the host key $kfp and check again with it"
+    elif [ $match -lt 0 ]; then
+      ktype=${KT[$best]} kfp=${KF[$best]}
+      fail hostkey_mismatch "the host key is $kfp, not $want"
+    else
+      ktype=${KT[$match]} kfp=${KF[$match]} kb=${KB[$match]}
+      alg=$(sp_alg_for "$ktype")
+      kh=$SP_DIR/known_hosts.$SP_RUN.$i
+      if [ -z "$alg" ]; then
+        fail ssh_failed "the confirmed host key is $ktype, which this server's ssh settings do not allow; check the node again and confirm the key shown then"
+      else
+        # kept under a name of our own (HostKeyAlias), so nothing depends on how ssh spells a host and a port
+        alias=$(printf '%s_%s' "$h" "$p" | tr 'A-Z' 'a-z')
+        sp_write "$kh" "$alias $ktype $kb"$'\n' || fail ssh_failed "cannot write $kh"
+      fi
+    fi
+  fi
+  # which ways to log in the node's sshd allows for this account: a connection that tries none of them gets the list
+  # from the server, nothing is counted as a failed login. password when it is allowed, else keyboard-interactive
+  if [ $code = ok ]; then
+    err=$(timeout "$(sp_limit)" "$SP_SSH" -F "$SP_CFG" -o ControlPath=none -o "UserKnownHostsFile=$kh" -o "HostKeyAlgorithms=$alg" \
+      -o "HostKeyAlias=$alias" -p "$p" -l "$u" -T "$t" true </dev/null 2>&1 >/dev/null); rc=$?
+    if [[ $err =~ Permission\ denied\ \(([^\)]*)\) ]]; then
+      list=",${BASH_REMATCH[1]},"
+      if [[ $list == *,password,* ]]; then
+        auth=password
+      elif [[ $list == *,keyboard-interactive,* ]]; then
+        auth=keyboard-interactive
+      else
+        list=${list#,}
+        fail no_password_auth "sshd allows only ${list%,} for $u"
+      fi
+    elif [ $rc -eq 0 ]; then
+      fail no_password_auth "the node let $u in without any login; a password login is needed"
+    elif [ $rc -eq 124 ]; then
+      fail login_timeout "sshd did not answer in time (step: reading the allowed login methods)"
+    else
+      sh_classify "$h" "$p" "$err"
+      code=$SC_CODE msg=$SC_MSG
+    fi
+  fi
+  if [ $code = ok ]; then
+    sp_write "$SP_DIR/prep.$SP_RUN.$i.cfg" "Host $h"$'\n'"  HostName $t"$'\n'"  Port $p"$'\n'"  User $u"$'\n'"  ControlPath $ctl"$'\n'"  UserKnownHostsFile $kh"$'\n'"  HostKeyAlgorithms $alg"$'\n'"  HostKeyAlias $alias"$'\n' \
+      || { fail ssh_failed "cannot write $SP_DIR/prep.$SP_RUN.$i.cfg"; }
+  fi
+  local keys=""
+  for k in "${!KT[@]}"; do
+    keys="${keys:+$keys, }{ \"type\": $(sh_json "${KT[$k]}"), \"sha256\": $(sh_json "${KF[$k]}") }"
+  done
+  printf '{ "host": %s, "target": %s, "port": %s, "user": %s, "code": %s, "message": %s, "action": %s, ' \
+    "$(sh_json "$h")" "$(sh_json "$t")" "$(sh_json "$p")" "$(sh_json "$u")" "$(sh_json "$code")" "$(sh_json "$msg")" \
+    "$(sh_json "$(sh_action_for "$code")")"
+  printf '"hostkey_type": %s, "hostkey_sha256": %s, "hostkeys": [%s], "auth": %s, "alias": %s, "alg": %s, "known_hosts": %s, "control_path": %s }' \
+    "$(sh_json "$ktype")" "$(sh_json "$kfp")" "$keys" "$(sh_json "$auth")" "$(sh_json "$alias")" "$(sh_json "$alg")" \
+    "$(sh_json "$kh")" "$(sh_json "$ctl")"
+}
+
+# the nodes side by side
+sp_pids=()
+for i in "${!SP_H[@]}"; do
+  rm -f -- "$SP_DIR/prep.$SP_RUN.$i" "$SP_DIR/prep.$SP_RUN.$i.cfg"
+  sp_node "$i" > "$SP_DIR/prep.$SP_RUN.$i" &
+  sp_pids+=($!)
+done
+for pid in "${sp_pids[@]}"; do wait "$pid"; done
+sp_nodes="" sp_blocks="" sp_all=yes
+for i in "${!SP_H[@]}"; do
+  sp_j=$(cat "$SP_DIR/prep.$SP_RUN.$i" 2>/dev/null)
+  if [ -f "$SP_DIR/prep.$SP_RUN.$i.cfg" ]; then
+    sp_blocks+=$(cat "$SP_DIR/prep.$SP_RUN.$i.cfg")$'\n'
+  else
+    sp_all=no
+  fi
+  if [ -z "$sp_j" ]; then
+    sp_all=no
+    sp_j="{ \"host\": $(sh_json "${SP_H[$i]}"), \"target\": $(sh_json "${SP_T[$i]}"), \"port\": $(sh_json "${SP_P[$i]}"), \"user\": $(sh_json "${SP_U[$i]}"), \"code\": \"ssh_failed\", \"message\": $(sh_json "${SP_H[$i]}: the check of the node ended without a result"), \"action\": $(sh_json "$(sh_action_for ssh_failed)"), \"hostkey_type\": \"\", \"hostkey_sha256\": \"\", \"hostkeys\": [], \"auth\": \"\", \"alias\": \"\", \"alg\": \"\", \"known_hosts\": \"\", \"control_path\": \"\" }"
+  fi
+  sp_nodes="${sp_nodes:+$sp_nodes, }$sp_j"
+  rm -f -- "$SP_DIR/prep.$SP_RUN.$i" "$SP_DIR/prep.$SP_RUN.$i.cfg"
+done
+if ! sp_write "$SP_CFG" "# written for one run of ha_task.sh; it holds no secret"$'\n'"$sp_blocks$SP_COMMON"; then
+  sp_out ssh_failed "cannot write $SP_CFG" 2
+fi
+printf '{ "interface": "1.0", "result": %s, "code": "", "message": "", "config": %s, "nodes": [%s] }\n' \
+  "$(sh_json "$([ $sp_all = yes ] && echo ok || echo fail)")" "$(sh_json "$SP_CFG")" "$sp_nodes"
+[ $sp_all = yes ]
 exit $?
 }
 fi
