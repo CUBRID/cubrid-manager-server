@@ -1,0 +1,392 @@
+[
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opdbc",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_opdbc",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "yes",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_opdbc",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "deleteuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "updateuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "killtransaction",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "executecasrunner",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "removecasrunnertmpfile",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "setautoaddvol",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opdbc"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opdbo",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_opdbo",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_opdbo",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "deleteuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "updateuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "killtransaction",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "executecasrunner",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "removecasrunnertmpfile",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "setautoaddvol",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opdbo"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opmon",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_opmon",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "yes",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_opmon",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deleteuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "updateuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "killtransaction",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "executecasrunner",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "removecasrunnertmpfile",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "setautoaddvol",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opmon"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opbrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_opbrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_opbrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deleteuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "updateuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "killtransaction",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "executecasrunner",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "removecasrunnertmpfile",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "setautoaddvol",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opbrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opjob",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_opjob",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "no",
+   "job": "yes",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_opjob",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "createuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "deleteuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "updateuser",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "killtransaction",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "executecasrunner",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "removecasrunnertmpfile",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "setautoaddvol",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "allowed"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_opjob"
+ }
+]

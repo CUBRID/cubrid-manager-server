@@ -1,0 +1,550 @@
+[
+ {
+  "task": "writeandsaveconf",
+  "token": "",
+  "confpath": "$CUBRID/conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "",
+  "confpath": "$CUBRID/conf/../conf//cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeprivatedata",
+  "token": "",
+  "confname": "../../conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "resetlog",
+  "token": "",
+  "path": "$CUBRID/conf/cubrid_broker.conf/",
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "removelog",
+  "token": "",
+  "files": [
+   {
+    "path": "$CUBRID/conf/cubrid_broker.conf/"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbc",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bfdbc",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "yes",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfdbc",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied",
+  "test_note": "setsysparam for cubrid_broker.conf (BRK is required)"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/../conf//cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeprivatedata",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "../../conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "resetlog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "path": "$CUBRID/conf/cubrid_broker.conf/",
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "removelog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "files": [
+   {
+    "path": "$CUBRID/conf/cubrid_broker.conf/"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "getallsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbc"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbo",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bfdbo",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfdbo",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied",
+  "test_note": "setsysparam for cubrid_broker.conf (BRK is required)"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/../conf//cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeprivatedata",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "../../conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "resetlog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "path": "$CUBRID/conf/cubrid_broker.conf/",
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "removelog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "files": [
+   {
+    "path": "$CUBRID/conf/cubrid_broker.conf/"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "getallsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbo"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfnone",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_bfnone",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "none",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfnone",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied",
+  "test_note": "setsysparam for cubrid_broker.conf (BRK is required)"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeandsaveconf",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confpath": "$CUBRID/conf/../conf//cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "writeprivatedata",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "../../conf/cubrid_broker.conf/",
+  "confdata": [
+   "authtest"
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "resetlog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "path": "$CUBRID/conf/cubrid_broker.conf/",
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "removelog",
+  "token": "$CASE_LOGIN_TOKEN",
+  "files": [
+   {
+    "path": "$CUBRID/conf/cubrid_broker.conf/"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam"
+ },
+ {
+  "task": "getallsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfnone"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfbrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bfbrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfbrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfbrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbobrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bfdbobrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfdbobrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfdbobrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfcas",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_bfcas",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "admin",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfcas",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfcas"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfadmin",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_bfadmin",
+  "password": "authtest1",
+  "authoritylist": {
+   "admin": "yes"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_bfadmin",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "setsysparam",
+  "token": "$CASE_LOGIN_TOKEN",
+  "confname": "cubrid_broker.conf",
+  "test_confdata_file": "$CUBRID/conf/cubrid_broker.conf",
+  "test_expect": "success"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_bfadmin"
+ }
+]

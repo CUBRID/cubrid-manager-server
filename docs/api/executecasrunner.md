@@ -9,7 +9,7 @@ The statements to be replayed are given in one of two ways. When `executelogfile
 
 The broker port is taken from `cubrid_broker.conf`, using `brokername`.
 
-Permissions required to run this task: one of DBC, DBO, BRK, MON
+Permissions required to run this task: one of DBC, DBO
 
 * Paths are limited as described in [File Access](README.md#file-access): only under `$CUBRID` and `$CUBRID_DATABASES`, and never a protected file such as `conf/cm.pass`.
 

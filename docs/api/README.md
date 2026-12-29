@@ -53,10 +53,10 @@ Every task requires one of the permissions below, or only a login. The permissio
 
 | **Permission Name** | **Permission Description** |
 | --- | --- |
-| DBC | Database Creation - create, delete, rename and copy databases |
-| DBO | Database Operation - use database utilities and modify configuration files |
+| DBC | Database Creation - create, delete, rename and copy databases. Includes every permission of DBO |
+| DBO | Database Operation - use database utilities, manage database users, control HA and modify configuration files |
 | BRK | Broker - start, stop and configure brokers (including shard brokers) |
-| MON | Monitoring - change monitoring settings and status templates |
+| MON | Monitoring - start and stop statdump and change status templates. The monitoring interval (`set_mon_interval`) needs ADMIN |
 | JOB | Automation - set up automated jobs and read their settings |
 | VAR | Show Variable - no task requires it at present |
 | ADMIN | Administrator - runs every task, including CMS user management |
@@ -87,6 +87,8 @@ The permissions of a CMS user are read from `cmdb.pass` on every request:
 
 - CMS user management (`adddbmtuser`, `updatedbmtuser`, `deletedbmtuser`, `adddbmtuser_new`, `updatedbmtuser_new`, `force_logout`) requires ADMIN.
 - `setdbmtpasswd`: every user can change its own password; only ADMIN can change another user's.
+- Starting, stopping and configuring brokers requires BRK. DBC and DBO do not include it. This also holds for the tasks that write a file: see `cubrid_broker.conf` in [File Access](#file-access).
+- `execautostart` starts databases and brokers. It starts the brokers only if the user also has BRK (or ADMIN); without it only the databases are started, and the response (`auto_start.brokers`) and `autojobs.log` tell that the brokers were skipped.
 - No response carries a password: neither CMS user passwords (`getdbmtuserinfo`) nor the mail password (`getautojobconf`).
 
 ## Session
@@ -155,6 +157,7 @@ Tasks that take a file or directory path accept only paths under `$CUBRID` and `
 - `copyfolder` does not follow links inside the tree: on Linux a symbolic link is copied as a link (its target is not read), on Windows a symbolic link or junction in the source fails the copy, and on both it fails rather than write through a link that is already in the destination. `deletefolder` removes a link itself, not what it points to.
 - Tasks that write, empty or delete a file (`writeandsaveconf`, `writeprivatedata`, `resetlog`, `removelog`, the destination of `copyfolder`) and `deletefolder` refuse `$CUBRID/bin` and paths under it (`writing under $CUBRID/bin is not allowed`).
 - `$CUBRID/conf/cm.conf` and `$CUBRID_DATABASES/databases.txt` can be written only by an admin, with [setsysparam](setsysparam.md). The tasks above refuse them whatever the user's permission (`cm.conf and databases.txt can be changed only by an admin with setsysparam`), and `copyfolder` (destination) and `deletefolder` refuse a directory that holds one of them (`the directory contains cm.conf or databases.txt`). Any task may still read them.
+- `$CUBRID/conf/cubrid_broker.conf` can be written only by a user with BRK (or ADMIN), with [broker_setparam](broker_setparam.md), or with [setsysparam](setsysparam.md) if the user may also run that task. The other tasks above refuse it whatever the user's permission (`cubrid_broker.conf can be changed only by a user with BRK, with broker_setparam`), and `copyfolder` (destination) and `deletefolder` refuse a directory that holds it (`the directory contains cubrid_broker.conf`). Any task may still read it.
 - Both checks compare the file the operating system really opens, so another name for the same file does not get past them, also when the last parts of the path do not exist yet (they are judged through the nearest existing directory, so `<link to $CUBRID/bin>/new/dir` counts as under `$CUBRID/bin`): a symbolic link, and on Windows also an 8.3 short name (`CM~1.PAS`), trailing dots or spaces (`cm.pass.`), a different case or a junction. On Windows a path with an alternate data stream (`cm.pass:x`, a `:` anywhere but after the drive letter) is refused as an invalid file name.
 - Tasks that replace the contents of a file (`writeandsaveconf`, `writeprivatedata`, [setsysparam](setsysparam.md)) refuse an existing executable file and leave it as it is (`writing to an executable file is not allowed`), since the file would keep its mode and the new contents could be run. On Linux that is a file with any execute bit, of the owner, the group or the others (for a symbolic link, the file it points to). On Windows it is a file whose extension Windows runs (`.com`, `.exe`, `.bat`, `.cmd`, `.vbs`, `.vbe`, `.js`, `.jse`, `.wsf`, `.wsh`, `.msc`, `.cpl`, `.ps1`), also when it is reached by another name. A new file is created without an execute bit (at most `0644` on Linux, whatever the umask), and an existing file that is not executable keeps its mode. To change an executable file, take its execute bits away or edit it on the server. `writeandsaveconf` refuses an executable file before it makes the backup `<file>.bak`, so a refused request leaves no backup. The backup is written under the same rules as the file itself: it is refused when `<file>.bak` is executable (the request fails and `<file>` is not changed), and a new backup gets the mode of the file without its execute bits.
 - `copyfolder` copies each file under the same rules. It does not overwrite a file in the destination that is executable: the copy stops with `writing to an executable file is not allowed: <file>`, that file is left as it is, and the files copied before it stay. A new copy gets the mode of the source file without its execute bits, so a copied script is not executable until its execute bits are set on the server. On Windows, where the extension decides, a source file with one of the extensions above cannot be copied at all, and the copy stops there. [copydb](copydb.md) copies `cubrid.conf` under the same rules, but does not fail when it is refused: the database is already copied.
@@ -206,15 +209,15 @@ The Permission column is generated from the task tables (see [Interface Permissi
 
 | **Interface Name** | **Connection Type** | **Permission** | **Support Version** |
 | --- | --- | --- | --- |
-| [startbroker](startbroker.md) | socket, http | DBC, DBO, BRK |
-| [stopbroker](stopbroker.md) | socket, http | DBC, DBO, BRK |
+| [startbroker](startbroker.md) | socket, http | BRK |
+| [stopbroker](stopbroker.md) | socket, http | BRK |
 | [getaddbrokerinfo](getaddbrokerinfo.md) | socket, http | any logged-in user |
-| [deletebroker](deletebroker.md) | socket, http | DBC, DBO, BRK |
+| [deletebroker](deletebroker.md) | socket, http | BRK |
 | [getbrokerstatus](getbrokerstatus.md) | socket, http | any logged-in user |
-| [broker_setparam](broker_setparam.md) | socket, http | DBC, DBO, BRK |
-| [broker_start](broker_start.md) | socket, http | DBC, DBO, BRK |
-| [broker_stop](broker_stop.md) | socket, http | DBC, DBO, BRK |
-| [broker_restart](broker_restart.md) | socket, http | DBC, DBO, BRK |
+| [broker_setparam](broker_setparam.md) | socket, http | BRK |
+| [broker_start](broker_start.md) | socket, http | BRK |
+| [broker_stop](broker_stop.md) | socket, http | BRK |
+| [broker_restart](broker_restart.md) | socket, http | BRK |
 | [getbrokerdiagdata](getbrokerdiagdata.md) | socket, http | any logged-in user |
 | [getbrokersinfo](getbrokersinfo.md) | socket, http | any logged-in user |
 
@@ -256,9 +259,9 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | **Interface Name** | **Connection Type** | **Permission** | **Support Version** |
 | --- | --- | --- | --- |
 | [userinfo](userinfo.md) | socket, http | any logged-in user |
-| [createuser](createuser.md) | socket, http | DBO |
-| [deleteuser](deleteuser.md) | socket, http | DBO |
-| [updateuser](updateuser.md) | socket, http | DBO |
+| [createuser](createuser.md) | socket, http | DBC, DBO |
+| [deleteuser](deleteuser.md) | socket, http | DBC, DBO |
+| [updateuser](updateuser.md) | socket, http | DBC, DBO |
 | [userverify](userverify.md) | socket, http | any logged-in user |
 
 ### CM User
@@ -279,7 +282,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | **Interface Name** | **Connection Type** | **Permission** | **Support Version** |
 | --- | --- | --- | --- |
 | [gettransactioninfo](gettransactioninfo.md) | socket, http | any logged-in user |
-| [killtransaction](killtransaction.md) | socket, http | DBC, DBO, MON |
+| [killtransaction](killtransaction.md) | socket, http | DBC, DBO |
 
 ### Trigger
 
@@ -300,7 +303,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [deletebackupinfo](deletebackupinfo.md) | socket, http | DBC, DBO, JOB |
 | [setbackupinfo](setbackupinfo.md) | socket, http | DBC, DBO, JOB |
 | [getautoaddvol](getautoaddvol.md) | socket, http | any logged-in user |
-| [setautoaddvol](setautoaddvol.md) | socket, http | DBC, DBO |
+| [setautoaddvol](setautoaddvol.md) | socket, http | DBC, DBO, JOB |
 | [getautoexecquery](getautoexecquery.md) | socket, http | any logged-in user |
 | [setautoexecquery](setautoexecquery.md) | socket, http | DBC, DBO, JOB |
 
@@ -341,7 +344,7 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [getautobackupdberrlog](getautobackupdberrlog.md) | socket, http | any logged-in user |
 | [getautoexecqueryerrlog](getautoexecqueryerrlog.md) | socket, http | any logged-in user |
 | [getautoaddvollog](getautoaddvollog.md) | socket, http | any logged-in user |
-| [getadminloginfo](getadminloginfo.md) | socket, http | ADMIN |
+| [getadminloginfo](getadminloginfo.md) | socket, http | any logged-in user |
 | [getlogfileinfo](getlogfileinfo.md) | socket, http | any logged-in user |
 | [analyzecaslog](analyzecaslog.md) | socket, http | any logged-in user |
 | [getcaslogtopresult](getcaslogtopresult.md) | socket, http | any logged-in user |
@@ -371,8 +374,8 @@ The Permission column is generated from the task tables (see [Interface Permissi
 | [logout](logout.md) | socket, http | any logged-in user |
 | [getcmsenv](getcmsenv.md) | socket, http | no login required |
 | [getenv](getenv.md) | socket, http | any logged-in user |
-| [shard_start](shard_start.md) | socket, http | DBC, DBO, BRK |
-| [shard_stop](shard_stop.md) | socket, http | DBC, DBO, BRK |
+| [shard_start](shard_start.md) | socket, http | BRK |
+| [shard_stop](shard_stop.md) | socket, http | BRK |
 
 <!-- generated by tools/gen_task_authority.py: tasks without a document -->
 
@@ -386,13 +389,13 @@ document of their own yet.
 | adddbmtuser_new | http | ADMIN |
 | automail | http | DBC, DBO, JOB |
 | autoupdate | socket, http | ADMIN |
-| broker_changer | socket, http | DBC, DBO, BRK |
+| broker_changer | socket, http | BRK |
 | [checkdir](checkdir.md) | socket, http | any logged-in user |
 | [checkfile](checkfile.md) | socket, http | any logged-in user |
 | copyfolder | socket, http | DBC, DBO |
 | deletefolder | socket, http | DBC, DBO |
 | execautostart | http | DBC, DBO |
-| [executecasrunner](executecasrunner.md) | socket, http | DBC, DBO, BRK, MON |
+| [executecasrunner](executecasrunner.md) | socket, http | DBC, DBO |
 | [generatecert](generatecert.md) | socket, http | ADMIN (debug builds only) |
 | getaccesslogfiles | socket, http | any logged-in user |
 | [getautojobconf](getautojobconf.md) | http | DBC, DBO, JOB |
@@ -413,10 +416,10 @@ document of their own yet.
 | ha_copylogdb | socket, http | DBC, DBO |
 | isupdatesuccess | socket, http | ADMIN |
 | keepalive | socket, http | any logged-in user |
-| kill_process | socket, http | DBC, DBO |
+| kill_process | socket, http | ADMIN |
 | list_dir | socket, http | any logged-in user |
 | readprivatedata | http | DBC, DBO, BRK |
-| removecasrunnertmpfile | socket, http | DBC, DBO, BRK, MON |
+| removecasrunnertmpfile | socket, http | DBC, DBO |
 | removefiles | socket, http | DBC, DBO |
 | [rolechange](rolechange.md) | socket, http | DBC, DBO |
 | [runscript](runscript.md) | socket, http | ADMIN (debug builds only) |
@@ -424,7 +427,7 @@ document of their own yet.
 | [sendmail](sendmail.md) | http | DBC, DBO, MON (debug builds only) |
 | [setautojobconf](setautojobconf.md) | http | DBC, DBO, JOB |
 | setautostart | http | DBC, DBO, JOB |
-| setloglevel | http | DBC, DBO, MON |
+| setloglevel | http | ADMIN |
 | updateattribute | socket, http | DBC, DBO |
 | updatedbmtuser_new | http | ADMIN |
 | writeandsaveconf | socket, http | DBC, DBO |
