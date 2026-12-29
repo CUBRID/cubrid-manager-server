@@ -1547,7 +1547,8 @@ action_for() {
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
     job_dir_no_room) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), or make it writable again, then try again (nothing was changed)" ;;
     state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone)" ;;
-    abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
+    abandon_node_alive) echo "The node is up: give its account and roll back without abandoning it, so that its settings are put back too; if only this server does not reach it, check the network between this server and it" ;;
+    abandon_node_unchecked) echo "Give the node's address so that this server can check that it is gone, or confirm abandoning it without the check" ;;
     sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
     port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
     slave_db_running) echo "Stop the database on the new node" ;;
@@ -6542,6 +6543,37 @@ if [ "$ACTION" = rollback ]; then
     fi
   fi
   if [ ${#ABANDON[@]} -gt 0 ]; then
+    # A6: an abandoned node is a node of the job, and does not answer this server: its ssh port (of the job) and the
+    # manager's port (the nodes are taken to use the same one) are tried once, 3 s each, at its address (--node-ip,
+    # else its name); a refused connection also means the machine is up. A name not found here cannot be tried:
+    # refused unless the user confirmed abandoning it unchecked
+    for x in "${ABANDON[@]}"; do
+      ap="" addr=$x
+      for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$x" ] && ap=${NEW_PORT[$i]}; done
+      for i in "${!EX_HOST[@]}"; do [ "${EX_HOST[$i]}" = "$x" ] && ap=${EX_PORT[$i]}; done
+      if ! valid_name "$x" || [ -z "$ap" ] || [ "$x" = "$L" ]; then
+        JOB[error]=invalid_request JOB[message]="--abandon-node $x: not a node of job $UUID"; finish fail
+      fi
+      for nip in "${NODE_IP_ARG[@]}"; do [ "${nip%%=*}" = "$x" ] && addr=${nip#*=}; done
+      if ! ipv4_ok "$addr" && ! getent ahostsv4 "$addr" >/dev/null 2>&1; then
+        [ "$CONFIRM_ABANDON_UNCHECKED" = 1 ] && { log "$x: not found on this server, abandoned unchecked (confirmed)"; continue; }
+        JOB[error]=abandon_node_unchecked JOB[message]="$x is not found on this server (no address, and its name does not resolve here), so it cannot be checked that it is gone"
+        JOB[error_action]=$(action_for abandon_node_unchecked); finish fail
+      fi
+      answered=""
+      for port in $ap ${CMS_PORT:-}; do
+        [[ $port =~ ^[0-9]{1,5}$ ]] || continue
+        if out=$(LC_ALL=C LANG=C timeout 3 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$addr" "$port" 2>&1); then
+          answered+="${answered:+, }port $port accepts connections"
+        elif [[ $out == *refused* ]]; then
+          answered+="${answered:+, }port $port refuses connections"
+        fi
+      done
+      if [ -n "$answered" ]; then
+        JOB[error]=abandon_node_alive JOB[message]="$x answers on the network ($addr: $answered), so it is not gone"
+        JOB[error_action]=$(action_for abandon_node_alive); finish fail
+      fi
+    done
     # M48: an abandoned node that another node of the job still reaches (its ssh or manager port answers or refuses)
     # is not gone: only this server lost it. Refused before anything is undone
     reached=""
