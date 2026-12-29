@@ -588,6 +588,70 @@ static const char *cancellable_tasks[] =
   NULL
 };
 
+/* for the tasks whose utility opens the database without its server */
+#define CANCEL_GUIDE_RECOVERY \
+  " If the database server was not running, the next start of the database recovers it first and may take longer " \
+  "than usual."
+
+/*
+ * what is left when a task in cancellable_tasks [] is cancelled, and what the
+ * user has to do about it. CMS itself does not delete or repair anything.
+ */
+static const struct
+{
+  const char *task_name;
+  const char *after_start;      /* the utility was ended while it ran */
+  const char *before_start;     /* the utility was not started */
+} cancel_guides[] =
+{
+  {
+    "backupdb",
+    "The database is not changed. Delete the incomplete backup volumes (<database>_bk<level>v<number>) in the backup "
+    "directory. Older backups of the same or a higher level in that directory may have been deleted when this backup "
+    "started, so check the list of backups and take a full backup if needed." CANCEL_GUIDE_RECOVERY,
+    "The database and its backups are not changed."
+  },
+  {
+    "copydb",
+    "The source database is kept, even if 'move' was requested. Delete the files that this job created in the paths of "
+    "the new database, such as the volumes, _vinf, _lgat and _lginf; the new database may not be in databases.txt, and "
+    "then deletedb cannot delete them. If 'overwrite' was requested, the database to overwrite may be already deleted."
+    CANCEL_GUIDE_RECOVERY,
+    "No database is changed. Empty folders for the new database may have been created."
+  },
+  {
+    "createdb",
+    "The new database is not registered in cmdb.pass. If this job added it to databases.txt, delete it with "
+    "'cubrid deletedb' and then check the folders for remaining files. If it is not in databases.txt, delete the files "
+    "that this job created in the volume, log, additional volume and lob folders. Also delete the cubrid.conf that this "
+    "job created in the volume folder.",
+    "No database is created. The folders for the new database and a cubrid.conf in the volume folder may have been "
+    "created."
+  },
+  {
+    "loaddb",
+    "The rows committed before the cancel stay in the database, and the rows after the last commit are rolled back at "
+    "the next start of the database. Before loading again, delete the loaded rows or restore a backup taken before the "
+    "load. The input files are kept, even if their deletion was requested." CANCEL_GUIDE_RECOVERY,
+    "The database is not changed. The input files are kept, even if their deletion was requested."
+  },
+  {
+    "restoredb",
+    "The volumes are only partly restored, so do not start or use the database. Restore it again from the beginning "
+    "with the same backup, and check the log folder for remaining *_tmp files. If 'recoverypath' was given, the path of "
+    "the database in databases.txt is already changed to it.",
+    "The volumes are not changed. If 'recoverypath' was given, the path of the database in databases.txt may be already "
+    "changed to it."
+  },
+  {
+    "unloaddb",
+    "The database is not changed. Delete the incomplete output files (<prefix>_schema, <prefix>_objects, "
+    "<prefix>_indexes, <prefix>_trigger and others) and the hash file in the target directory." CANCEL_GUIDE_RECOVERY,
+    "The database is not changed."
+  },
+  {NULL, NULL, NULL}
+};
+
 class async_request
 {
   public:
@@ -639,6 +703,35 @@ is_cancellable_task (const string &task_name)
     }
 
   return false;
+}
+
+/*
+ * set_cancelled_response () - make response say that the job was cancelled:
+ *   "error" is "cancelled", and "note" tells what is left.
+ *
+ *   response(in/out): the response of the task
+ *   task_name(in): a task in cancellable_tasks []
+ *   is_started(in): true if its utility was started
+ */
+static void
+set_cancelled_response (Json::Value &response, const string &task_name, bool is_started)
+{
+  string note = task_name + (is_started ? " was cancelled." : " was cancelled before it started.");
+
+  for (int i = 0; cancel_guides[i].task_name != NULL; i++)
+    {
+      if (task_name == cancel_guides[i].task_name)
+	{
+	  note += " ";
+	  note += is_started ? cancel_guides[i].after_start : cancel_guides[i].before_start;
+	  break;
+	}
+    }
+
+  response["task"] = task_name;
+  response["status"] = STATUS_FAILURE;
+  response["error"] = "cancelled";
+  response["note"] = note;
 }
 
 /*
@@ -1198,12 +1291,14 @@ cm_async_request_handler (void *lpArg)
   async_request *async_param = (async_request *) lpArg;
   Json::Value &request = async_param->request;
   Json::Value &response = async_param->response;
+  /* what it stays as if the task ends before it runs its utility */
+  CANCEL_CHILD_RESULT run_result = CANCEL_CHILD_NOT_STARTED;
 
   cli_request = nv_create (5, NULL, "\n", ":", "\n");
   cli_response = nv_create (5, NULL, "\n", ":", "\n");
   if (async_param->is_cancellable)
     {
-      set_thread_cancel_control (&async_param->cancel_control);
+      set_thread_cancel_control (&async_param->cancel_control, &run_result);
     }
   try
     {
@@ -1226,9 +1321,17 @@ cm_async_request_handler (void *lpArg)
     }
   if (async_param->is_cancellable)
     {
-      set_thread_cancel_control (NULL);
-      /* for a task that failed before it ran its utility */
-      async_param->cancel_control.begin_finishing ();
+      set_thread_cancel_control (NULL, NULL);
+      /*
+       * An accepted cancel decides the response, whatever the task made of
+       * the end of its utility. The exception is CANCEL_CHILD_WAIT_FAILED:
+       * the utility may still be running, so the failure is kept.
+       */
+      if (!async_param->cancel_control.begin_finishing () && run_result != CANCEL_CHILD_WAIT_FAILED)
+	{
+	  set_cancelled_response (response, request.get ("task", "").asString (),
+				  run_result == CANCEL_CHILD_CANCELLED);
+	}
     }
 
   nv_destroy (cli_request);

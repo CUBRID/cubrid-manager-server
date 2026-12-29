@@ -32,6 +32,7 @@
 #include <ctime>
 
 #include "cm_dep.h"
+#include "cm_cancel_child.h"
 
 #define DBMT_ERROR_MSG_SIZE    5000
 
@@ -298,9 +299,7 @@ typedef struct
 
 } T_FSERVER_TASK_INFO;
 
-class cancel_child_control;
-
-void set_thread_cancel_control (cancel_child_control *control);
+void set_thread_cancel_control (cancel_child_control *control, CANCEL_CHILD_RESULT *run_result);
 
 int ts_userinfo (nvplist *in, nvplist *out, char *_dbmt_error);
 int ts_create_user (nvplist *req, nvplist *res, char *_dbmt_error);

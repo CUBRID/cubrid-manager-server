@@ -564,17 +564,24 @@ set_child_exit_error (const char *util_name, int exit_status, char *_dbmt_error)
  */
 static thread_local cancel_child_control *thread_cancel_control = NULL;
 
+/* where run_cancellable_task () of this thread leaves its result; used only with thread_cancel_control */
+static thread_local CANCEL_CHILD_RESULT *thread_run_result = NULL;
+
 /*
  * set_thread_cancel_control () - make run_cancellable_task () of this thread run
  *   the utility with control.
  *
  *   control(in): the control of the job, or NULL when the job ends. It must
  *                be alive until then.
+ *   run_result(out): what run_cancellable_task () returned to the task. It is
+ *                    not changed if the task ends before it calls that. As
+ *                    control, it must be alive until the job ends.
  */
 void
-set_thread_cancel_control (cancel_child_control *control)
+set_thread_cancel_control (cancel_child_control *control, CANCEL_CHILD_RESULT *run_result)
 {
   thread_cancel_control = control;
+  thread_run_result = run_result;
 }
 
 /*
@@ -603,6 +610,7 @@ run_cancellable_task (const char *const argv[], const char *stdin_file, char *st
 
   result = run_cancellable_child (argv, stdin_file, stdout_file, stderr_file, *thread_cancel_control,
 				  CANCEL_CHILD_GRACE_MSEC, exit_status);
+  *thread_run_result = result;
   if (result == CANCEL_CHILD_START_FAILED || result == CANCEL_CHILD_WAIT_FAILED)
     {
       /* the arguments are not logged: they can hold a password */
@@ -3627,6 +3635,17 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   run_result = run_cancellable_task (argv, NULL, NULL, createdb_err_file, &exit_status);    /* createdb */
 
+  /*
+   * Cancelled, or its end is not known. Whatever createdb wrote to the error
+   * file, nothing is deleted: the folders may hold files of the new database.
+   */
+  if (run_result != CANCEL_CHILD_EXITED && run_result != CANCEL_CHILD_START_FAILED)
+    {
+      unlink (createdb_err_file);
+      sprintf (_dbmt_error, "%s", argv[0]);
+      return ERR_SYSTEM_CALL;
+    }
+
   if (read_error_file (createdb_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) < 0)
     {
       int pos, len, i;
@@ -3700,13 +3719,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	    }
 	}
 
-      sprintf (_dbmt_error, "%s", argv[0]);
-      return ERR_SYSTEM_CALL;
-    }
-
-  /* createdb was started, so the files are left as they are; see below */
-  if (run_result != CANCEL_CHILD_EXITED)
-    {
       sprintf (_dbmt_error, "%s", argv[0]);
       return ERR_SYSTEM_CALL;
     }
@@ -7035,6 +7047,7 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
   /* loaddb */
   if (run_cancellable_task (argv, NULL, tmpfile, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
     {
+      unlink (tmpfile);
       if (access (cubrid_err_file, F_OK) == 0)
 	{
 	  unlink (cubrid_err_file);
