@@ -1094,6 +1094,30 @@ namespace
     string ip;			/* optional: the address to log in to (the node keeps its name) */
   };
 
+  /* every password of a request emptied, read or not (a refused request keeps none either); adds no key */
+  void blank_passwords (Json::Value &request)
+  {
+    const char *const where[][2] = { { "login", "os_password" }, { "dba_passwords", "password" },
+      { "db_accounts", "password" }
+    };
+    for (const auto &w : where)
+      {
+	if (!request.isMember (w[0]) || request[w[0]].type () != Json::arrayValue)
+	  {
+	    continue;
+	  }
+	Json::Value &arr = request[w[0]];
+	for (Json::UInt i = 0; i < arr.size (); i++)
+	  {
+	    Json::Value &e = arr[i];
+	    if (e.type () == Json::objectValue && e.isMember (w[1]) && e[w[1]].type () == Json::stringValue)
+	      {
+		e[w[1]] = "";
+	      }
+	  }
+      }
+  }
+
   /*
    * login of a request: [{host, ssh_port, os_user, hostkey_sha256, ip, os_password}], the nodes to log in to. The
    * passwords are taken out of the request. hostkey_sha256 and os_password may be left out only together (a node's
@@ -1951,9 +1975,11 @@ namespace
    * confirmed key and writes the run's settings file; a node whose key is not the confirmed one (or none was confirmed
    * yet) is not logged in to. Whatever the node's script does runs afterwards, in the job.
    * true: all are in. false: *code and *message say why, s->nodes has every node's result (the nodes that did get in
-   * are logged out again). dir: where the run's files go; the passwords in `nodes` are wiped.
+   * are logged out again). dir: where the run's files go; the passwords in `nodes` are wiped. uuid: the job whose lock
+   * reservation is renewed between ssh_prepare and the logins (each stays under the reservation's minute).
    */
-  bool login_all (const string &dir, int script_fd, vector<node_in> &nodes, login_set *s, string *code, string *message)
+  bool login_all (const string &uuid, const string &dir, int script_fd, vector<node_in> &nodes, login_set *s,
+		  string *code, string *message)
   {
     string why;
     auto fail = [&] (const string &c, const string &m)
@@ -1986,8 +2012,9 @@ namespace
 	lines += n.host + "\t" + (n.ip.empty () ? n.host : n.ip) + "\t" + n.port + "\t" + n.user + "\t" + n.fp + "\n";
       }
     int rc;
+    /* ssh_prepare keeps itself under 55 s; the wait stays under the reservation's minute */
     if (!helper_json (script_fd, { "--ssh-prepare", "--job-dir", dir, "--run", s->run, "--control-dir", s->ctl_dir }, lines,
-		      65,
+		      57,
 		      &s->prepared, &rc, &why))
       {
 	s->prepared = Json::Value ();
@@ -2035,6 +2062,16 @@ namespace
 	/* a host key to confirm, or one that changed, is said as it is; anything else is a node that cannot be logged in to */
 	string c = bad->code == "hostkey_unknown" || bad->code == "hostkey_mismatch" ? bad->code : string ("login_failed");
 	return fail (c, bad->message);
+      }
+    int te, lt = lock_touch (uuid, &te);
+    if (lt < 0)
+      {
+	return fail ("job_dir_unwritable", "cannot write " + jobs_root () + "/lock"
+		     + (te != 0 ? string (": ") + strerror (te) : string ("")));
+      }
+    if (lt > 0)
+      {
+	return fail ("busy", "another job took the lock while this one was checking the nodes");
       }
     /* every step has its own limit (the login 20 s, the check after it); the logins stay under half a minute */
     long long deadline = now_ms () + 30000;
@@ -2389,6 +2426,7 @@ ha_job (Json::Value &request, Json::Value &response)
 	}
       fd5_flags.push_back (k.flag);
     }
+  blank_passwords (request);
   auto give_up = [&] (const string &note)
   {
     wipe_nodes (logins);
@@ -2447,6 +2485,7 @@ ha_job (Json::Value &request, Json::Value &response)
   }
 
   string uuid, dir, old_pid;
+  bool still_running = false;
   if (fresh)
     {
       uuid = new_uuid ();
@@ -2468,8 +2507,8 @@ ha_job (Json::Value &request, Json::Value &response)
 	}
       std::map<string, string> job = key_values (state_of (dir, "job"));
       old_pid = job["pid"];
-      if (job["status"] == "running" && !job["ending"].empty ()
-	  && proc_start ((pid_t) atoi (job["pid"].c_str ())) != job["pid_start"])
+      still_running = job["status"] == "running" && proc_start ((pid_t) atoi (job["pid"].c_str ())) == job["pid_start"];
+      if (job["status"] == "running" && !job["ending"].empty () && !still_running)
 	{
 	  settle_ending (dir, job);	/* it had ended: a rollback or cleanup sees that end, not a killed job */
 	}
@@ -2506,6 +2545,11 @@ ha_job (Json::Value &request, Json::Value &response)
       }
     return refuse_code ("busy", "busy: " + busy_why);
   };
+  /* the job is still writing its end after it let the lock go: a rollback or cleanup must not rewrite its file */
+  if (still_running)
+    {
+      return refuse_busy ("the job is still running: " + uuid);
+    }
   int lr = lock_reserve (uuid, &why, job_kind, action);
   if (lr > 0)
     {
@@ -2559,7 +2603,7 @@ ha_job (Json::Value &request, Json::Value &response)
       lock_release_if (uuid);
       return give_up_job_dir ("cannot write " + jobs_root () + "/lock", te);
     }
-  bool in = logins.empty () || login_all (dir, script_fd, logins, &ls, &code, &message);
+  bool in = logins.empty () || login_all (uuid, dir, script_fd, logins, &ls, &code, &message);
   wipe_nodes (logins);
   /* check_node: the host keys ssh_prepare read, refused or not (the first call's are the ones to confirm) */
   if (action == "check_node" && ls.prepared["nodes"].type () == Json::arrayValue && ls.prepared["nodes"].size () > 0)
@@ -2601,6 +2645,10 @@ ha_job (Json::Value &request, Json::Value &response)
 	    }
 	}
       undo_start ();
+      if (code == "busy")
+	{
+	  return refuse_busy (message);
+	}
       return refuse (code, message, act);
     }
   int lt = lock_touch (uuid, &te);
