@@ -34,7 +34,8 @@
  *     wrote for this run,
  *   - answers status with the script's own files as they are (status.json, check.json, plan, the log), deciding only
  *     what the script cannot tell (it did not start, or it died), and sends it SIGTERM to cancel.
- * OS passwords are never written to a file, an argument or the environment; the script never sees them.
+ * OS passwords are never written to a file, an argument or the environment; only the askpass mode reads each one, once,
+ * from its FIFO for ssh, and the job never sees them.
  */
 
 #if !defined(WINDOWS)
@@ -45,6 +46,7 @@
 #include "cm_server_extend_interface.h"
 #include "cm_ha_add_nodes.h"
 
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -163,7 +165,8 @@ namespace
     return true;
   }
 
-  /* NCA sends numbers as strings ("22"); accept both */
+  /* NCA sends numbers as strings ("22"); accept both. A number with no fraction (2222.0) is that integer, as the
+   * request-to-argument rule takes it; one with a fraction is given as it is, so that the field check refuses it */
   string req_str (const Json::Value &req, const char *key, const string &def = "")
   {
     const Json::Value &v = req[key];
@@ -178,6 +181,13 @@ namespace
     if (v.isUInt ())
       {
 	return std::to_string (v.asUInt ());	/* asInt () throws above INT_MAX */
+      }
+    if (v.type () == Json::realValue)
+      {
+	char buf[64];
+	double d = v.asDouble ();
+	snprintf (buf, sizeof (buf), std::isfinite (d) && d == std::floor (d) && std::fabs (d) < 1e15 ? "%.0f" : "%.17g", d);
+	return buf;
       }
     return def;
   }
@@ -685,7 +695,7 @@ namespace
   }
 
   /*
-   * A long start (the database checks, the logins) must not let the reservation run out before the script takes
+   * A long start (the host key check, the logins) must not let the reservation run out before the script takes
    * the lock over: renews it. 0 renewed, 1 the lock is not this job's reservation any more, -1 it could not be
    * written (*os_error; 0 on a short write)
    */
@@ -1181,7 +1191,7 @@ namespace
 	  {
 	    field = "ip";
 	  }
-	else if ((n.pw.empty () && !n.fp.empty ()) || n.pw.find ('\n') != string::npos || n.pw.find ('\0') != string::npos)
+	else if ((n.pw.empty () && !n.fp.empty ()) || n.pw.find ('\n') != string::npos)
 	  {
 	    field = "os_password";
 	  }
@@ -1347,16 +1357,16 @@ namespace
   {
     static const char *table[][2] =
     {
-      { "local_ssh_missing", "Install the OpenSSH client (openssh-clients) on this server." },
+      { "local_ssh_missing", "Install the OpenSSH client (openssh-clients) on this server" },
       { "auth_failed", "Check the password. If it is right, ask the node's administrator whether the account is locked or may log in." },
       { "script_tampered", "Put the package's file back on this server and find out how it changed." },
       { "script_unsafe", "Fix the owner or the permission on this server as the message says." },
       { "interface_mismatch", "Install the CUBRID package whose manager server and ha_task.sh belong together on this server." },
-      { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." },
-      { "ssh_failed", "See the message and the node's sshd log." },
+      { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again" },
+      { "ssh_failed", "Check the ssh message and the node's sshd settings" },
       { "job_dir_unwritable", "Check the free space and the permissions of the job folder ($CUBRID/tmp/ha_add_nodes) on this server." },
-      { "remote_shell_failed", "Check the account's login shell on the node (a password that expired, or a shell that does not run commands), then try again." },
-      { "busy", "Open the job named in lock_owner and wait until it ends; then run again." },
+      { "remote_shell_failed", "Check the account's login shell on the node" },
+      { "busy", "Open the job named in lock_owner (or in the message) and wait until it ends; then run again" },
       { "interrupted", "Roll the job back (action rollback): it undoes what was done, after checking that the command the job had in flight no longer runs on its node." },
     };
     for (auto &row : table)
@@ -1437,8 +1447,8 @@ namespace
       }
   }
 
-  /* the manager's environment for the job (watch, job, this server's node calls): without the askpass variables,
-     which would turn ha_task.sh into its askpass mode */
+  /* the manager's environment for the script (the watch that runs the job, the interface version check): without the
+     askpass variables, which would turn ha_task.sh into its askpass mode */
   vector<string> job_env ()
   {
     vector<string> env;
@@ -1534,9 +1544,8 @@ namespace
     string code, message, action;	/* code: "ok" or an error code */
     string alias;		/* the name the confirmed key is kept under (HostKeyAlias) */
     string alg, kh, ctl, auth, log;
-    bool master;		/* a ControlMaster was started */
     bool classify;		/* the login failed in a way ssh_classify tells */
-    node_result () : master (false), classify (false)
+    node_result () : classify (false)
     {
     }
   };
@@ -1553,9 +1562,9 @@ namespace
   }
 
   /* the options of every ssh call the manager makes for one node, on top of the settings file */
-  vector<string> node_opts (const string &cfg, const node_result &r, bool with_master)
+  vector<string> node_opts (const string &cfg, const node_result &r)
   {
-    return { "-F", cfg, "-o", "ControlPath=" + (with_master ? r.ctl : string ("none")), "-o", "UserKnownHostsFile=" + r.kh,
+    return { "-F", cfg, "-o", "ControlPath=" + r.ctl, "-o", "UserKnownHostsFile=" + r.kh,
 	     "-o", "HostKeyAlgorithms=" + r.alg, "-o", "HostKeyAlias=" + r.alias, "-p", r.port, "-l", r.user
 	   };
   }
@@ -1575,7 +1584,7 @@ namespace
   }
 
   /*
-   * Step 3: the one login of a node. ssh starts as a ControlMaster in a session without a terminal and asks
+   * The one login of a node. ssh starts as a ControlMaster in a session without a terminal and asks
    * for the password through ha_task.sh in its askpass mode (HA_TASK_MODE=askpass), which reads the FIFO named in
    * HA_ASKPASS_FIFO. The FIFO is opened
    * without blocking: no reader (askpass not called: ssh failed earlier) never holds the manager. The password
@@ -1605,7 +1614,7 @@ namespace
       {
 	argv.insert (argv.end (), { "-o", "KbdInteractiveAuthentication=yes" });
       }
-    vector<string> opts = node_opts (cfg, *r, true);
+    vector<string> opts = node_opts (cfg, *r);
     argv.insert (argv.end (), opts.begin (), opts.end ());
     argv.push_back (target (*r));
     vector<string> env = ssh_env ({ "SSH_ASKPASS=" + script_path (), "SSH_ASKPASS_REQUIRE=force", "DISPLAY=x",
@@ -1712,7 +1721,6 @@ namespace
       }
     else if ((ended == 1 && WIFEXITED (st) && WEXITSTATUS (st) == 0) || (ended == 2 && master_alive (t, r->ctl, left (5))))
       {
-	r->master = true;
 	if (!master_alive (t, r->ctl, left (5)))
 	  {
 	    set_error (r, "ssh_failed", "the connection closed right after the login");
@@ -2057,13 +2065,29 @@ namespace
 	    bad = r;
 	  }
       }
+    /* a refusal before the logins: a node ssh_prepare passed was not logged in to, so it is not_started, not ok */
+    auto not_logged_in = [&] (const string &why)
+    {
+      for (node_result &r : s->nodes)
+	{
+	  if (r.code == "ok")
+	    {
+	      set_error (&r, "not_started", "not logged in: " + why);
+	    }
+	}
+    };
     if (bad != NULL)
       {
+	not_logged_in (bad->host + " was refused first");
 	/* a host key to confirm, or one that changed, is said as it is; anything else is a node that cannot be logged in to */
 	string c = bad->code == "hostkey_unknown" || bad->code == "hostkey_mismatch" ? bad->code : string ("login_failed");
 	return fail (c, bad->message);
       }
     int te, lt = lock_touch (uuid, &te);
+    if (lt != 0)
+      {
+	not_logged_in (lt < 0 ? "the lock file could not be written" : "another job took the lock");
+      }
     if (lt < 0)
       {
 	return fail ("job_dir_unwritable", "cannot write " + jobs_root () + "/lock"
@@ -2276,7 +2300,7 @@ ext_ha_task (Json::Value &request, Json::Value &response)
 }
 
 /*
- * action=jobs (both tasks): the jobs of this host's manager whose script runs (they hold the lock), so the screen can
+ * action=jobs: the jobs of this host's manager whose script runs (they hold the lock), so the screen can
  * open one again; plus the lock line.
  */
 static int
