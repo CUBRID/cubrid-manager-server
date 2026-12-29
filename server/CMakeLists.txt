@@ -210,6 +210,7 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_arg_limit.cpp
   ${CMS_SRC_DIR}/cm_win_command_line.cpp
   ${CMS_SRC_DIR}/cm_ha_add_nodes.cpp
+  ${CMS_SRC_DIR}/cm_ha_task_args.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/cm_ha_script_hash.h
   )
 
