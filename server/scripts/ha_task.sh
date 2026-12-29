@@ -64,12 +64,15 @@
 #     --overwrite-changed             (rollback) put back the copies from before the job also over files that were
 #                                     changed after it (changed_after_job); each is kept as <file>.changed.<tag> first
 #     --dba-passwords-fd5             (run) the dba password of each database comes on descriptor 5 from the manager
+#     --db-accounts-fd5               (check_server, plan) a database account per database for the primary key check
+#                                     comes on descriptor 5 from the manager
 #
 # Every value is an argument; nothing in this file is meant to be edited. The OS passwords never reach this script:
 # the manager logs in to every node first (one ssh ControlMaster per node) and gives the job's ssh settings file
-# (--ssh-config); every ssh here goes through those connections with all authentication turned off. The dba
-# passwords (only to remove old_records) come once through a pipe on descriptor 5, "<db>NUL<password>NUL" pairs, and
-# stay in this shell's memory until the removal ends; csql gets each at its own prompt (tty_csql).
+# (--ssh-config); every ssh here goes through those connections with all authentication turned off. The database
+# passwords come once through a pipe on descriptor 5, records of NUL-ended fields: "dba" <db> <password> (only to
+# remove old_records) and "account" <db> <user> <password> (the primary key check). They stay in this shell's memory
+# only; csql gets each at its own prompt (tty_csql).
 #
 # Work on a node runs the installed copy of this file in node mode: "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node"
 # with the call on stdin; this server runs its own copy the same way. --node-script-sha256 is the manager's reference
@@ -2157,7 +2160,7 @@ CMS_PORT=""
 ABANDON=()   # rollback: nodes gone for good (the user confirmed): their undo lines are left and listed
 is_abandoned() { [[ " ${ABANDON[*]} " == *" $1 "* ]]; }
 CONFIRM_FULL=0 SERVICE_HB=yes REPL_SEC=300
-CONFIRM_OLDREC=0 DBA_PW_FD=0 OVERWRITE_CHANGED=0
+CONFIRM_OLDREC=0 DBA_PW_FD=0 DB_ACC_FD=0 OVERWRITE_CHANGED=0
 DBS_ARG=() NEW_SPEC=() EXIST_SPEC=() KEEP_ARG=() NAME_RES=auto NODE_IP_ARG=() HOSTS_ARG=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -2192,6 +2195,7 @@ while [ $# -gt 0 ]; do
     --confirm-old-records-removal) CONFIRM_OLDREC=1; shift ;;
     --overwrite-changed) OVERWRITE_CHANGED=1; shift ;;
     --dba-passwords-fd5) DBA_PW_FD=1; shift ;;
+    --db-accounts-fd5) DB_ACC_FD=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "$PROG: unknown argument $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -2200,11 +2204,21 @@ case $ACTION in check_server|check_node|check_options|plan|run|rollback|cleanup)
 # PARTIAL: check_server and check_node get only part of the nodes; the checks that need every node (and the new nodes'
 # names) are left to check_options, plan and run
 PARTIAL=0; case $ACTION in check_server|check_node) PARTIAL=1 ;; esac
-# the dba passwords: read once into memory (never exported, never in JOB or the log), then the pipe is closed
-declare -A DBA_PW=()
-if [ "$DBA_PW_FD" = 1 ]; then
-  while IFS= read -r -d '' _k <&5 && IFS= read -r -d '' _v <&5; do valid_name "$_k" && DBA_PW[$_k]=$_v; done
-  _v=""; _k=""
+# the database passwords: read once into memory (never exported, never in JOB or the log), then the pipe is closed.
+# A record of another kind ends the reading (FD5_BAD: the job refuses it as invalid_request)
+declare -A DBA_PW=() DB_ACC_USER=() DB_ACC_PW=()
+FD5_BAD=""
+if [ "$DBA_PW_FD" = 1 ] || [ "$DB_ACC_FD" = 1 ]; then
+  while IFS= read -r -d '' _t <&5; do
+    case $_t in
+      dba) IFS= read -r -d '' _k <&5 && IFS= read -r -d '' _v <&5 || { FD5_BAD="a dba record is cut short"; break; }
+           valid_name "$_k" && DBA_PW[$_k]=$_v ;;
+      account) IFS= read -r -d '' _k <&5 && IFS= read -r -d '' _u <&5 && IFS= read -r -d '' _v <&5 || { FD5_BAD="an account record is cut short"; break; }
+           valid_name "$_k" && { DB_ACC_USER[$_k]=$_u; DB_ACC_PW[$_k]=$_v; } ;;
+      *) FD5_BAD="a record of an unknown kind on descriptor 5"; break ;;
+    esac
+  done
+  _v=""; _k=""; _u=""; _t=""
   exec 5<&-
 fi
 [[ $TRANSFER_MB =~ ^[0-9]{1,5}$ ]] || { echo "$PROG: bad --transfer-limit-mb" >&2; exit 2; }
@@ -2837,6 +2851,29 @@ list_group() { printf '%s' "${1%%@*}"; }
 list_hosts() { local l=${1#*@}; printf '%s' "${l//:/ }"; }
 join_by() { local IFS=$1; shift; printf '%s' "$*"; }
 
+# pk_check_all: tables without a primary key (HA does not replicate them) in each database given an account, read on
+# this server with csql as that user (tty_csql: the password at its prompt). ok (dba), partial (another user sees
+# only part of the tables) or failed with the reason; written to pk_check. The passwords go when it ends
+pk_check_all() {
+  local db u st tables lines="" q
+  q="select 'LOGIN' from db_root; select 'PKCHK|' || c.owner_name || '.' || c.class_name from db_class c where c.is_system_class = 'NO' and c.class_type = 'CLASS' and not exists (select 1 from db_index i where i.class_name = c.class_name and i.is_primary_key = 'YES')"
+  for db in "${D[@]}"; do
+    [ -n "${DB_ACC_USER[$db]+x}" ] || continue
+    u=${DB_ACC_USER[$db]}
+    if ! valid_name "$u"; then lines+="$db"$'\t'failed$'\t'"invalid user name: not used"$'\n'; continue; fi
+    if [[ ${DB_ACC_PW[$db]} == *$'\n'* ]]; then lines+="$db"$'\t'failed$'\t'"the password has a line break: not used"$'\n'; continue; fi
+    if ! command -v script >/dev/null 2>&1; then lines+="$db"$'\t'failed$'\t'"this server has no script command (util-linux): csql cannot be given the password"$'\n'; continue; fi
+    tty_csql localhost "$db" master "$q" "$u"
+    if [ "$RC" = 2 ]; then lines+="$db"$'\t'failed$'\t'"csql did not end in 120 s"$'\n'; continue; fi
+    if ! printf '%s\n' "$OUT" | grep -qE "^'?LOGIN'?\$"; then lines+="$db"$'\t'failed$'\t'"login failed: $(csql_error "$OUT")"$'\n'; continue; fi
+    tables=$(printf '%s\n' "$OUT" | sed -n "s/^'\{0,1\}PKCHK|\([^' ]\{1,\}\).*/\1/p" | tr '\n' ' ' | sed 's/ $//')
+    st=partial; [ "${u^^}" = DBA ] && st=ok
+    lines+="$db"$'\t'"$st"$'\t'"$tables"$'\n'
+  done
+  for db in "${!DB_ACC_PW[@]}"; do DB_ACC_PW[$db]=""; done; DB_ACC_PW=()
+  printf '%s' "$lines" > "$JOB_DIR/pk_check" 2>/dev/null || log "pk_check could not be written"
+}
+
 # ------------------------------------------------ S1 precheck
 
 L=$(uname -n)
@@ -2967,8 +3004,9 @@ st_precheck() {
   done
   # how HA runs here before the job (the rollback's HA check); a single server has none
   [ "$ACTION" = run ] && [ "$LOCAL_STATE" != single ] && ha_before_note "$L"
-  # HA replicates only tables with a primary key. The manager checks with the database logins of the screen
-  # (pk_check in the job folder: "db<TAB>ok|partial|failed<TAB>tables or message"); this script gets no password.
+  # HA replicates only tables with a primary key: checked with the database logins of the screen (check_server,
+  # plan), into pk_check in the job folder ("db<TAB>ok|partial|failed<TAB>tables or message")
+  case $ACTION in check_server|plan) [ ${#DB_ACC_USER[@]} -gt 0 ] && pk_check_all ;; esac
   local st rest
   for db in "${D[@]}"; do
     IFS=$'\t' read -r _ st rest < <(awk -F'\t' -v d="$db" '$1 == d' "$JOB_DIR/pk_check" 2>/dev/null)
@@ -5214,11 +5252,13 @@ dba_pw_wipe() { local k; for k in "${!DBA_PW[@]}"; do DBA_PW[$k]=""; done; DBA_P
 # gets no prompt. OUT: csql's output; RC 0 when csql ended, 1 not run or killed at a second prompt, 2 time out
 TTY_CSQL_DIR=""
 tty_csql() {
-  local h=$1 db=$2 role=$3 sql=$4 fl="--sysadm" cmd c out="" asked=0 end rfd wfd pid
+  local h=$1 db=$2 role=$3 sql=$4 acc=${5:-} fl="--sysadm" u=dba cmd c out="" asked=0 end rfd wfd pid
   case $role in master|single) ;; *) fl="--sysadm --write-on-standby" ;; esac
+  # with an account (the primary key check): that user, no --sysadm, reading only
+  [ -n "$acc" ] && { fl=""; u=$acc; }
   # csql writes ./csql.err: a folder of the job's own
   TTY_CSQL_DIR="$JOB_DIR/csql"; mkdir -p "$TTY_CSQL_DIR" && chmod 700 "$TTY_CSQL_DIR"
-  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") || { echo 'ERROR: cannot enter the job folder for csql'; exit 1; }; stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u dba -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
+  cmd="cd $(printf '%q' "$TTY_CSQL_DIR") || { echo 'ERROR: cannot enter the job folder for csql'; exit 1; }; stty -echo 2>/dev/null; exec env CUBRID_MSG_LANG=en_US $(printf '%q' "$CUBRID/bin/csql") $fl -u $(printf '%q' "$u") -t -c $(printf '%q' "$sql") $(printf '%q' "$db@$h")"
   coproc TTYC { SHELL=/bin/sh exec script -qec "$cmd" /dev/null 2>&1; }
   pid=$TTYC_PID
   # copies of the pipe ends: bash closes the coprocess's own when it reaps it, before the last output was read
@@ -5229,8 +5269,12 @@ tty_csql() {
     elif [ $? -le 128 ]; then break   # the end of its output
     fi
     if [ $asked = 0 ] && [[ $out == *"Enter Password"* ]]; then
-      if [ -z "${DBA_PW[$db]+x}" ]; then out="csql asked for the dba password of $db, and none was given"; RC=1; break; fi
-      printf '%s\n' "${DBA_PW[$db]}" >&"$wfd"
+      if [ -n "$acc" ]; then
+        printf '%s\n' "${DB_ACC_PW[$db]:-}" >&"$wfd"
+      else
+        if [ -z "${DBA_PW[$db]+x}" ]; then out="csql asked for the dba password of $db, and none was given"; RC=1; break; fi
+        printf '%s\n' "${DBA_PW[$db]}" >&"$wfd"
+      fi
       asked=1 out=""
     elif [ $asked = 1 ] && [[ $out == *"Enter Password"* ]]; then
       out="csql asked for the password again"; RC=1; break
@@ -6339,6 +6383,7 @@ if [ -z "$NODE_SHA" ]; then
 fi
 
 if ! parse_inputs; then JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
+[ -z "$FD5_BAD" ] || { JOB[error]=invalid_request; JOB[message]="$FD5_BAD"; finish fail; }
 
 # rb_cl_version: this server's CUBRID version for node_login_check (plan and run read it in st_precheck)
 rb_cl_version() {
