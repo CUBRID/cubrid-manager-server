@@ -6265,6 +6265,22 @@ rb_not_started() {
   exit 0
 }
 
+# cl_not_started: a cleanup refused before it removed anything: the job is put back as it was, with the reason in
+# cleanup_not_started and cleanup_not_started_message (its own status, message and kept stay)
+cl_not_started() {
+  local code=${JOB[error]:-$1} msg=${JOB[message]:-} kvl
+  JOB=()
+  while IFS= read -r kvl; do [ -n "$kvl" ] && JOB[${kvl%%=*}]=${kvl#*=}; done < "$JOB_DIR/job.before_cleanup"
+  JOB[cleanup_not_started]=$code JOB[cleanup_not_started_message]=$msg
+  job_write || mv -f "$JOB_DIR/job.before_cleanup" "$JOB_DIR/job" 2>/dev/null
+  rm -f "$JOB_DIR/job.before_cleanup"
+  lock_edit lock_free_fn
+  close_masters
+  log "the cleanup did not start ($code: $msg): the job is left as it was"
+  rm -f "$RESERVE"
+  exit 0
+}
+
 # blocked_action <node> <command> <reason> [again]: what to do when a command may still run on a node
 # (rollback_blocked); "again" only when something of the job was undone already (undone partly)
 blocked_action() {
@@ -6290,6 +6306,8 @@ finish() {   # finish <status>
   rm -f "$RESERVE"   # its room is for the end's state
   # a rollback that undid nothing leaves the job as it was
   [ "$ACTION" = rollback ] && [ "${RB_BEGUN:-0}" = 0 ] && [ -s "$JOB_DIR/job.before_rollback" ] && rb_not_started "$1"
+  # so does a cleanup that removed nothing (refused before its removals)
+  [ "$ACTION" = cleanup ] && [ "${CL_BEGUN:-0}" = 0 ] && [ -s "$JOB_DIR/job.before_cleanup" ] && cl_not_started "$1"
   # a job that stopped without undoing what it changed (or with the group stopped): the rollback is said first
   case $1 in fail|cancelled)
     if [ "$ACTION" = run ] && { group_down || { [ "${JOB[undone]:-}" != yes ] && undo_pending; }; }; then
@@ -6353,7 +6371,7 @@ if [ "$ACTION" = rollback ] || [ "$ACTION" = cleanup ]; then
     rm -f "$JOB_DIR/inflight.before_rollback"; [ -s "$JOB_DIR/inflight" ] && cp -f "$JOB_DIR/inflight" "$JOB_DIR/inflight.before_rollback"
   fi
 fi
-RB_BEGUN=0
+RB_BEGUN=0 CL_BEGUN=0
 JOB[uuid]=$UUID; JOB[action]=$ACTION; JOB[status]=running; JOB[phase]=$([ "$ACTION" = rollback ] && echo rollback || echo run); JOB[started_at]=$(epoch); JOB[pid]=$$
 JOB[pid_start]=$(proc_start $$)
 JOB[task]=ha_task JOB[job]=$JOB_KIND
@@ -6379,6 +6397,13 @@ if ! lock_edit lock_take_fn; then
   JOB[status]=fail; JOB[phase]=done; job_write
   rm -f "$RESERVE"
   exit 1
+fi
+# the job as it was, once the lock is held (another cleanup of the same job, refused busy, leaves this file alone): put
+# back if the cleanup is refused before it removes anything (cl_not_started)
+[ "$ACTION" = cleanup ] && { cp -f "$JOB_DIR/job" "$JOB_DIR/job.before_cleanup" 2>/dev/null || rm -f "$JOB_DIR/job.before_cleanup"; }
+# A5: only a successful job kept old databases aside; checked before anything is read (the job stays as it was)
+if [ "$ACTION" = cleanup ] && [ "${PREV_STATUS:-}" != success ]; then
+  JOB[error]=not_success_job JOB[message]="only a successful job's kept databases can be removed"; finish fail
 fi
 [ "$ACTION" = cleanup ] && job_write
 # check_server reads this server only: no login. A rollback without one may only reach this server (every other node
@@ -6530,6 +6555,7 @@ if [ "$ACTION" = cleanup ]; then
   # the old databases kept aside by a successful job: "kept" of its job file, given again by the manager
   removed=""
   declare -A cl_bad=()
+  NODE_LOCAL[$L]=1
   # the node scripts are checked before any of them runs; a node that fails keeps its folders (as a failed removal
   # does: the job stays successful, so the cleanup can be asked again), its reason in not_removed
   rb_cl_version || { JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
@@ -6538,6 +6564,7 @@ if [ "$ACTION" = cleanup ]; then
     [ -n "${cl_bad[$h]+x}" ] || [ -n "${N_CUBRID[$h]:-}" ] || [ "$h" = "$L" ] && continue
     node_login_check "$h" || cl_bad[$h]=$FAIL_MSG
   done
+  CL_BEGUN=1; rm -f "$JOB_DIR/job.before_cleanup"
   for k in "${KEEP_ARG[@]}"; do
     h=${k%%:*}; p=${k#*:}
     [[ $p == *".ha_add_nodes_"* ]] && valid_path "$p" || continue
