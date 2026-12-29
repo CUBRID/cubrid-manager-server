@@ -3861,9 +3861,11 @@ st_precheck() {
   [ "$ACTION" = run ] && [ "$LOCAL_STATE" != single ] && ha_before_note "$L"
   # HA replicates only tables with a primary key: checked with the database logins of the screen (check_server,
   # plan), into pk_check in the job folder ("db<TAB>ok|partial|failed<TAB>tables or message")
+  # (the other actions do not check them: no pk_* warning there)
   case $ACTION in check_server|plan) [ ${#DB_ACC_USER[@]} -gt 0 ] && pk_check_all ;; esac
   local st rest
-  for db in "${D[@]}"; do
+  local pkdbs=(); case $ACTION in check_server|plan) pkdbs=("${D[@]}") ;; esac
+  for db in "${pkdbs[@]}"; do
     IFS=$'\t' read -r _ st rest < <(awk -F'\t' -v d="$db" '$1 == d' "$JOB_DIR/pk_check" 2>/dev/null)
     case ${st:-} in
       ok) PK_STATUS[$db]=ok; PK_TABLES[$db]=$rest
