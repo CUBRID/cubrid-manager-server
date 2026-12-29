@@ -33,8 +33,8 @@
 
 typedef enum
 {
-  CANCEL_CHILD_EXITED = 0,      /* it ended without a cancel; see exit_status */
-  CANCEL_CHILD_CANCELLED,       /* a cancel was accepted and no process of it is left */
+  CANCEL_CHILD_EXITED = 0,      /* it ended by itself; see exit_status */
+  CANCEL_CHILD_CANCELLED,       /* a cancel ended it and no process of it is left */
   CANCEL_CHILD_NOT_STARTED,     /* a cancel was accepted before it was started */
   CANCEL_CHILD_START_FAILED,    /* it could not be started */
   CANCEL_CHILD_WAIT_FAILED      /* it was started, but its end cannot be known */
@@ -66,6 +66,7 @@ typedef struct
 {
   CANCEL_PHASE phase;
   bool cancel_requested;
+  bool cancel_dropped;          /* a cancel was accepted, but the utility had ended by itself */
   CANCEL_SIGNAL sent_signal;
   int remaining_pid;            /* a process that outlived SIGKILL, or 0 */
 } CANCEL_CHILD_STATUS;
@@ -82,6 +83,7 @@ class cancel_child_control
     /* only for the thread that runs the utility */
     bool begin_running (void);
     bool begin_finishing (void);
+    void drop_cancel_and_begin_finishing (void);
     void set_sent_signal (CANCEL_SIGNAL sent_signal);
     void set_remaining_pid (int pid);
 

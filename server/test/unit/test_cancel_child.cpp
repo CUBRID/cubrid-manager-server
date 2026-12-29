@@ -48,6 +48,8 @@
 #define SLOW_END_MSEC           700
 #define READY_TIMEOUT_MSEC      10000
 #define RACE_ROUNDS             60
+#define LATE_ROUNDS             10
+#define LATE_CANCEL_MSEC        60
 
 static int failures = 0;
 static int checks = 0;
@@ -176,6 +178,16 @@ run_cubrid (const char *mode, const char *pid_file)
       if (len <= 0 || write (1, buf, (size_t) len) != len || write (2, "err", 3) != 3)
 	{
 	  return 1;
+	}
+      return 0;
+    }
+  if (strcmp (mode, "done_at_sigterm") == 0)
+    {
+      signal (SIGTERM, note_sigterm);
+      write_pid_file (pid_file);
+      while (!got_sigterm)
+	{
+	  usleep (1000);
 	}
       return 0;
     }
@@ -489,6 +501,59 @@ test_wait_for_other_threads (void)
   check (run.m_ended_at - ready_at >= SLOW_END_MSEC - 100, "main thread ends: waited for the other thread");
 }
 
+/*
+ * The utility ends by itself between two looks of the running thread, and the
+ * cancel comes before the next look: it ended without the cancel.
+ */
+static void
+test_cancel_after_end (const char *mode, int expected_exit)
+{
+  const std::string name = std::string ("cancel after ") + mode;
+  int unsent = 0, wrong = 0;
+
+  for (int i = 0; i < LATE_ROUNDS; i++)
+    {
+      utility_run run (mode, LONG_GRACE_MSEC);
+      CANCEL_REQUEST_RESULT request;
+
+      run.start ();
+      /* it has ended by now, and the next look is at 100 ms */
+      usleep (LATE_CANCEL_MSEC * 1000);
+      request = run.m_control.request_cancel ();
+      run.join ();
+
+      if (request != CANCEL_REQUEST_ACCEPTED || run.m_control.get_status ().sent_signal != CANCEL_SIGNAL_NONE)
+	{
+	  continue;		/* a slow machine missed the time between the looks */
+	}
+      unsent++;
+      if (run.m_result != CANCEL_CHILD_EXITED || !WIFEXITED (run.m_exit_status)
+	  || WEXITSTATUS (run.m_exit_status) != expected_exit || run.m_control.get_status ().cancel_requested
+	  || !run.m_control.get_status ().cancel_dropped
+	  || run.m_control.request_cancel () != CANCEL_REQUEST_TOO_LATE)
+	{
+	  wrong++;
+	}
+    }
+  check (unsent > 0, (name + ": it happened").c_str ());
+  check (wrong == 0, (name + ": the end of the utility is kept").c_str ());
+}
+
+/* the signal is sent, but the utility had done its work: it ends with 0 and nothing is left */
+static void
+test_signal_after_work (void)
+{
+  utility_run run ("done_at_sigterm", LONG_GRACE_MSEC);
+
+  run.start ();
+  run.wait_for_cub_admin ();
+  check (run.m_control.request_cancel () == CANCEL_REQUEST_ACCEPTED, "signal after work: accepted");
+  run.join ();
+  check (run.m_control.get_status ().sent_signal == CANCEL_SIGNAL_TERM, "signal after work: SIGTERM is recorded");
+  check (run.m_result == CANCEL_CHILD_EXITED && run.m_exit_status == 0, "signal after work: result");
+  check (run.m_control.get_status ().cancel_dropped, "signal after work: the cancel is dropped");
+}
+
 /* whenever the cancel comes, what the request got and how the run ended must agree */
 static void
 test_cancel_races_with_end (void)
@@ -508,7 +573,14 @@ test_cancel_races_with_end (void)
       if (request == CANCEL_REQUEST_ACCEPTED)
 	{
 	  accepted++;
-	  if (run.m_result != CANCEL_CHILD_CANCELLED && run.m_result != CANCEL_CHILD_NOT_STARTED)
+	  CANCEL_CHILD_STATUS status = run.m_control.get_status ();
+	  bool is_ended_by_itself = (run.m_result == CANCEL_CHILD_EXITED);
+
+	  if (status.cancel_dropped != is_ended_by_itself || status.cancel_requested == is_ended_by_itself
+	      || (is_ended_by_itself && run.m_exit_status != 0)
+	      || (run.m_result == CANCEL_CHILD_CANCELLED && status.sent_signal == CANCEL_SIGNAL_NONE)
+	      || (!is_ended_by_itself && run.m_result != CANCEL_CHILD_CANCELLED
+		  && run.m_result != CANCEL_CHILD_NOT_STARTED))
 	    {
 	      disagreed++;
 	    }
@@ -522,7 +594,7 @@ test_cancel_races_with_end (void)
 	    }
 	}
     }
-  check (disagreed == 0, "race: an accepted cancel always cancels, a refused one never does");
+  check (disagreed == 0, "race: the result, the status and what the request got agree");
   check (accepted > 0 && too_late > 0, "race: both cases happened");
 }
 
@@ -556,6 +628,9 @@ main (int argc, char **argv)
   test_wait_for_left_process ("orphan", false);
   test_wait_for_left_process ("orphan", true);
   test_wait_for_other_threads ();
+  test_cancel_after_end ("quick", 0);
+  test_cancel_after_end ("exit_3", 3);
+  test_signal_after_work ();
   test_cancel_races_with_end ();
 
   check (waitpid (-1, NULL, WNOHANG) < 0 && errno == ECHILD, "no child or zombie is left");

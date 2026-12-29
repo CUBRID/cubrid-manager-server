@@ -69,6 +69,7 @@ cancel_child_control::cancel_child_control (void)
 {
   m_status.phase = CANCEL_PHASE_STARTING;
   m_status.cancel_requested = false;
+  m_status.cancel_dropped = false;
   m_status.sent_signal = CANCEL_SIGNAL_NONE;
   m_status.remaining_pid = 0;
 }
@@ -80,7 +81,9 @@ cancel_child_control::cancel_child_control (void)
  *   return: CANCEL_REQUEST_ACCEPTED, CANCEL_REQUEST_ALREADY_ACCEPTED, or
  *           CANCEL_REQUEST_TOO_LATE when the utility has ended. After
  *           CANCEL_REQUEST_ACCEPTED begin_running () or begin_finishing ()
- *           tells the running thread, so an accepted cancel is never lost.
+ *           tells the running thread, so an accepted cancel is never lost;
+ *           if the utility had already ended by itself, cancel_dropped of
+ *           the status tells it.
  */
 CANCEL_REQUEST_RESULT
 cancel_child_control::request_cancel (void)
@@ -149,6 +152,22 @@ cancel_child_control::begin_finishing (void)
 }
 
 /*
+ * drop_cancel_and_begin_finishing () - enter CANCEL_PHASE_FINISHING after the
+ *   utility ended by itself. A cancel accepted since its end was too late: it
+ *   is taken back, so that what follows the utility is done.
+ */
+void
+cancel_child_control::drop_cancel_and_begin_finishing (void)
+{
+  std::lock_guard<std::mutex> lock (m_mutex);
+
+  m_status.phase = CANCEL_PHASE_FINISHING;
+  m_status.remaining_pid = 0;
+  m_status.cancel_dropped = m_status.cancel_requested;
+  m_status.cancel_requested = false;
+}
+
+/*
  * set_sent_signal () - record what was sent to the processes of the utility
  */
 void
@@ -169,6 +188,32 @@ cancel_child_control::set_remaining_pid (int pid)
   std::lock_guard<std::mutex> lock (m_mutex);
 
   m_status.remaining_pid = pid;
+}
+
+/*
+ * finish_ended_child () - decide how a run whose processes have all ended is
+ *   reported, and enter CANCEL_PHASE_FINISHING.
+ *
+ *   return: CANCEL_CHILD_CANCELLED if the cancel ended the utility, or
+ *           CANCEL_CHILD_EXITED if it ended by itself
+ *   is_signal_sent(in): the processes were signalled or terminated
+ *   is_left_process_signalled(in): that was done to a process that outlived
+ *           argv[], so the exit status of argv[] does not tell its end
+ *   is_exit_ok(in): argv[] ended with 0. It then had done its work before
+ *           the signal reached it: a process ended by the signal, or whose
+ *           child was, does not end with 0.
+ */
+static CANCEL_CHILD_RESULT
+finish_ended_child (cancel_child_control &control, bool is_signal_sent, bool is_left_process_signalled,
+		    bool is_exit_ok)
+{
+  if (is_signal_sent && (is_left_process_signalled || !is_exit_ok))
+    {
+      control.begin_finishing ();
+      return CANCEL_CHILD_CANCELLED;
+    }
+  control.drop_cancel_and_begin_finishing ();
+  return CANCEL_CHILD_EXITED;
 }
 
 #if defined (CANCEL_CHILD_WINDOWS)
@@ -276,6 +321,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
   std::string command_line;
   std::vector<char> command_buffer;
   bool terminated = false;
+  bool is_left_process_terminated = false;
   DWORD terminated_at = 0;
   DWORD exit_code = 0;
 
@@ -382,6 +428,10 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 
       /* repeated, in case it failed */
       TerminateJobObject (job.m_handle, 1);
+      if (wait_result == WAIT_OBJECT_0)
+	{
+	  is_left_process_terminated = true;
+	}
       control.set_sent_signal (CANCEL_SIGNAL_KILL);
       if (!terminated)
 	{
@@ -397,7 +447,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 
   GetExitCodeProcess (process.m_handle, &exit_code);
   *exit_status = (int) exit_code;
-  return control.begin_finishing () ? CANCEL_CHILD_EXITED : CANCEL_CHILD_CANCELLED;
+  return finish_ended_child (control, terminated, is_left_process_terminated, exit_code == 0);
 }
 
 #else /* CANCEL_CHILD_WINDOWS */
@@ -637,6 +687,8 @@ check_group (pid_t pgid, int *live_pid)
  *   SIGTERM, and SIGKILL after grace_msec.
  *
  *   return: CANCEL_CHILD_RESULT. control is in CANCEL_PHASE_FINISHING then.
+ *           A cancel that finds the utility already ended is dropped, and
+ *           the result is CANCEL_CHILD_EXITED.
  *   argv(in): the program, a full path, and its arguments, ending with NULL
  *   stdin_file, stdout_file, stderr_file(in): the files to redirect to, or
  *           NULL to share those of this process
@@ -654,6 +706,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 {
   pid_t pid;
   int sent_signal = 0;
+  bool is_left_process_signalled = false;
   long long sent_at = 0;
 
   *exit_status = 0;
@@ -715,6 +768,10 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 	      sent_signal = SIGKILL;
 	      sent_at = now;
 	    }
+	  if (child == CHILD_ENDED)
+	    {
+	      is_left_process_signalled = true;
+	    }
 	}
 
       sleep_msec (CANCEL_CHILD_POLL_MSEC);
@@ -722,7 +779,8 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 
   while (waitpid (pid, exit_status, 0) < 0 && errno == EINTR)
     ;
-  return control.begin_finishing () ? CANCEL_CHILD_EXITED : CANCEL_CHILD_CANCELLED;
+  return finish_ended_child (control, sent_signal != 0, is_left_process_signalled,
+			     WIFEXITED (*exit_status) && WEXITSTATUS (*exit_status) == 0);
 }
 
 #endif /* CANCEL_CHILD_WINDOWS */

@@ -939,7 +939,7 @@ describe_cancel_result (CANCEL_CHILD_RESULT run_result, CANCEL_SIGNAL sent_signa
       return "cancelled, SIGTERM and then SIGKILL were sent";
 #endif
     default:
-      return "cancelled, the utility ended before a signal was sent";
+      return "cancelled";
     }
 }
 
@@ -1438,7 +1438,9 @@ cm_async_request_handler (void *lpArg)
       /*
        * An accepted cancel decides the response, whatever the task made of
        * the end of its utility. The exception is CANCEL_CHILD_WAIT_FAILED:
-       * the utility may still be running, so the failure is kept.
+       * the utility may still be running, so the failure is kept. A cancel
+       * dropped because the utility had ended by itself is not one of them:
+       * the response is that of the task.
        */
       if (!async_param->cancel_control.begin_finishing ())
 	{
@@ -1449,6 +1451,11 @@ cm_async_request_handler (void *lpArg)
 	    }
 	  LOG_ERROR ("%s : %s.", describe_job (*async_param).c_str (),
 		     describe_cancel_result (run_result, async_param->cancel_control.get_status ().sent_signal));
+	}
+      else if (async_param->cancel_control.get_status ().cancel_dropped)
+	{
+	  LOG_ERROR ("%s : not cancelled, the utility had already ended by itself.",
+		     describe_job (*async_param).c_str ());
 	}
     }
 
