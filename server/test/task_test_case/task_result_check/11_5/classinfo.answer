@@ -106,6 +106,36 @@
                "virtual": "normal"
             },
             {
+               "classname": "_db_package",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_package_code",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_package_cursor",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_package_exception",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_package_record_type",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
+               "classname": "_db_package_var",
+               "owner": "DBA",
+               "virtual": "normal"
+            },
+            {
                "classname": "_db_partition",
                "owner": "DBA",
                "virtual": "normal"
@@ -257,6 +287,16 @@
             },
             {
                "classname": "db_method",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
+               "classname": "db_package",
+               "owner": "DBA",
+               "virtual": "view"
+            },
+            {
+               "classname": "db_package_code",
                "owner": "DBA",
                "virtual": "view"
             },
