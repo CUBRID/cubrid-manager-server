@@ -21,15 +21,17 @@
  *   The manager knows no argument of the script: every key of the request becomes an argument the same way, and the
  *   script checks the names and the values. The rule does not change when the script gets new arguments:
  *     key foo_bar                  --foo-bar
- *     a string or a number         --foo-bar <value>
+ *     a string or an integer       --foo-bar <value> (16.0 is 16)
  *     an array of those            --foo-bar <a> --foo-bar <b> (an empty array gives nothing)
  *     true                         --foo-bar
  *     false                        nothing
- *     an object, null, an array holding an object, an array, true, false or null: refused
+ *     an object, null, a number with a fraction, an empty string, a value starting with '-' (a negative number too:
+ *     it would read as an argument of its own) or holding a control character (a job's arguments are kept one per
+ *     line), an array holding an object, an array, true, false or null: refused
  *   A key is [a-z][a-z0-9_]*. The keys the manager reads itself (action, uuid, offset, login, dba_passwords,
- *   db_accounts, task, token and its own '_' keys) are not turned into arguments. A key that would give one of the
- *   arguments only the manager passes (--job-dir, --ssh-config, ...) is refused, and so is a value that starts with '-'
- *   (it would read as an argument of its own) or has a line break (a job's arguments are kept one per line).
+ *   db_accounts, task, token and its own '_' keys) are not turned into arguments, and are passed over before the shape
+ *   of a key is checked. A key that would give one of the arguments only the manager passes (--job-dir, --ssh-config,
+ *   ...) is refused.
  *
  *   No CUBRID or CMS dependency, so that the rule can be tested on its own (server/test/unit/test_ha_task_args.cpp).
  */
@@ -53,5 +55,19 @@ bool ha_task_cms_arg (const std::string &arg);
  * false when the request cannot be turned into arguments: *bad is the key and why; *args is left as it was.
  */
 bool ha_task_request_args (const Json::Value &request, std::vector<std::string> *args, std::string *bad);
+
+/* true for an action the script runs (check_server, check_node, check_options, plan, run, rollback, cleanup): the
+   first argument, so nothing else may get there (--node or --watch would choose another mode of the script) */
+bool ha_task_script_action (const std::string &action);
+
+/*
+ * The command line of a job: the watch (script run through /dev/fd/4), "--", the action, the manager's own arguments,
+ * then the request's (from ha_task_request_args). Without nodes to log in to (ssh_config empty) neither the watch nor
+ * the job gets --ssh-config, and the watch gets no --cp-dir. fd5_flags: --dba-passwords-fd5 and/or --db-accounts-fd5.
+ */
+std::vector<std::string> ha_task_job_argv (const std::string &action, const std::string &job_dir,
+    const std::string &ssh_config, const std::string &cp_dir, const std::string &node_script_sha256,
+    const std::string &cms_port, const std::vector<std::string> &fd5_flags,
+    const std::vector<std::string> &request_args);
 
 #endif /* _CM_HA_TASK_ARGS_H_ */

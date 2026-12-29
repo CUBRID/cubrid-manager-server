@@ -51,7 +51,7 @@ ha_task_cms_arg (const string &arg)
 {
   static const char *args[] = { "--job-dir", "--ssh-config", "--node-script-sha256", "--dba-passwords-fd5",
 				"--db-accounts-fd5", "--cms-port", "--watch", "--cp-dir", "--interactive",
-				"--interface-version", "--help", "--node"
+				"--interface-version", "--help", "--node", "--ssh-prepare", "--ssh-classify"
 			      };
   for (const char *a : args)
     {
@@ -61,6 +61,41 @@ ha_task_cms_arg (const string &arg)
 	}
     }
   return false;
+}
+
+bool
+ha_task_script_action (const string &action)
+{
+  static const char *actions[] = { "check_server", "check_node", "check_options", "plan", "run", "rollback", "cleanup" };
+  for (const char *a : actions)
+    {
+      if (action == a)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+vector<string>
+ha_task_job_argv (const string &action, const string &job_dir, const string &ssh_config, const string &cp_dir,
+		  const string &node_script_sha256, const string &cms_port, const vector<string> &fd5_flags,
+		  const vector<string> &request_args)
+{
+  vector<string> argv = { "/dev/fd/4", "--watch" };
+  if (!ssh_config.empty ())
+    {
+      argv.insert (argv.end (), { "--ssh-config", ssh_config, "--cp-dir", cp_dir });
+    }
+  argv.insert (argv.end (), { "--", action, "--job-dir", job_dir });
+  if (!ssh_config.empty ())
+    {
+      argv.insert (argv.end (), { "--ssh-config", ssh_config });
+    }
+  argv.insert (argv.end (), { "--node-script-sha256", node_script_sha256, "--cms-port", cms_port });
+  argv.insert (argv.end (), fd5_flags.begin (), fd5_flags.end ());
+  argv.insert (argv.end (), request_args.begin (), request_args.end ());
+  return argv;
 }
 
 namespace
@@ -81,62 +116,54 @@ namespace
     return true;
   }
 
-  /* a string or a number as one argument; false for anything else */
-  bool one_value (const Json::Value &v, string *out, string *why)
+  /* a string or an integer (16.0 is 16) as one argument: not empty, no control character (a job's arguments are kept one
+     per line), not starting with '-' (it would read as an argument of its own, a negative number too) */
+  bool arg_value (const Json::Value &v, string *out, string *why)
   {
     char buf[64];
     switch (v.type ())
       {
       case Json::stringValue:
 	*out = v.asString ();
-	if (out->find ('\n') != string::npos || out->find ('\r') != string::npos)
-	  {
-	    *why = "has a line break";
-	    return false;
-	  }
-	return true;
+	break;
       case Json::intValue:
 	snprintf (buf, sizeof (buf), "%d", v.asInt ());
 	*out = buf;
-	return true;
+	break;
       case Json::uintValue:
 	snprintf (buf, sizeof (buf), "%u", v.asUInt ());
 	*out = buf;
-	return true;
+	break;
       case Json::realValue:
       {
 	double d = v.asDouble ();
-	if (!std::isfinite (d))
+	if (!std::isfinite (d) || d != std::floor (d) || std::fabs (d) >= 1e15)
 	  {
-	    *why = "is not a finite number";
+	    *why = "is not an integer";
 	    return false;
 	  }
-	/* 16.0 is 16, as the screen meant it */
-	if (d == std::floor (d) && std::fabs (d) < 1e15)
-	  {
-	    snprintf (buf, sizeof (buf), "%.0f", d);
-	  }
-	else
-	  {
-	    snprintf (buf, sizeof (buf), "%.17g", d);
-	  }
+	snprintf (buf, sizeof (buf), "%.0f", d);
 	*out = buf;
-	return true;
+	break;
       }
       default:
-	*why = "has to be a string, a number, an array of those, true or false";
+	*why = "has to be a string, an integer, an array of those, true or false";
 	return false;
       }
-  }
-
-  /* one_value, and not starting with '-': a value never reads as an argument of its own */
-  bool arg_value (const Json::Value &v, string *out, string *why)
-  {
-    if (!one_value (v, out, why))
+    if (out->empty ())
       {
+	*why = "is empty";
 	return false;
       }
-    if (!out->empty () && (*out)[0] == '-')
+    for (char c : *out)
+      {
+	if ((unsigned char) c < 0x20)
+	  {
+	    *why = "has a control character";
+	    return false;
+	  }
+      }
+    if ((*out)[0] == '-')
       {
 	*why = "starts with '-'";
 	return false;

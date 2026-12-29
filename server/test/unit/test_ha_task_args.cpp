@@ -111,7 +111,9 @@ main ()
   expect_args ("{\"repl_verify_sec\": \"60\"}", "[--repl-verify-sec] [60]");
   expect_args ("{\"transfer_limit_mb\": 0}", "[--transfer-limit-mb] [0]");
   expect_args ("{\"transfer_limit_mb\": 16.0}", "[--transfer-limit-mb] [16]");
-  expect_args ("{\"transfer_limit_mb\": 1.5}", "[--transfer-limit-mb] [1.5]");
+  expect_refused ("{\"transfer_limit_mb\": 1.5}", "transfer_limit_mb");
+  expect_refused ("{\"transfer_limit_mb\": 1e300}", "transfer_limit_mb");
+  expect_refused ("{\"db\": [\"a\", 2.5]}", "db[1]");
   expect_args ("{\"ha_port_id\": 4294967295}", "[--ha-port-id] [4294967295]");
   expect_args ("{\"db\": [\"demodb\", \"testdb\"]}", "[--db] [demodb] [--db] [testdb]");
   expect_args ("{\"db\": []}", "");
@@ -123,8 +125,7 @@ main ()
   expect_args ("{\"confirm_full_restart\": true, \"auto_rollback\": false, \"db\": [\"d1\"]}",
 	       "[--confirm-full-restart] [--db] [d1]");
   expect_args ("{\"b_key\": \"2\", \"a_key\": \"1\"}", "[--a-key] [1] [--b-key] [2]");
-  /* a value is passed as it is: the script checks it (empty, spaces, any other character) */
-  expect_args ("{\"backup_path\": \"\"}", "[--backup-path] []");
+  /* a value is passed as it is: the script checks it (spaces, any other character) */
   expect_args ("{\"backup_path\": \"/a b\"}", "[--backup-path] [/a b]");
   expect_args ("{\"master_host\": \"h;rm -rf /\"}", "[--master-host] [h;rm -rf /]");
   /* a key the script does not know becomes an argument too: the script refuses it (the manager knows no names) */
@@ -165,7 +166,7 @@ main ()
 
   /* the arguments only the manager passes */
   const char *cms_only[] = { "job_dir", "ssh_config", "node_script_sha256", "dba_passwords_fd5", "db_accounts_fd5", "cms_port",
-			     "watch", "cp_dir", "interactive", "interface_version", "help", "node"
+			     "watch", "cp_dir", "interactive", "interface_version", "help", "node", "ssh_prepare", "ssh_classify"
 			   };
   for (const char *k : cms_only)
     {
@@ -188,9 +189,13 @@ main ()
   expect_refused ("{\"transfer_limit_mb\": -1.5}", "transfer_limit_mb");
   expect_args ("{\"master_host\": \"h-1\", \"hosts_entry\": [\"a-b=1.2.3.4\"]}", "[--hosts-entry] [a-b=1.2.3.4] [--master-host] [h-1]");
 
-  /* a line break would split a kept argument in two */
+  /* an empty value or a control character would spoil the job's arguments, kept one per line */
+  expect_refused ("{\"backup_path\": \"\"}", "backup_path");
+  expect_refused ("{\"db\": [\"a\", \"\"]}", "db[1]");
   expect_refused ("{\"master_host\": \"h1\\n--cms-port\"}", "master_host");
   expect_refused ("{\"db\": [\"a\", \"b\\rc\"]}", "db[1]");
+  expect_refused ("{\"db\": [\"a\\tb\"]}", "db[0]");
+  expect_refused ("{\"db\": [\"a\\u0001b\"]}", "db[0]");
 
   /* a request that is not an object */
   expect_refused ("[\"a\"]", "the request");
@@ -204,6 +209,46 @@ main ()
     if (!ha_task_request_args (parse ("{\"db\": [\"d\"]}"), &args, &bad) || joined (args) != "[plan] [--job-dir] [/j] [--db] [d]")
       {
 	printf ("FAIL: appended after the manager's arguments: %s\n", joined (args).c_str ());
+	failures++;
+      }
+  }
+
+  /* the actions the script runs, nothing else as its first argument */
+  expect (ha_task_script_action ("check_server") && ha_task_script_action ("check_node") && ha_task_script_action ("check_options")
+	  && ha_task_script_action ("plan") && ha_task_script_action ("run") && ha_task_script_action ("rollback")
+	  && ha_task_script_action ("cleanup"), "ha_task_script_action: the seven actions");
+  expect (!ha_task_script_action ("--node") && !ha_task_script_action ("--watch") && !ha_task_script_action ("status")
+	  && !ha_task_script_action ("check_ssh") && !ha_task_script_action ("") && !ha_task_script_action ("Plan"),
+	  "ha_task_script_action: not --node, --watch, status, check_ssh, empty, Plan");
+
+  /* the command line: the watch, "--", the action, the manager's arguments, then the request's */
+  {
+    std::vector<std::string> req = { "--db", "d1", "--new", "slave:h2:22:cubrid" };
+    std::vector<std::string> a = ha_task_job_argv ("plan", "/c/tmp/ha_add_nodes/u1", "/c/tmp/ha_add_nodes/u1/ssh_config.ab",
+				 "/c/tmp/hs01234567", "f00d", "8001", { "--db-accounts-fd5" }, req);
+    checks++;
+    if (joined (a) != "[/dev/fd/4] [--watch] [--ssh-config] [/c/tmp/ha_add_nodes/u1/ssh_config.ab] [--cp-dir] [/c/tmp/hs01234567]"
+	" [--] [plan] [--job-dir] [/c/tmp/ha_add_nodes/u1] [--ssh-config] [/c/tmp/ha_add_nodes/u1/ssh_config.ab]"
+	" [--node-script-sha256] [f00d] [--cms-port] [8001] [--db-accounts-fd5] [--db] [d1] [--new] [slave:h2:22:cubrid]")
+      {
+	printf ("FAIL: the command line of a plan: %s\n", joined (a).c_str ());
+	failures++;
+      }
+    /* without nodes to log in to: no --ssh-config, no --cp-dir */
+    a = ha_task_job_argv ("check_server", "/j", "", "/c/tmp/hs01234567", "f00d", "8001", { }, { "--db", "d1" });
+    checks++;
+    if (joined (a) != "[/dev/fd/4] [--watch] [--] [check_server] [--job-dir] [/j] [--node-script-sha256] [f00d] [--cms-port] [8001]"
+	" [--db] [d1]")
+      {
+	printf ("FAIL: the command line without logins: %s\n", joined (a).c_str ());
+	failures++;
+      }
+    a = ha_task_job_argv ("run", "/j", "/j/c", "/h", "f00d", "8001", { "--dba-passwords-fd5", "--db-accounts-fd5" }, { });
+    checks++;
+    if (joined (a) != "[/dev/fd/4] [--watch] [--ssh-config] [/j/c] [--cp-dir] [/h] [--] [run] [--job-dir] [/j] [--ssh-config] [/j/c]"
+	" [--node-script-sha256] [f00d] [--cms-port] [8001] [--dba-passwords-fd5] [--db-accounts-fd5]")
+      {
+	printf ("FAIL: the command line with both fd5 flags: %s\n", joined (a).c_str ());
 	failures++;
       }
   }
