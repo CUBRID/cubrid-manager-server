@@ -625,6 +625,11 @@ run_cancellable_task (const char *const argv[], const char *stdin_file, char *st
  * error file into _dbmt_error on failure.
  *
  * envp (in) : extra "KEY=VALUE" entries that apply only to this child
+ *
+ * The child gets an empty stdin. Without this it inherits the stdin of
+ * cub_manager, which can be the terminal the manager was started from, and a
+ * utility that prompts for a password (killtran without the DBA password)
+ * waits there forever.
  */
 static int
 run_child_with_msg (const char *const argv[], int wait_flag, char *task_name,
@@ -633,6 +638,11 @@ run_child_with_msg (const char *const argv[], int wait_flag, char *task_name,
   char tmp_out_file[PATH_MAX];
   char tmp_err_file[PATH_MAX];
   char buf[PATH_MAX];
+#if defined(WINDOWS)
+  const char *stdin_file = NULL;
+#else
+  const char *stdin_file = "/dev/null";
+#endif
 
   int exit_code = 0;
   int ret_val = ERR_NO_ERROR;
@@ -653,7 +663,7 @@ run_child_with_msg (const char *const argv[], int wait_flag, char *task_name,
   gen_tempfile_path (tmp_err_file, sco.dbmt_tmp_dir, buf, TS_RUN_CHILD, PATH_MAX);
 
   if (run_child_env
-      (argv, wait_flag, NULL, tmp_out_file, tmp_err_file, &exit_code, envp) < 0)
+      (argv, wait_flag, stdin_file, tmp_out_file, tmp_err_file, &exit_code, envp) < 0)
     {
       snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s", argv[0]);
       ret_val = ERR_SYSTEM_CALL;
@@ -2239,8 +2249,10 @@ ts_set_sysparam (nvplist *req, nvplist *res, char *_dbmt_error)
    * may do, so only an admin may write them. This is the one task that may
    * write them, which FOR_WRITE refuses, so they are checked here instead.
    * Checked on the resolved path, so any confname that names one of them
-   * (cmconf, databases, cm.conf, ...) is covered. Any other file is written
-   * under the same rules as in the other file tasks.
+   * (cmconf, databases, cm.conf, ...) is covered. cubrid_broker.conf is
+   * checked here in the same way: configuring brokers requires AU_BRK, which
+   * DBC and DBO do not include. Any other file is written under the same
+   * rules as in the other file tasks.
    */
   if (is_admin_conf_file (conf_path))
     {
@@ -2249,6 +2261,16 @@ ts_set_sysparam (nvplist *req, nvplist *res, char *_dbmt_error)
 	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
 		    "The user don't have authority to execute the task: setsysparam for cm.conf or "
 		    "databases.txt (ADMIN is required)");
+	  return ERR_WITH_MSG;
+	}
+    }
+  else if (is_broker_conf_file (conf_path))
+    {
+      if (!dbmt_user_has_auth (nv_get_val (req, "_ID"), AU_BRK))
+	{
+	  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
+		    "The user don't have authority to execute the task: setsysparam for "
+		    "cubrid_broker.conf (BRK is required)");
 	  return ERR_WITH_MSG;
 	}
     }
@@ -2357,8 +2379,8 @@ _get_confpath_by_name (const char *conf_name, char *conf_path, int buflen, char 
   /*
    * FOR_READ: this only maps confname to a path, for getallsysparam (read)
    * and setsysparam (write). setsysparam checks the write itself, because it
-   * is the one task that may write cm.conf and databases.txt (for an admin),
-   * which FOR_WRITE refuses.
+   * is the one task that may write cm.conf and databases.txt (for an admin)
+   * and cubrid_broker.conf (for a user with AU_BRK), which FOR_WRITE refuses.
    */
   if (retval == 0 && !is_authorized_filename (conf_path, FOR_READ, _dbmt_error))
     {
@@ -7044,8 +7066,15 @@ ts_loaddb (nvplist *req, nvplist *res, char *_dbmt_error)
 
   gen_tempfile_path (cubrid_err_file, sco.dbmt_tmp_dir, "loaddb_err_tmp", TS_LOADDB, PATH_MAX);
 
+#if defined(WINDOWS)
+  const char *stdin_file = NULL;
+#else
+  /* an empty stdin: loaddb prompts for a missing password, see run_child_with_msg () */
+  const char *stdin_file = "/dev/null";
+#endif
+
   /* loaddb */
-  if (run_cancellable_task (argv, NULL, tmpfile, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
+  if (run_cancellable_task (argv, stdin_file, tmpfile, cubrid_err_file, &exit_status) != CANCEL_CHILD_EXITED)
     {
       unlink (tmpfile);
       if (access (cubrid_err_file, F_OK) == 0)

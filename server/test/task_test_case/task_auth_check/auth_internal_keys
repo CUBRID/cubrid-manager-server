@@ -29,18 +29,18 @@
   "clientver": "8.4"
  },
  {
-  "task": "getadminloginfo",
+  "task": "getenvvarbyname",
   "token": "$CASE_LOGIN_TOKEN",
   "test_expect": "denied"
  },
  {
-  "task": "getadminloginfo",
+  "task": "getenvvarbyname",
   "token": "$CASE_LOGIN_TOKEN",
   "_ID": "admin",
   "test_expect": "denied"
  },
  {
-  "task": "getadminloginfo",
+  "task": "getenvvarbyname",
   "token": "$CASE_LOGIN_TOKEN",
   "filter": {
    "_ID": "admin"
@@ -48,7 +48,7 @@
   "test_expect": "denied"
  },
  {
-  "task": "getadminloginfo",
+  "task": "getenvvarbyname",
   "token": "$CASE_LOGIN_TOKEN",
   "items": [
    {

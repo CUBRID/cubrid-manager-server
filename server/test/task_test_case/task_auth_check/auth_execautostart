@@ -1,0 +1,358 @@
+[
+ {
+  "task": "setautostart",
+  "token": "",
+  "service": "databases",
+  "auto_start": [],
+  "test_expect": "success"
+ },
+ {
+  "task": "setautostart",
+  "token": "",
+  "service": "brokers",
+  "auto_start": [
+   "authtest_nobroker"
+  ],
+  "test_expect": "success"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbc",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_asdbc",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "yes",
+   "dbo": "no",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_asdbc",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_value": {
+   "auto_start.brokers.authtest_nobroker": "skipped: starting a broker requires the BRK authority"
+  }
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbc"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbo",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_asdbo",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "no",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_asdbo",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_value": {
+   "auto_start.brokers.authtest_nobroker": "skipped: starting a broker requires the BRK authority"
+  }
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbo"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_aslegacy",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_aslegacy",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "none",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_aslegacy",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_value": {
+   "auto_start.brokers.authtest_nobroker": "skipped: starting a broker requires the BRK authority"
+  }
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_aslegacy"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asbrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_asbrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "no",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_asbrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "denied"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asbrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbobrk",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_asdbobrk",
+  "password": "authtest1",
+  "authoritylist": {
+   "dbc": "no",
+   "dbo": "yes",
+   "brk": "yes",
+   "mon": "no",
+   "job": "no",
+   "var": "no"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_asdbobrk",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_no_key": "auto_start.brokers.authtest_nobroker"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asdbobrk"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_ascas",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser",
+  "token": "",
+  "targetid": "authtest_ascas",
+  "password": "authtest1",
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ],
+  "casauth": "admin",
+  "dbcreate": "none",
+  "statusmonitorauth": "none"
+ },
+ {
+  "task": "login",
+  "id": "authtest_ascas",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_no_key": "auto_start.brokers.authtest_nobroker"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_ascas"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asadmin",
+  "test_expect": "any"
+ },
+ {
+  "task": "adddbmtuser_new",
+  "token": "",
+  "targetid": "authtest_asadmin",
+  "password": "authtest1",
+  "authoritylist": {
+   "admin": "yes"
+  },
+  "dbauth": [
+   {
+    "dbname": "demodb",
+    "dbid": "dba",
+    "dbpassword": "",
+    "dbbrokeraddress": "localhost,33000"
+   }
+  ]
+ },
+ {
+  "task": "login",
+  "id": "authtest_asadmin",
+  "password": "authtest1",
+  "clientver": "8.4"
+ },
+ {
+  "task": "execautostart",
+  "token": "$CASE_LOGIN_TOKEN",
+  "test_expect": "success",
+  "test_no_key": "auto_start.brokers.authtest_nobroker"
+ },
+ {
+  "task": "logout",
+  "token": "$CASE_LOGIN_TOKEN"
+ },
+ {
+  "task": "deletedbmtuser",
+  "token": "",
+  "targetid": "authtest_asadmin"
+ },
+ {
+  "task": "setautostart",
+  "token": "",
+  "service": "brokers",
+  "auto_start": [],
+  "test_expect": "success"
+ }
+]
