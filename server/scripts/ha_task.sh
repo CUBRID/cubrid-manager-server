@@ -5933,11 +5933,19 @@ fi
 [ "$ACTION" = cleanup ] && job_write
 if [ -z "$SSH_CONFIG" ] || [ ! -f "$SSH_CONFIG" ]; then JOB[error]=no_ssh_config; JOB[message]="no --ssh-config (the manager logs in to the nodes first)"; finish fail; fi
 [ -f "$NODE_SCRIPT_L" ] || { JOB[error]=node_script_missing; JOB[message]="$NODE_SCRIPT_L is missing"; finish fail; }
-if [ -z "$NODE_SHA" ] && { [ "$ACTION" = plan ] || [ "$ACTION" = run ]; }; then
+# every action runs the node scripts, so every action checks them first (node_login_check)
+if [ -z "$NODE_SHA" ]; then
   JOB[error]=no_reference_hash; JOB[message]="no --node-script-sha256: the nodes' scripts cannot be checked"; finish fail
 fi
 
 if ! parse_inputs; then JOB[error]=$FAIL_CODE; JOB[message]=$FAIL_MSG; finish fail; fi
+
+# rb_cl_version: this server's CUBRID version for node_login_check (plan and run read it in st_precheck)
+rb_cl_version() {
+  on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
+  VERSION=$(kv "$OUT" VERSION)
+  [ -n "$VERSION" ] || { fail precheck_failed "cannot read the CUBRID version here"; return 1; }
+}
 
 if [ "$ACTION" = rollback ]; then
   # the step list is not needed: the undo log has everything, done lines are skipped
@@ -5958,6 +5966,13 @@ if [ "$ACTION" = rollback ]; then
   fi
   for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do NODE_LOCAL[$h]=0; done
   NODE_LOCAL[$L]=1
+  # the node scripts are checked before any of them runs (as plan and run do in their node checks); a failure leaves
+  # the job as it was (rb_not_started). Abandoned nodes are not reached
+  if ! rb_cl_version; then JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; fi
+  for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do
+    is_abandoned "$h" && continue
+    node_login_check "$h" || { JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
+  done
   # the job's databases (the undo forms and the HA check after the rollback look at them)
   [ ${#D[@]} -gt 0 ] || read -ra D <<< "${JOB[db_names]:-}"
   # a job that was killed (interrupted): the command it had in flight may still run there. Like a lost connection,
@@ -6053,9 +6068,19 @@ fi
 if [ "$ACTION" = cleanup ]; then
   # the old databases kept aside by a successful job: "kept" of its job file, given again by the manager
   removed=""
+  declare -A cl_bad=()
+  # the node scripts are checked before any of them runs; a node that fails keeps its folders (as a failed removal
+  # does: the job stays successful, so the cleanup can be asked again), its reason in not_removed
+  rb_cl_version || { JOB[error]=$FAIL_CODE JOB[message]=$FAIL_MSG JOB[error_action]=$(action_for "$FAIL_CODE"); finish fail; }
+  for k in "${KEEP_ARG[@]}"; do
+    h=${k%%:*}
+    [ -n "${cl_bad[$h]+x}" ] || [ -n "${N_CUBRID[$h]:-}" ] || [ "$h" = "$L" ] && continue
+    node_login_check "$h" || cl_bad[$h]=$FAIL_MSG
+  done
   for k in "${KEEP_ARG[@]}"; do
     h=${k%%:*}; p=${k#*:}
     [[ $p == *".ha_add_nodes_"* ]] && valid_path "$p" || continue
+    if [ -n "${cl_bad[$h]+x}" ]; then JOB[not_removed]="${JOB[not_removed]:+${JOB[not_removed]}; }$k (${cl_bad[$h]})"; continue; fi
     on_node "$h" 600 0 remove "$p" && removed+=" $k"
   done
   JOB[removed]=$removed
