@@ -69,6 +69,7 @@ cancel_child_control::cancel_child_control (void)
 {
   m_status.phase = CANCEL_PHASE_STARTING;
   m_status.cancel_requested = false;
+  m_status.sent_signal = CANCEL_SIGNAL_NONE;
   m_status.remaining_pid = 0;
 }
 
@@ -145,6 +146,17 @@ cancel_child_control::begin_finishing (void)
   m_status.phase = CANCEL_PHASE_FINISHING;
   m_status.remaining_pid = 0;
   return !m_status.cancel_requested;
+}
+
+/*
+ * set_sent_signal () - record what was sent to the processes of the utility
+ */
+void
+cancel_child_control::set_sent_signal (CANCEL_SIGNAL sent_signal)
+{
+  std::lock_guard<std::mutex> lock (m_mutex);
+
+  m_status.sent_signal = sent_signal;
 }
 
 /*
@@ -370,6 +382,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 
       /* repeated, in case it failed */
       TerminateJobObject (job.m_handle, 1);
+      control.set_sent_signal (CANCEL_SIGNAL_KILL);
       if (!terminated)
 	{
 	  terminated = true;
@@ -687,6 +700,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 	  if (sent_signal == 0)
 	    {
 	      kill (-pid, SIGTERM);
+	      control.set_sent_signal (CANCEL_SIGNAL_TERM);
 	      sent_signal = SIGTERM;
 	      sent_at = now;
 	    }
@@ -697,6 +711,7 @@ run_cancellable_child (const char *const argv[], const char *stdin_file, const c
 		  control.set_remaining_pid (live_pid);
 		}
 	      kill (-pid, SIGKILL);
+	      control.set_sent_signal (CANCEL_SIGNAL_KILL);
 	      sent_signal = SIGKILL;
 	      sent_at = now;
 	    }

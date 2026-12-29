@@ -317,6 +317,7 @@ test_end_without_cancel (void)
   check (exit_3.m_result == CANCEL_CHILD_EXITED, "exit 3: result");
   check (WIFEXITED (exit_3.m_exit_status) && WEXITSTATUS (exit_3.m_exit_status) == 3, "exit 3: exit status");
   check (exit_3.m_control.get_status ().phase == CANCEL_PHASE_FINISHING, "exit 3: phase");
+  check (exit_3.m_control.get_status ().sent_signal == CANCEL_SIGNAL_NONE, "exit 3: no signal is recorded");
   check (exit_3.m_control.request_cancel () == CANCEL_REQUEST_TOO_LATE, "exit 3: cancel is too late");
   check (!exit_3.m_control.get_status ().cancel_requested, "exit 3: a refused cancel is not recorded");
 
@@ -403,6 +404,7 @@ test_cancel_while_running (void)
   run.join ();
   check (run.m_result == CANCEL_CHILD_CANCELLED, "running: result");
   check (WIFSIGNALED (run.m_exit_status) && WTERMSIG (run.m_exit_status) == SIGTERM, "running: ended by SIGTERM");
+  check (run.m_control.get_status ().sent_signal == CANCEL_SIGNAL_TERM, "running: SIGTERM is recorded");
   check (is_ended (cub_admin), "running: cub_admin ended");
   check (run.m_ended_at - requested_at < LONG_GRACE_MSEC / 2, "running: did not wait for the grace time");
   check (run.m_control.get_status ().remaining_pid == 0, "running: nothing remains");
@@ -446,6 +448,7 @@ test_sigkill_after_grace (void)
   run.m_control.request_cancel ();
   run.join ();
   check (run.m_result == CANCEL_CHILD_CANCELLED, "SIGKILL: result");
+  check (run.m_control.get_status ().sent_signal == CANCEL_SIGNAL_KILL, "SIGKILL: it is recorded");
   check (is_ended (cub_admin), "SIGKILL: cub_admin ended");
   check (run.m_ended_at - requested_at >= SHORT_GRACE_MSEC, "SIGKILL: not before the grace time");
   check (run.m_ended_at - requested_at < LONG_GRACE_MSEC / 2, "SIGKILL: soon after the grace time");

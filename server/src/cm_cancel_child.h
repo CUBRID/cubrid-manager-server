@@ -54,10 +54,19 @@ typedef enum
   CANCEL_REQUEST_TOO_LATE       /* CANCEL_PHASE_FINISHING */
 } CANCEL_REQUEST_RESULT;
 
+/* what a cancel has sent to the processes of the utility so far */
+typedef enum
+{
+  CANCEL_SIGNAL_NONE = 0,
+  CANCEL_SIGNAL_TERM,           /* SIGTERM; not used on Windows */
+  CANCEL_SIGNAL_KILL            /* SIGKILL, or TerminateJobObject () on Windows */
+} CANCEL_SIGNAL;
+
 typedef struct
 {
   CANCEL_PHASE phase;
   bool cancel_requested;
+  CANCEL_SIGNAL sent_signal;
   int remaining_pid;            /* a process that outlived SIGKILL, or 0 */
 } CANCEL_CHILD_STATUS;
 
@@ -73,6 +82,7 @@ class cancel_child_control
     /* only for the thread that runs the utility */
     bool begin_running (void);
     bool begin_finishing (void);
+    void set_sent_signal (CANCEL_SIGNAL sent_signal);
     void set_remaining_pid (int pid);
 
   private:
