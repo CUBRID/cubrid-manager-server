@@ -5122,7 +5122,6 @@ copydb_finale:
 		"database '%s' was copied to '%s', but the source database could not be deleted%s: %s",
 		srcdbname, destdbname, cmdb_pass_sync_failed ? ", and cmdb.pass could not be updated" : "",
 		src_delete_error);
-      ut_error_log (req, _dbmt_error);
       return ERR_WITH_MSG;
     }
   if (cmdb_pass_sync_failed)
