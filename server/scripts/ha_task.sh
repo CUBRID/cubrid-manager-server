@@ -1512,6 +1512,79 @@ exit $?
 }
 fi
 
+# action_for <code>: what the user can do about an error (one table for the job and the ssh helper modes)
+action_for() {
+  case $1 in
+    ok) echo "" ;;
+    connection_lost) echo "Check the network and the node, then run again with the passwords" ;;
+    ssh_failed) echo "Check the ssh message and the node's sshd settings" ;;
+    local_ssh_missing) echo "Install the OpenSSH client (openssh-clients) on this server" ;;
+    name_unresolved) echo "Register the node's name in /etc/hosts or DNS on this server" ;;
+    port_refused) echo "Check that sshd runs on the node and that the port number is right" ;;
+    port_timeout) echo "Check the firewall and the network path to the node" ;;
+    hostkey_mismatch) echo "Find out why the node's host key changed, then confirm the fingerprint again" ;;
+    no_password_auth) echo "Allow PasswordAuthentication or KbdInteractiveAuthentication in the node's sshd" ;;
+    controlpath_too_long) echo "Install CUBRID under a shorter path" ;;
+    login_timeout) echo "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again" ;;
+    account_no_shell|remote_shell_failed) echo "Check the account's login shell on the node" ;;
+    cubrid_not_found) echo "Give the account that has CUBRID installed" ;;
+    node_script_missing) echo "Install the CUBRID package with the manager on the node" ;;
+    node_script_version_mismatch|version_mismatch) echo "Install the same CUBRID version on every node" ;;
+    node_script_tampered) echo "Put back the packaged ha_task.sh and find out who changed it" ;;
+    node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
+    new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
+    db_path_conflict) echo "Give the database a folder of its own" ;;
+    port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
+    job_dir_no_room) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), or make it writable again, then try again (nothing was changed)" ;;
+    state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone)" ;;
+    abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
+    sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
+    port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
+    slave_db_running) echo "Stop the database on the new node" ;;
+    cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
+    hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
+    hosts_inconsistent) echo "The nodes have different addresses for a name: give the right one with the request, then run again" ;;
+    hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
+    hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename it or choose the OS name resolution" ;;
+    name_pretest_failed) echo "CUBRID on that node could not use the new cubrid_hosts.conf (both files were put back): check the message and the node's name settings" ;;
+    archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
+    command_failed) echo "See the command and its message on the node" ;;
+    transfer_failed) echo "Check the network and the room on the receiving node" ;;
+    precheck_failed) echo "See the message" ;;
+    node_env_mismatch) echo "Run CUBRID on every node with the same account, \$CUBRID, \$CUBRID_DATABASES, \$HOME and replication log folder (ha_copy_log_base) as this server; nodes that differ are not supported" ;;
+    no_room) echo "Make room on that node or give another folder (backup_path / remote_backup_path)" ;;
+    not_writable) echo "Give the account write permission there or another folder" ;;
+    no_response) echo "Check on the node whether the command still runs" ;;
+    no_answer) echo "Check the network and the node" ;;
+    unreachable) echo "Check that the node is up and that its sshd answers this server, then run again" ;;
+    master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
+    repl_not_verified) echo "The new node does not copy or apply the master's log: check its heartbeat status and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back or start replication there" ;;
+    repl_not_caught_up) echo "The new node copies but did not catch up in time: check the network and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back, or check again later with a longer repl_verify_sec" ;;
+    nodes_not_seen) echo "Nodes of the group do not hear each other's heartbeat (nodes_not_seen: who does not see whom): open UDP ha_port_id both ways between those nodes (a firewall, or a network cut between the nodes only; this server reaches each of them), check with cubrid heartbeat status on each, then roll this job back" ;;
+    verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
+    copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
+    master_start_stalled) echo "Another node tried to become the master while the old master was starting after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check the HA status and logs of the nodes. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
+    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
+    restart_needed_for_names) echo "Run again with HA started, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
+    master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
+    old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
+    confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
+    dba_password_needed) echo "Give the dba password of each database in the plan's dba_password_needed (an empty one when dba has none)" ;;
+    dba_login_failed) echo "Check the dba password of that database (nothing was removed; the job does not try again)" ;;
+    changed_after_job) echo "Files this job changed were changed again after it (changed_files: host:path): putting back the copies from before the job would lose those changes. Look at them first; then roll back again with overwrite_changed=yes (each such file is kept as <file>.changed.<tag> before the copy from before the job is put back; take the wanted changes from there afterwards), or edit them back to what the job left and roll back again" ;;
+    old_records_failed) echo "See the message: on that node remove what is left by hand (the folder, then DELETE FROM the apply info table WHERE copied_log_path = the path, with csql --sysadm, on a slave or replica with --write-on-standby too), then run again" ;;
+    no_pty_tool) echo "Install the script command (util-linux) on this server: csql asks for the dba password only on a terminal, and script gives it one" ;;
+    earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
+    no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
+    config_edit_failed) echo "Check the setting files and the room on the node" ;;
+    rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
+    rollback_cancelled) echo "The rollback was cancelled: what is in rollback_remaining was not undone. Roll this job back again to go on (what was undone is skipped)" ;;
+    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends; then run again" ;;
+    undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
+    *) echo "See the message" ;;
+  esac
+}
+
 # =========================================================================== ssh helper modes
 # The manager's ssh logins, the parts without a password, called through the descriptor the manager hashed. Neither
 # takes the lock or writes a job file; both print one JSON object.
@@ -1539,21 +1612,6 @@ sh_json() {
 # the last line with something on it, one line, at most 300 bytes
 sh_last_line() {
   printf '%s\n' "$1" | tr '\001-\011\013-\037' ' ' | sed 's/^ *//; s/ *$//; /^$/d' | tail -n 1 | cut -c1-300
-}
-
-sh_action_for() {
-  case $1 in
-    local_ssh_missing) echo "Install the OpenSSH client (openssh-clients) on this server." ;;
-    name_unresolved) echo "Register the node's name in /etc/hosts or DNS on this server." ;;
-    port_refused) echo "Check that sshd runs on the node and that the port number is right." ;;
-    port_timeout) echo "Check the firewall and the network path to the node." ;;
-    hostkey_mismatch) echo "Find out why the node's host key changed, then confirm the fingerprint again." ;;
-    no_password_auth) echo "Allow PasswordAuthentication or KbdInteractiveAuthentication in the node's sshd." ;;
-    controlpath_too_long) echo "Install CUBRID under a shorter path." ;;
-    login_timeout) echo "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again." ;;
-    ssh_failed) echo "See the message and the node's sshd log." ;;
-    *) echo "" ;;
-  esac
 }
 
 # an ssh failure before the login, by what ssh printed: SC_CODE, SC_MSG
@@ -1589,7 +1647,7 @@ if [ "$1" = --ssh-classify ]; then
   fi
   sh_classify "$sh_h" "$((10#$sh_p))" "$(head -c 1048576)"
   printf '{ "node": %s, "code": %s, "message": %s, "action": %s }\n' "$(sh_json "$sh_h")" "$(sh_json "$SC_CODE")" \
-    "$(sh_json "$SC_MSG")" "$(sh_json "$(sh_action_for "$SC_CODE")")"
+    "$(sh_json "$SC_MSG")" "$(sh_json "$(action_for "$SC_CODE")")"
   exit 0
 fi
 
@@ -1829,7 +1887,7 @@ sp_node() {
   done
   printf '{ "host": %s, "target": %s, "port": %s, "user": %s, "code": %s, "message": %s, "action": %s, ' \
     "$(sh_json "$h")" "$(sh_json "$t")" "$(sh_json "$p")" "$(sh_json "$u")" "$(sh_json "$code")" "$(sh_json "$msg")" \
-    "$(sh_json "$(sh_action_for "$code")")"
+    "$(sh_json "$(action_for "$code")")"
   printf '"hostkey_type": %s, "hostkey_sha256": %s, "hostkeys": [%s], "auth": %s, "alias": %s, "alg": %s, "known_hosts": %s, "control_path": %s }' \
     "$(sh_json "$ktype")" "$(sh_json "$kfp")" "$keys" "$(sh_json "$auth")" "$(sh_json "$alias")" "$(sh_json "$alg")" \
     "$(sh_json "$kh")" "$(sh_json "$ctl")"
@@ -1853,7 +1911,7 @@ for i in "${!SP_H[@]}"; do
   fi
   if [ -z "$sp_j" ]; then
     sp_all=no
-    sp_j="{ \"host\": $(sh_json "${SP_H[$i]}"), \"target\": $(sh_json "${SP_T[$i]}"), \"port\": $(sh_json "${SP_P[$i]}"), \"user\": $(sh_json "${SP_U[$i]}"), \"code\": \"ssh_failed\", \"message\": $(sh_json "${SP_H[$i]}: the check of the node ended without a result"), \"action\": $(sh_json "$(sh_action_for ssh_failed)"), \"hostkey_type\": \"\", \"hostkey_sha256\": \"\", \"hostkeys\": [], \"auth\": \"\", \"alias\": \"\", \"alg\": \"\", \"known_hosts\": \"\", \"control_path\": \"\" }"
+    sp_j="{ \"host\": $(sh_json "${SP_H[$i]}"), \"target\": $(sh_json "${SP_T[$i]}"), \"port\": $(sh_json "${SP_P[$i]}"), \"user\": $(sh_json "${SP_U[$i]}"), \"code\": \"ssh_failed\", \"message\": $(sh_json "${SP_H[$i]}: the check of the node ended without a result"), \"action\": $(sh_json "$(action_for ssh_failed)"), \"hostkey_type\": \"\", \"hostkey_sha256\": \"\", \"hostkeys\": [], \"auth\": \"\", \"alias\": \"\", \"alg\": \"\", \"known_hosts\": \"\", \"control_path\": \"\" }"
   fi
   sp_nodes="${sp_nodes:+$sp_nodes, }$sp_j"
   rm -f -- "$SP_DIR/prep.$SP_RUN.$i" "$SP_DIR/prep.$SP_RUN.$i.cfg"
@@ -3595,69 +3653,6 @@ st_node_check() {   # st_node_check <host> <existing|new> <role>
 # reason: not_writable, no_room, cannot_create, transfer_failed) so the screen does not have to parse the message
 # node_checks: "node<TAB>code<TAB>message<TAB>action" per node (the manager writes the login results, S2 replaces
 # the node's row)
-action_for() {
-  case $1 in
-    ok) echo "" ;;
-    connection_lost) echo "Check the network and the node, then run again with the passwords" ;;
-    ssh_failed) echo "Check the ssh message and the node's sshd settings" ;;
-    account_no_shell|remote_shell_failed) echo "Check the account's login shell on the node" ;;
-    cubrid_not_found) echo "Give the account that has CUBRID installed" ;;
-    node_script_missing) echo "Install the CUBRID package with the manager on the node" ;;
-    node_script_version_mismatch|version_mismatch) echo "Install the same CUBRID version on every node" ;;
-    node_script_tampered) echo "Put back the packaged ha_task.sh and find out who changed it" ;;
-    node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
-    new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
-    db_path_conflict) echo "Give the database a folder of its own" ;;
-    port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
-    job_dir_no_room) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (at least 64 MB: the folders of old ended jobs there can go, and a backup folder on the same disk may be the cause), or make it writable again, then try again (nothing was changed)" ;;
-    state_write_failed) echo "Free room on the disk of \$CUBRID/tmp/ha_add_nodes on this server (or make it writable again), then roll this job back (nothing was undone)" ;;
-    abandon_node_alive) echo "The node is up (another node of the job reaches it): give its account and roll back without abandoning it, so that its settings are put back too; check the network between this server and it" ;;
-    sa_utility_running) echo "Wait until the listed stand-alone utilities (loaddb, compactdb, restoredb, csql -S, ...) end, or stop them, then run again: the job stops and starts those databases" ;;
-    port_blocked) echo "Open the listed ports (port_blocked: from -> to, protocol, port) in the firewalls between the nodes: TCP cubrid_port_id both ways between the new node and the others, UDP ha_port_id both ways between every node; then run again" ;;
-    slave_db_running) echo "Stop the database on the new node" ;;
-    cancelled) echo "Cancelled: nothing was undone; see the changes so far, then roll the job back (action rollback)" ;;
-    hosts_unresolved) echo "Give the address of each name marked unresolved (the node's IP, or a hosts entry), then run again" ;;
-    hosts_inconsistent) echo "The nodes have different addresses for a name: give the right one with the request, then run again" ;;
-    hosts_conflict) echo "A node's cubrid_hosts.conf has the name with another address, or the address under another name: fix that file (or the address given), then run again" ;;
-    hosts_invalid) echo "A name cannot go into cubrid_hosts.conf (letters, digits, '-' and '.'): rename it or choose the OS name resolution" ;;
-    name_pretest_failed) echo "CUBRID on that node could not use the new cubrid_hosts.conf (both files were put back): check the message and the node's name settings" ;;
-    archive_gone) echo "Raise log_max_archives on the master (or set force_remove_log_archives=no there), then run again: a new backup is taken" ;;
-    command_failed) echo "See the command and its message on the node" ;;
-    transfer_failed) echo "Check the network and the room on the receiving node" ;;
-    precheck_failed) echo "See the message" ;;
-    node_env_mismatch) echo "Run CUBRID on every node with the same account, \$CUBRID, \$CUBRID_DATABASES, \$HOME and replication log folder (ha_copy_log_base) as this server; nodes that differ are not supported" ;;
-    no_room) echo "Make room on that node or give another folder (backup_path / remote_backup_path)" ;;
-    not_writable) echo "Give the account write permission there or another folder" ;;
-    no_response) echo "Check on the node whether the command still runs" ;;
-    no_answer) echo "Check the network and the node" ;;
-    unreachable) echo "Check that the node is up and that its sshd answers this server, then run again" ;;
-    master_changed) echo "The master changed during the job (failover or restart): check the HA group" ;;
-    repl_not_verified) echo "The new node does not copy or apply the master's log: check its heartbeat status and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back or start replication there" ;;
-    repl_not_caught_up) echo "The new node copies but did not catch up in time: check the network and the copylogdb and applylogdb error logs in \$CUBRID/log, then roll back, or check again later with a longer repl_verify_sec" ;;
-    nodes_not_seen) echo "Nodes of the group do not hear each other's heartbeat (nodes_not_seen: who does not see whom): open UDP ha_port_id both ways between those nodes (a firewall, or a network cut between the nodes only; this server reaches each of them), check with cubrid heartbeat status on each, then roll this job back" ;;
-    verify_failed) echo "Check the firewall (ha_port_id UDP, cubrid_port_id TCP) and the HA status of the nodes" ;;
-    copy_log_path_mismatch) echo "Give the new nodes the same replication log folder as this server (repl_log_home), or run the job on the master" ;;
-    master_start_stalled) echo "Another node tried to become the master while the old master was starting after the full restart: the nodes started with it were stopped and the others were not started (see the message). Check the HA status and logs of the nodes. Do not start another node first (it would become the master); after the fix roll this job back (it starts the old master first), or start the old master, then the others" ;;
-    confirm_full_restart) echo "Confirm the full restart of the HA group (confirm_full_restart=yes)" ;;
-    restart_needed_for_names) echo "Run again with HA started, and confirm the full restart of the HA group (confirm_full_restart): every node stops, then they start from the master, which reads the new names before the new node's first log copy" ;;
-    master_not_active) echo "Check the HA status: every database has to be active on the master" ;;
-    old_records_in_use) echo "${STALE_ACTION:-Stop the replication of the earlier node of that name on the node (cubrid heartbeat repl stop <node> while it is still in ha_node_list, then take it out and cubrid heartbeat reload), then run again}" ;;
-    confirm_old_records_removal) echo "See old_records in the plan: an earlier node of the same name left them on these nodes. Confirm their removal (it follows the manual's steps for removing a slave: the log copy folder, then the applied position with csql --sysadm, on a slave or replica with --write-on-standby too), then run again with the dba password of each database in dba_password_needed" ;;
-    dba_password_needed) echo "Give the dba password of each database in the plan's dba_password_needed (an empty one when dba has none)" ;;
-    dba_login_failed) echo "Check the dba password of that database (nothing was removed; the job does not try again)" ;;
-    changed_after_job) echo "Files this job changed were changed again after it (changed_files: host:path): putting back the copies from before the job would lose those changes. Look at them first; then roll back again with overwrite_changed=yes (each such file is kept as <file>.changed.<tag> before the copy from before the job is put back; take the wanted changes from there afterwards), or edit them back to what the job left and roll back again" ;;
-    old_records_failed) echo "See the message: on that node remove what is left by hand (the folder, then DELETE FROM the apply info table WHERE copied_log_path = the path, with csql --sysadm, on a slave or replica with --write-on-standby too), then run again" ;;
-    no_pty_tool) echo "Install the script command (util-linux) on this server: csql asks for the dba password only on a terminal, and script gives it one" ;;
-    earlier_command_running) echo "Wait until that command ends on the node (see the earlier job's report), then run again" ;;
-    no_reference_hash) echo "Run it from the manager (it gives the reference hash)" ;;
-    config_edit_failed) echo "Check the setting files and the room on the node" ;;
-    rollback_incomplete) echo "See unrestored for what is left: fix the cause on its node, then roll this job back again" ;;
-    rollback_cancelled) echo "The rollback was cancelled: what is in rollback_remaining was not undone. Roll this job back again to go on (what was undone is skipped)" ;;
-    busy) echo "Open the job named in lock_owner (or in the message) and wait until it ends; then run again" ;;
-    undo_write_failed) echo "Make room for the job folder on this server; the list of changes may be incomplete (nothing was changed after the undo log stopped being written)" ;;
-    *) echo "See the message" ;;
-  esac
-}
 nc_set() {   # nc_set <node> <code> <message>
   local f="$JOB_DIR/node_checks" tmp="$JOB_DIR/node_checks.tmp" line
   line="$1"$'\t'"$2"$'\t'"$(one_line "$3")"$'\t'"$(action_for "$2")"
