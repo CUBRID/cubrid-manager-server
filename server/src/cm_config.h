@@ -665,6 +665,13 @@ extern int auto_conf_rename (T_DBMT_FILE_ID fid, char *src_dbname,
 extern int auto_conf_execquery_update_dbuser (const char *src_db_uid,
     const char *dest_db_uid,
     const char *dest_db_passwd);
-extern int auto_conf_execquery_delete_by_dbuser (const char *db_uid);
+typedef enum
+{
+  AUTO_CONF_DELETE_OK,
+  AUTO_CONF_DELETE_FAILED
+} T_AUTO_CONF_DELETE_RESULT;
+
+extern T_AUTO_CONF_DELETE_RESULT auto_conf_execquery_delete_by_dbuser (const char *db_uid);
+extern T_AUTO_CONF_DELETE_RESULT auto_conf_execquery_delete_by_owner (const char *owner);
 
 #endif                /* _CM_CONFIG_H_ */

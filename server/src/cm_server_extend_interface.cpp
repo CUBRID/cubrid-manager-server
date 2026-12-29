@@ -1966,11 +1966,310 @@ int ext_read_private_data (Json::Value &request, Json::Value &response)
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }
 
-static int _find_dba_password (const string &dbname, const string &query_id, char *userpass, char *_dbmt_error)
+/*
+ * temp_file_remover - removes a temporary file when it goes out of scope
+ *
+ *   path is the buffer that holds the path of the temporary file; it is
+ *   read when the remover goes out of scope, so the path may be made after
+ *   the remover. An empty path removes nothing.
+ *
+ *   Declare the remover before the stream that writes the file, so that the
+ *   stream is closed before the file is removed (Windows does not remove an
+ *   open file).
+ *
+ *   keep () leaves the file: call it when the file has to stay, e.g. it
+ *   could not be moved over the file it replaces.
+ */
+class temp_file_remover
+{
+  public:
+    explicit temp_file_remover (const char *path)
+      : m_path (path), m_keep (false)
+    {
+    }
+
+    ~temp_file_remover ()
+    {
+      if (!m_keep && m_path[0] != '\0')
+	{
+	  unlink (m_path);
+	}
+    }
+
+    void keep ()
+    {
+      m_keep = true;
+    }
+
+    temp_file_remover (const temp_file_remover &) = delete;
+    temp_file_remover &operator= (const temp_file_remover &) = delete;
+
+  private:
+    const char *m_path;
+    bool m_keep;
+};
+
+/*
+ * The longest dbname, query_id and username of an auto-query:
+ * aj_load_execquery_conf () copies them into 64-byte buffers with
+ * snprintf (buf, sizeof (buf) - 1, ...), which keeps at most 62 bytes.
+ */
+#define AUTOEXECQUERY_WORD_MAX_LEN 62
+
+typedef enum
+{
+  AUTOEXECQUERY_FIELD_OK = 0,
+  AUTOEXECQUERY_FIELD_EMPTY,
+  AUTOEXECQUERY_FIELD_TOO_LONG,
+  AUTOEXECQUERY_FIELD_SPACE,
+  AUTOEXECQUERY_FIELD_CONTROL_CHAR,
+  AUTOEXECQUERY_FIELD_COMMENT_MARK
+} AUTOEXECQUERY_FIELD_CHECK;
+
+/*
+ * is_autoexecquery_control_char () - whether c ends or breaks a line of
+ *   autoexecquery.conf: CR, LF and the other control characters, but tab
+ */
+static bool
+is_autoexecquery_control_char (unsigned char c)
+{
+  return (c < 0x20 && c != '\t') || c == 0x7F;
+}
+
+/*
+ * check_autoexecquery_word () - check a field of autoexecquery.conf that
+ *   is one word: dbname, query_id or username
+ *   return: AUTOEXECQUERY_FIELD_OK, or why the value cannot be written
+ *   value (in): the value of the request
+ *
+ *   autoexecquery.conf separates the fields with spaces, and a line that
+ *   starts with '#' is a comment, so a word must not hold a space, a tab
+ *   or a control character, and must not start with '#'.
+ */
+static AUTOEXECQUERY_FIELD_CHECK
+check_autoexecquery_word (const string &value)
+{
+  if (value.empty ())
+    {
+      return AUTOEXECQUERY_FIELD_EMPTY;
+    }
+  if (value.length () > AUTOEXECQUERY_WORD_MAX_LEN)
+    {
+      return AUTOEXECQUERY_FIELD_TOO_LONG;
+    }
+  if (value[0] == '#')
+    {
+      return AUTOEXECQUERY_FIELD_COMMENT_MARK;
+    }
+  for (size_t i = 0; i < value.length (); i++)
+    {
+      unsigned char c = (unsigned char) value[i];
+
+      if (c == ' ' || c == '\t')
+	{
+	  return AUTOEXECQUERY_FIELD_SPACE;
+	}
+      if (is_autoexecquery_control_char (c))
+	{
+	  return AUTOEXECQUERY_FIELD_CONTROL_CHAR;
+	}
+    }
+
+  return AUTOEXECQUERY_FIELD_OK;
+}
+
+/*
+ * check_autoexecquery_text () - check a field of autoexecquery.conf that
+ *   may hold spaces: detail or query_string
+ *   return: AUTOEXECQUERY_FIELD_OK, or why the value cannot be written
+ *   value (in): the value of the request
+ *
+ *   Spaces and tabs are allowed; CR, LF and the other control characters
+ *   would end the line or break it, so they are not. A value of only
+ *   spaces is empty, as aj_load_execquery_conf () skips such a line.
+ */
+static AUTOEXECQUERY_FIELD_CHECK
+check_autoexecquery_text (const string &value)
+{
+  if (value.find_first_not_of (" \t") == string::npos)
+    {
+      return AUTOEXECQUERY_FIELD_EMPTY;
+    }
+  for (size_t i = 0; i < value.length (); i++)
+    {
+      if (is_autoexecquery_control_char ((unsigned char) value[i]))
+	{
+	  return AUTOEXECQUERY_FIELD_CONTROL_CHAR;
+	}
+    }
+
+  return AUTOEXECQUERY_FIELD_OK;
+}
+
+/*
+ * format_autoexecquery_field_error () - the error message of a field that
+ *   check_autoexecquery_word () or check_autoexecquery_text () refused
+ *   return: the message. It does not hold the value, which may be long or
+ *           hold control characters.
+ *   name (in): the key of the field in the request
+ *   result (in): the result of the check
+ */
+static string
+format_autoexecquery_field_error (const char *name, AUTOEXECQUERY_FIELD_CHECK result)
+{
+  string msg = string ("Invalid ") + name + ": ";
+
+  switch (result)
+    {
+    case AUTOEXECQUERY_FIELD_EMPTY:
+      msg += "empty";
+      break;
+    case AUTOEXECQUERY_FIELD_TOO_LONG:
+      msg += "longer than " + to_string (AUTOEXECQUERY_WORD_MAX_LEN) + " bytes";
+      break;
+    case AUTOEXECQUERY_FIELD_SPACE:
+      msg += "contains a space or a tab";
+      break;
+    case AUTOEXECQUERY_FIELD_CONTROL_CHAR:
+      msg += "contains a line break or a control character";
+      break;
+    case AUTOEXECQUERY_FIELD_COMMENT_MARK:
+      msg += "starts with '#'";
+      break;
+    default:
+      msg += "unknown error";
+      break;
+    }
+
+  return msg;
+}
+
+/*
+ * is_autoexecquery_period () - whether period is one that
+ *   aj_load_execquery_conf () knows: ONE, DAY, WEEK or MONTH
+ */
+static bool
+is_autoexecquery_period (const string &period)
+{
+  return period == "ONE" || period == "DAY" || period == "WEEK" || period == "MONTH";
+}
+
+/*
+ * is_autoexecquery_date_token () - whether one date of the date field of
+ *   detail is one that aj_execquery_get_exec_time () reads for period
+ *   return: true if it is
+ *   period (in): ONE, DAY, WEEK or MONTH, already checked
+ *   token (in): one date, without a comma
+ *
+ *   ONE: YYYY/MM/DD of a date that exists. DAY: EVERYDAY. WEEK: SUN, MON, TUE, WED, THU, FRI or
+ *   SAT. MONTH: a day of the month, 1 to 31.
+ */
+static bool
+is_autoexecquery_date_token (const string &period, const string &token)
+{
+  static const char *const week_days[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+
+  if (period == "ONE")
+    {
+      int year, month, day;
+
+      /* YYYY/MM/DD exactly, as the documents say */
+      if (token.length () != 10 || token[4] != '/' || token[7] != '/'
+	  || token.find_first_not_of ("0123456789", 0) != 4
+	  || token.find_first_not_of ("0123456789", 5) != 7
+	  || token.find_first_not_of ("0123456789", 8) != string::npos
+	  || sscanf (token.c_str (), "%d/%d/%d", &year, &month, &day) != 3)
+	{
+	  return false;
+	}
+      return is_valid_calendar_date (year, month, day);
+    }
+  if (period == "DAY")
+    {
+      return token == "EVERYDAY";
+    }
+  if (period == "WEEK")
+    {
+      for (const char *week_day : week_days)
+	{
+	  if (token == week_day)
+	    {
+	      return true;
+	    }
+	}
+      return false;
+    }
+  if (period == "MONTH")
+    {
+      if (token.empty () || token.length () > 2 || token.find_first_not_of ("0123456789") != string::npos)
+	{
+	  return false;
+	}
+      int day = atoi (token.c_str ());
+      return day >= 1 && day <= 31;
+    }
+
+  return false;
+}
+
+/*
+ * is_autoexecquery_date () - whether the date field of detail (the word
+ *   before the time) is a comma-separated list of dates of period
+ *   return: true if it is
+ *   period (in): ONE, DAY, WEEK or MONTH, already checked
+ *   date (in): the date field
+ *
+ *   aj_load_execquery_conf () splits the field at commas, and
+ *   aj_execquery_get_exec_time () does not check a date it cannot read: a
+ *   field of no date (e.g. ",") was left as garbage, and a date it cannot
+ *   read is taken as today, so that the query runs on a schedule no one
+ *   set. An empty item (e.g. "MON,,WED") is refused as well.
+ */
+static bool
+is_autoexecquery_date (const string &period, const string &date)
+{
+  size_t start = 0;
+
+  while (true)
+    {
+      size_t comma = date.find (',', start);
+      string token = date.substr (start, comma == string::npos ? string::npos : comma - start);
+
+      if (!is_autoexecquery_date_token (period, token))
+	{
+	  return false;
+	}
+      if (comma == string::npos)
+	{
+	  return true;
+	}
+      start = comma + 1;
+    }
+}
+
+/*
+ * _find_dba_password () - find the stored password of an auto-query entry
+ *   return: ERR_NO_ERROR when found, ERR_FILE_OPEN_FAIL when
+ *           autoexecquery.conf cannot be opened, ERR_WITH_MSG when no
+ *           entry matches
+ *   dbname (in): database name
+ *   query_id (in): auto-query id
+ *   db_user (in): DB user the query runs as
+ *   owner (in): CMS user that owns the entry (_ID of the session)
+ *   userpass (out): the encrypted password, PASSWD_ENC_LENGTH bytes
+ *   _dbmt_error (out): error message
+ *
+ *   The password is reused only from the entry whose dbname, query_id,
+ *   DB user and owner are all the same as the request, so that a CMS user
+ *   cannot copy a password that another CMS user stored, or the password
+ *   of another DB user, into an entry of their own.
+ */
+static int _find_dba_password (const string &dbname, const string &query_id, const string &db_user,
+			       const string &owner, char *userpass, char *_dbmt_error)
 {
   char autoexecquery_conf_file[PATH_MAX];
   ifstream conf_file;
-  char line_buf[LINE_MAX];
+  char line_buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   bool is_find = false;
 
   autoexecquery_conf_file[0] = '\0';
@@ -1986,17 +2285,18 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
 
   strncpy (userpass, "", PASSWD_ENC_LENGTH);
 
-  while (conf_file.getline (line_buf, LINE_MAX))
+  while (conf_file.getline (line_buf, sizeof (line_buf)))
     {
       istringstream stream_buf (line_buf);
       string tmp_dbname;
       string tmp_queryid;
       string tmp_id;
       string tmp_password;
+      string tmp_owner;
 
-      stream_buf >> tmp_dbname >> tmp_queryid >> tmp_id >> tmp_password;
+      stream_buf >> tmp_dbname >> tmp_queryid >> tmp_id >> tmp_password >> tmp_owner;
 
-      if (tmp_dbname == dbname || tmp_queryid == query_id)
+      if (tmp_dbname == dbname && tmp_queryid == query_id && tmp_id == db_user && tmp_owner == owner)
 	{
 	  strncpy (userpass, tmp_password.c_str(), PASSWD_ENC_LENGTH - 1);
 	  userpass[PASSWD_ENC_LENGTH - 1] = '\0';
@@ -2008,8 +2308,10 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
 
   if (!is_find)
     {
-      strncpy (_dbmt_error, autoexecquery_conf_file, DBMT_ERROR_MSG_SIZE);
-      return ERR_FILE_INTEGRITY;
+      snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "%s",
+		"No stored password of the same dbname, query_id, username and owner to reuse. "
+		"Enter the password of the query.");
+      return ERR_WITH_MSG;
     }
 
   return ERR_NO_ERROR;
@@ -2018,7 +2320,7 @@ static int _find_dba_password (const string &dbname, const string &query_id, cha
 int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 {
   char autoexecquery_conf_file[PATH_MAX];
-  char tmp_conf_file[PATH_MAX];
+  char tmp_conf_file[PATH_MAX] = "";
   char userpass[PASSWD_ENC_LENGTH];
   char line_buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   char _dbmt_error[DBMT_ERROR_MSG_SIZE];
@@ -2028,16 +2330,62 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
   Json::Value queryplan;
   string sql_script;
   string conf_item[AUTOEXECQUERY_CONF_ENTRY_NUM];
+  /* removes tmp_conf_file on every return and exception; before tmp_file, see temp_file_remover */
+  temp_file_remover tmp_conf_remover (tmp_conf_file);
   fstream conf_file;
   ofstream tmp_file;
   char detail2[TOKEN_LENGTH];
+  AUTOEXECQUERY_FIELD_CHECK field_check;
+  string conf_line;
+  static const char *const plan_keys[] = {"query_id", "username", "userpass", "period", "detail", "query_string"};
 
 
   autoexecquery_conf_file[0] = '\0';
-  tmp_conf_file[0] = '\0';
   userpass[0] = '\0';
   line_buf[0] = '\0';
   _dbmt_error[0] = '\0';
+
+  JSON_FIND_V (request, "dbname",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(dbname) missing in the request"));
+  JSON_FIND_V (request, "token",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(token) missing in the request"));
+  JSON_FIND_V (request, "planlist",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(planlist) missing in the request"));
+  if (!request["dbname"].isString ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "Parameter(dbname) must be a string");
+    }
+  if (!request["planlist"].isArray ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "Parameter(planlist) must be an array");
+    }
+  planlist = request["planlist"];
+
+  /*
+   * jsoncpp checks the type of an element with assert (), which ends the
+   * process instead of throwing, so check it before reading a key of it.
+   * isObject () is true for null too: an empty planlist keeps its error
+   * of JSON_FIND_V below.
+   */
+  if (!planlist[index].isObject ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "An element of planlist must be an object");
+    }
+  JSON_FIND_V (planlist[index], "queryplan",
+	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(planquery) missing in the request"));
+  if (!planlist[index]["queryplan"].isArray ())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "Parameter(queryplan) must be an array");
+    }
+  queryplan = planlist[index]["queryplan"];
+
+  // dbname
+  conf_item[0] = request["dbname"].asString();
+  if ((field_check = check_autoexecquery_word (conf_item[0])) != AUTOEXECQUERY_FIELD_OK)
+    {
+      return build_server_header (response, ERR_WITH_MSG,
+				  format_autoexecquery_field_error ("dbname", field_check).c_str ());
+    }
 
   /*
    * autoexecquery.conf is also rewritten by auto_conf_execquery_delete ()/
@@ -2074,9 +2422,6 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       return build_server_header (response, ERR_FILE_OPEN_FAIL, "Temporal file open error.");
     }
 
-  // dbname
-  conf_item[0] = request["dbname"].asString();
-
   /* The manager id was set from the session by ext_ut_validate_token (); the
    * opaque token no longer encodes it. */
   conf_item[4] = request["_ID"].asString();
@@ -2094,27 +2439,31 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 	}
 
     }
+  if (!conf_file.eof () || conf_file.bad ())
+    {
+      /*
+       * a line longer than line_buf (written before this check existed, or
+       * edited by hand) or a read error stopped the loop: the temp file has
+       * only the lines before it, so it must not replace the conf file
+       */
+      LOG_ERROR ("setautoexecquery: %s has a line that is too long or cannot be read; it is not changed",
+		 autoexecquery_conf_file);
+      return build_server_header (response, ERR_WITH_MSG,
+				  "autoexecquery.conf has a line that is too long or cannot be read; it is not changed");
+    }
   conf_file.close();
   tmp_file.close();
-
-  index = 0;
-
-  JSON_FIND_V (request, "dbname",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(dbname) missing in the request"));
-  JSON_FIND_V (request, "token",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(token) missing in the request"));
-  JSON_FIND_V (request, "planlist",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(planlist) missing in the request"));
-  planlist = request["planlist"];
-
-  JSON_FIND_V (planlist[index], "queryplan",
-	       build_server_header (response, ERR_PARAM_MISSING, "Parameter(planquery) missing in the request"));
-  queryplan = planlist[index]["queryplan"];
-
-
+  if (tmp_file.fail())
+    {
+      return build_server_header (response, ERR_WITH_MSG, "Temporal file write error.");
+    }
 
   for (index = 0; index < queryplan.size(); ++index)
     {
+      if (!queryplan[index].isObject ())
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "An element of queryplan must be an object");
+	}
 
       JSON_FIND_V (queryplan[index], "username",
 		   build_server_header (response, ERR_PARAM_MISSING, "Parameter(username) missing in the request"));
@@ -2129,6 +2478,16 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       JSON_FIND_V (queryplan[index], "query_id",
 		   build_server_header (response, ERR_PARAM_MISSING, "Parameter(query_id) missing in the request"));
 
+      for (size_t i = 0; i < sizeof (plan_keys) / sizeof (plan_keys[0]); i++)
+	{
+	  if (!queryplan[index][plan_keys[i]].isString ())
+	    {
+	      string msg = string ("Parameter(") + plan_keys[i] + ") must be a string";
+
+	      return build_server_header (response, ERR_WITH_MSG, msg.c_str ());
+	    }
+	}
+
       tmp_file.open (tmp_conf_file, ios::out | ios::app);
       if (!tmp_file.good())
 	{
@@ -2139,8 +2498,19 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       // query_id
       conf_item[1] = queryplan[index]["query_id"].asString();
 
+      if ((field_check = check_autoexecquery_word (conf_item[1])) != AUTOEXECQUERY_FIELD_OK)
+	{
+	  return build_server_header (response, ERR_WITH_MSG,
+				      format_autoexecquery_field_error ("query_id", field_check).c_str ());
+	}
+
       // the name of dba
       conf_item[2] = queryplan[index]["username"].asString();
+      if ((field_check = check_autoexecquery_word (conf_item[2])) != AUTOEXECQUERY_FIELD_OK)
+	{
+	  return build_server_header (response, ERR_WITH_MSG,
+				      format_autoexecquery_field_error ("username", field_check).c_str ());
+	}
 
       // get password after encrpition.
       // if password equals to "none" or "<<AUTO_QUERY_EMPTY_PASSWD>>",
@@ -2156,7 +2526,8 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
       else if (queryplan[index]["userpass"].asString() == "unknown" ||
 	       queryplan[index]["userpass"].asString() == "<<AUTO_QUERY_PASSWD_NO_CHANGES>>")
 	{
-	  if ((ret_val = _find_dba_password (conf_item[0], conf_item[1], userpass, _dbmt_error)) != ERR_NO_ERROR)
+	  if ((ret_val = _find_dba_password (conf_item[0], conf_item[1], conf_item[2], conf_item[4], userpass,
+					     _dbmt_error)) != ERR_NO_ERROR)
 	    {
 	      return build_server_header (response, ret_val, _dbmt_error);
 	    }
@@ -2169,9 +2540,18 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
       // period
       conf_item[5] = queryplan[index]["period"].asString();
+      if (!is_autoexecquery_period (conf_item[5]))
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "Invalid period: must be ONE, DAY, WEEK or MONTH");
+	}
 
       // details of period
       conf_item[6] = queryplan[index]["detail"].asString();
+      if ((field_check = check_autoexecquery_text (conf_item[6])) != AUTOEXECQUERY_FIELD_OK)
+	{
+	  return build_server_header (response, ERR_WITH_MSG,
+				      format_autoexecquery_field_error ("detail", field_check).c_str ());
+	}
 
       if (count_and_get_last_word (conf_item[6], detail2) != 2)
 	{
@@ -2180,6 +2560,19 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 	  tmp_file.close();
 	  return build_server_header (response, ERR_WITH_MSG, tmp);
 	}
+
+      {
+	string date;
+
+	istringstream (conf_item[6]) >> date;
+	if (!is_autoexecquery_date (conf_item[5], date))
+	  {
+	    return build_server_header (response, ERR_WITH_MSG,
+					("Invalid date in detail for period " + conf_item[5]
+					 + ": must be YYYY/MM/DD for ONE, EVERYDAY for DAY, SUN to SAT for WEEK"
+					 " or 1 to 31 for MONTH, separated by commas").c_str ());
+	  }
+      }
 
       if (detail2[0] == 'i')
 	{
@@ -2215,19 +2608,56 @@ int ext_set_autoexec_query (Json::Value &request, Json::Value &response)
 
 	  return build_server_header (response, ERR_WITH_MSG, tmp);
 	}
+      if ((field_check = check_autoexecquery_text (sql_script)) != AUTOEXECQUERY_FIELD_OK)
+	{
+	  return build_server_header (response, ERR_WITH_MSG,
+				      format_autoexecquery_field_error ("query_string", field_check).c_str ());
+	}
       conf_item[7] = sql_script;
 
+      conf_line.clear ();
       for (int i = 0; i < 7; ++i)
 	{
-	  tmp_file << conf_item[i] << ' ';
+	  conf_line += conf_item[i] + ' ';
 	}
-      tmp_file << conf_item[7] << endl;
+      conf_line += conf_item[7];
+
+      /*
+       * the readers of autoexecquery.conf read a line into a buffer of
+       * MAX_JOB_CONFIG_FILE_LINE_LENGTH bytes: fgets () of
+       * aj_load_execquery_conf () would take the rest of a longer line as
+       * another entry, and getline () above would stop at it
+       */
+      if (conf_line.length () + 1 >= MAX_JOB_CONFIG_FILE_LINE_LENGTH)
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "The query is too long for a line of autoexecquery.conf");
+	}
+
+      tmp_file << conf_line << endl;
 
       tmp_file.close();
+      if (tmp_file.fail())
+	{
+	  return build_server_header (response, ERR_WITH_MSG, "Temporal file write error.");
+	}
 
     }
 
-  move_file (tmp_conf_file, autoexecquery_conf_file);
+  if (move_file (tmp_conf_file, autoexecquery_conf_file) < 0)
+    {
+      char tmp[DBMT_ERROR_MSG_SIZE];
+
+      /*
+       * keep tmp_conf_file: across filesystems move_file () falls back to
+       * file_copy (), which truncates autoexecquery.conf first and removes it
+       * on a failed write, so the temp file may be the only complete copy
+       */
+      tmp_conf_remover.keep ();
+      /* the precisions keep the message within DBMT_ERROR_MSG_SIZE (-Wformat-truncation) */
+      snprintf (tmp, sizeof (tmp), "cannot replace %.2400s; the new content is kept in %.2400s",
+		autoexecquery_conf_file, tmp_conf_file);
+      return build_server_header (response, ERR_WITH_MSG, tmp);
+    }
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 
@@ -2426,6 +2856,7 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
   int num_dbmt_user = 0;
   int num_dbinfo = 0;
   int retval;
+  T_AUTO_CONF_DELETE_RESULT delete_result;
 
   string user_id, password;
 
@@ -2733,6 +3164,14 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
       }
   }
 
+  /*
+   * A deleted user of the same id may have left auto execution queries,
+   * e.g. one deleted before deletedbmtuser and cm_admin deluser deleted
+   * them: this user must not reuse their stored passwords. After the block
+   * of cmdb.pass, so that the two locks are not held at once
+   */
+  delete_result = auto_conf_execquery_delete_by_owner (user_id.c_str ());
+
   if ((retval = ext_ut_add_dblist_to_response (response)) != ERR_NO_ERROR)
     {
       dbmt_user_free (&dbmt_user);
@@ -2748,6 +3187,17 @@ int ext_add_dbmt_user_new (Json::Value &request, Json::Value &response)
     }
 
   dbmt_user_free (&dbmt_user);
+
+  if (delete_result != AUTO_CONF_DELETE_OK)
+    {
+      snprintf (dbmt_error, DBMT_ERROR_MSG_SIZE,
+		"WARNING: CMS user '%s' was created, but deleting the auto execution queries that a "
+		"deleted user of the same id left in autoexecquery.conf failed (lock timeout or file "
+		"I/O error); delete them by hand, or this user can reuse their stored passwords",
+		user_id.c_str ());
+      LOG_ERROR ("%s", dbmt_error);
+      return build_server_header (response, ERR_NO_ERROR, dbmt_error);
+    }
 
   return build_server_header (response, ERR_NO_ERROR, STATUS_NONE);
 }

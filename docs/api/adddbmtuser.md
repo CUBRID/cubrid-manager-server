@@ -5,6 +5,7 @@ The adddbmtuser interface will create a new database manager user.
 Permissions required to run this task: ADMIN
 
 * The new user has no `user_auth` entry: its permissions come from `casauth`, `dbcreate` and `statusmonitorauth` (see [Permissions of a CMS user](README.md#permissions-of-a-cms-user)).
+* Auto execution queries (setautoexecquery) that a deleted user of the same id left are deleted, so that the new user cannot reuse their stored DB passwords. The same is done by adddbmtuser_new and `cm_admin adduser`.
 
 ## Request JSON Syntax
 

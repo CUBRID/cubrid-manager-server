@@ -1,0 +1,20 @@
+{
+ "task": "setautoexecquery",
+ "token": "",
+ "dbname": "alatestdb",
+ "planlist": [
+  {
+   "queryplan": [
+    {
+     "query_id": "bbaa",
+     "username": "dba",
+     "userpass": "none",
+     "period": "WEEK",
+     "detail": "NODAY i1",
+     "query_string": "select * from db_class;"
+    }
+   ]
+  }
+ ],
+ "test_note": "Invalid date in detail for period WEEK"
+}

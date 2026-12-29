@@ -134,7 +134,8 @@ typedef struct autoexecquery_t
   T_EXECQUERY_PERIOD_TYPE period;
   query_period_details *detail1;
   char detail2[16];
-  char query_string[MAX_AUTOQUERY_SCRIPT_SIZE];
+  /* setautoexecquery accepts up to MAX_AUTOQUERY_SCRIPT_SIZE bytes */
+  char query_string[MAX_AUTOQUERY_SCRIPT_SIZE + 1];
   int db_mode;
   int line_num;
   int log_cnt;
@@ -166,6 +167,7 @@ typedef enum
 } T_AUTOBACKUP_PERIOD_TYPE;
 
 static void aj_load_execquery_conf (ajob *p_aj);
+static bool parse_execquery_period (const char *str, T_EXECQUERY_PERIOD_TYPE *period);
 static void aj_execquery_handler (void *hd, time_t prev_check_time,
 				  time_t cur_time);
 static int aj_execquery_get_exec_time (autoexecquery_node *c,
@@ -739,10 +741,22 @@ set_query_period_details (query_period_details **details, char *conf_item)
   query_period_details *head = NULL;
   char *saveptr;
 
+  /*
+   * the node is malloc ()ed, so *details holds garbage until set here. A date field
+   * of no token (e.g. ",") must leave it NULL, not a pointer
+   * aj_execquery_handler () would follow
+   */
+  *details = NULL;
+
   token = STRTOK (conf_item, delim, &saveptr);
   while (token != NULL)
     {
-      *details = (query_period_details *) malloc (sizeof (query_period_details));
+      query_period_details *d = (query_period_details *) malloc (sizeof (query_period_details));
+      if (d == NULL)
+	{
+	  break;
+	}
+      *details = d;
       strncpy ((*details)->detail, token, DETAIL_LEN - 1);
       (*details)->detail[DETAIL_LEN - 1] = '\0';
       (*details)->next = head;
@@ -973,6 +987,39 @@ aj_load_autobackupdb_conf (ajob *p_aj)
   p_aj->is_on = 1;
 }
 
+/*
+ * parse_execquery_period () - the period of an entry of autoexecquery.conf
+ *   return: true when str is ONE, DAY, WEEK or MONTH, false otherwise
+ *   str (in): the period field of the entry
+ *   period (out): the period, set only when true is returned
+ */
+static bool
+parse_execquery_period (const char *str, T_EXECQUERY_PERIOD_TYPE *period)
+{
+  if (strcmp (str, "ONE") == 0)
+    {
+      *period = AEQT_ONE;
+    }
+  else if (strcmp (str, "DAY") == 0)
+    {
+      *period = AEQT_DAY;
+    }
+  else if (strcmp (str, "WEEK") == 0)
+    {
+      *period = AEQT_WEEK;
+    }
+  else if (strcmp (str, "MONTH") == 0)
+    {
+      *period = AEQT_MONTH;
+    }
+  else
+    {
+      return false;
+    }
+
+  return true;
+}
+
 static void
 aj_load_execquery_conf (ajob *p_aj)
 {
@@ -981,6 +1028,7 @@ aj_load_execquery_conf (ajob *p_aj)
   char buf[MAX_JOB_CONFIG_FILE_LINE_LENGTH];
   autoexecquery_node *c;
   int line_num = 0;
+  T_EXECQUERY_PERIOD_TYPE period;
 
   p_aj->is_on = 0;
 
@@ -1026,6 +1074,18 @@ aj_load_execquery_conf (ajob *p_aj)
 	  continue;
 	}
 
+      /*
+       * skip an entry of an unknown period: c->period would be left as
+       * malloc () returned it, which may match a period, so the query
+       * could run on a schedule no one set
+       */
+      if (!parse_execquery_period (conf_item[5], &period))
+	{
+	  LOG_WARN ("autoexecquery.conf line %d (DB = %.64s, QID = %.64s): unknown period, the query is not run",
+		    line_num, conf_item[0], conf_item[1]);
+	  continue;
+	}
+
       if (c == NULL)
 	{
 	  c = (autoexecquery_node *) malloc (sizeof (autoexecquery_node));
@@ -1048,31 +1108,20 @@ aj_load_execquery_conf (ajob *p_aj)
       snprintf (c->db_passwd, sizeof (c->db_passwd) - 1, "%s", conf_item[3]);
       c->db_passwd[sizeof (c->db_passwd) - 1] = '\0';
       snprintf (c->dbmt_uid, sizeof (c->dbmt_uid) - 1, "%s", conf_item[4]);
-
-      if (strcmp (conf_item[5], "ONE") == 0)
-	{
-	  c->period = AEQT_ONE;
-	}
-      else if (strcmp (conf_item[5], "DAY") == 0)
-	{
-	  c->period = AEQT_DAY;
-	}
-      else if (strcmp (conf_item[5], "WEEK") == 0)
-	{
-	  c->period = AEQT_WEEK;
-	}
-      else if (strcmp (conf_item[5], "MONTH") == 0)
-	{
-	  c->period = AEQT_MONTH;
-	}
+      c->period = period;
 
       //      snprintf (c->detail1, sizeof (c->detail1) - 1, "%s", conf_item[6]);
 
       //Tools-822, use a link list to store period_details.
       set_query_period_details (& (c->detail1), conf_item[6]);
+      if (c->detail1 == NULL)
+	{
+	  LOG_WARN ("autoexecquery.conf line %d (DB = %.64s, QID = %.64s): no date in detail, the query is not run",
+		    line_num, conf_item[0], conf_item[1]);
+	}
 
       snprintf (c->detail2, sizeof (c->detail2) - 1, "%s", conf_item[7]);
-      snprintf (c->query_string, sizeof (c->query_string) - 1, "%s",
+      snprintf (c->query_string, sizeof (c->query_string), "%s",
 		conf_item[8]);
       c->db_mode = 2;
       c->line_num = line_num;
@@ -1147,8 +1196,22 @@ aj_execquery_get_exec_time (autoexecquery_node *c,
   switch (c->period)
     {
     case AEQT_ONE:
-      sscanf (d->detail, "%d/%d/%d", & (exec_tm->tm_year), & (exec_tm->tm_mon),
-	      & (exec_tm->tm_mday));
+      if (sscanf (d->detail, "%d/%d/%d", & (exec_tm->tm_year), & (exec_tm->tm_mon),
+		  & (exec_tm->tm_mday)) != 3
+	  || !is_valid_calendar_date (exec_tm->tm_year, exec_tm->tm_mon, exec_tm->tm_mday))
+	{
+	  /*
+	   * mktime () would move a date that does not exist (2027/02/29) to
+	   * another day and the query would run then: an entry written
+	   * before setautoexecquery checked it, or edited by hand
+	   */
+	  if (c->log_cnt++ < MAX_LOG_LINE)
+	    {
+	      LOG_ERROR ("invalid date (aj_execquery_get_exec_time DB = %s): QID (%s) #%d, detail1 = %s",
+			 c->dbname, c->query_id, c->line_num, d->detail);
+	    }
+	  return 0;
+	}
       exec_tm->tm_year -= 1900;    /* year : since 1900 */
       exec_tm->tm_mon -= 1;    /* month : zero based month */
       break;

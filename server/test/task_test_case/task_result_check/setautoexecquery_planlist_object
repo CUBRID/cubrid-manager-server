@@ -1,0 +1,9 @@
+{
+ "task": "setautoexecquery",
+ "token": "",
+ "dbname": "alatestdb",
+ "planlist": {
+  "queryplan": []
+ },
+ "test_note": "Parameter(planlist) must be an array"
+}

@@ -360,10 +360,6 @@ static T_FSERVER_TASK_INFO task_info[] =
   {"droptrigger", TS_DROPTRIGGER, 1, DEF_TASK_FUNC (ts_trigger_operation), FSVR_SA_CS, AU_DBC | AU_DBO},
   {"gettriggerinfo", TS_GETTRIGGERINFO, 0, DEF_TASK_FUNC (ts_get_triggerinfo), FSVR_SA_CS, AU_ANY},
   {"getautoexecquery", TS_GETAUTOEXECQUERY, 0, DEF_TASK_FUNC (ts_get_autoexec_query), FSVR_SA_CS, AU_ANY},
-  {
-    "setautoexecquery", TS_SETAUTOEXECQUERY, 1, DEF_TASK_FUNC (ts_set_autoexec_query),
-    FSVR_SA_CS, AU_DBC | AU_DBO | AU_JOB
-  },
   {"getdiagdata", TS_GET_DIAGDATA, 0, DEF_TASK_FUNC (ts_get_diagdata), FSVR_NONE, AU_ANY},
   {"getbrokerdiagdata", TS_GET_BROKER_DIAGDATA, 0, DEF_TASK_FUNC (ts_get_broker_diagdata), FSVR_NONE, AU_ANY},
   {
@@ -4832,6 +4828,37 @@ is_positive_number (const char *str)
     }
 
   return (int) num;
+}
+
+/*
+ * is_valid_calendar_date () - whether year/month/day is a date that exists
+ *   return: true if it does
+ *   year (in): the year, 1900 or later
+ *   month (in): 1 to 12
+ *   day (in): 1 to the number of days of the month, February 29 only in a
+ *             leap year
+ *
+ *   mktime () takes 2027/02/29 as 2027/03/01, so a date that does not exist
+ *   must be refused before it is scheduled.
+ */
+bool
+is_valid_calendar_date (int year, int month, int day)
+{
+  static const int days_of_month[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  int days;
+
+  if (year < 1900 || month < 1 || month > 12 || day < 1)
+    {
+      return false;
+    }
+
+  days = days_of_month[month - 1];
+  if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0))
+    {
+      days = 29;
+    }
+
+  return day <= days;
 }
 
 int
