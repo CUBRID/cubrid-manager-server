@@ -3266,6 +3266,12 @@ node_lines() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }   # every line of a ke
 # name_mode: how the nodes find each other by name, once every node was read: cubrid_hosts when asked for or when a
 # node is already on use_user_hosts=yes (its names come from cubrid_hosts.conf, so every node gets the file), else
 # os_hosts (/etc/hosts, DNS; nothing written)
+# name_auto: what --name-resolution auto comes to with these nodes (cubrid_hosts when one is on use_user_hosts=yes)
+name_auto() {
+  local h
+  for h in "$L" "${EX_HOST[@]}" "${NEW_HOST[@]}"; do is_yes "$(kv "${NODE_INFO[$h]}" USE_USER_HOSTS)" && { echo cubrid_hosts; return; }; done
+  echo os_hosts
+}
 name_mode() {
   [ -z "$NAME_USED" ] || return 0
   local h
@@ -6715,8 +6721,8 @@ ck_info_node() {   # <host>
   printf ']}'
 }
 ck_info_options() {
-  printf '{"name_resolution":%s,"name_nodes":%s,"hosts_table":%s,"full_restart":%s}' "$(json_str "$NAME_USED")" \
-    "$(name_nodes_json)" "$(hosts_table_json)" "$([ "$FR_NEED" = 1 ] && echo true || echo false)"
+  printf '{"name_resolution":%s,"name_resolution_auto":%s,"name_nodes":%s,"hosts_table":%s,"full_restart":%s}' "$(json_str "$NAME_USED")" \
+    "$(json_str "$(name_auto)")" "$(name_nodes_json)" "$(hosts_table_json)" "$([ "$FR_NEED" = 1 ] && echo true || echo false)"
 }
 write_check() {   # write_check <ok|fail>: check.json of this stage
   local stage=${ACTION#check_} node="" e c n m i first=1 tmp="$JOB_DIR/check.json.tmp"
