@@ -253,7 +253,7 @@ target_include_directories(cub_manager PRIVATE
 # comes along with libcubridcs; a standalone build has to ask for it.
 target_link_libraries(cub_manager PRIVATE
   ${CMS_CUBRID_LIBS} ${CMS_EXTERNAL_LIBS} ${CMS_OPENSSL_LIBS}
-  Threads::Threads ${CMAKE_DL_LIBS} rt util)
+  Threads::Threads ${CMAKE_DL_LIBS} rt)
 
 # The committed jsoncpp and libevent archives were built without -fPIC, so this has to
 # be a non-PIE executable - which is what the automake build produced as well.
