@@ -5461,10 +5461,10 @@ build_steps() {
   local h db
   S_ID=() S_TITLE=() S_NODE=() S_DB=() S_STATE=() S_DETAIL=() S_STAGE=()
   step_add S1 precheck "Check this server" "" ""
-  for h in "${EX_HOST[@]}"; do step_add S2 node_check "Check an existing node" "$h" ""; done
-  for h in "${NEW_HOST[@]}"; do step_add S2 node_check "Check a new node" "$h" ""; done
-  step_add S3 preflight "Try the backup folder" "$L" ""
-  for h in "${NEW_HOST[@]}"; do step_add S3 preflight "Try a transfer and the folders the restore writes" "$h" ""; done
+  for h in "${EX_HOST[@]}"; do step_add S2 node_check_existing "Check an existing node" "$h" ""; done
+  for h in "${NEW_HOST[@]}"; do step_add S2 node_check_new "Check a new node" "$h" ""; done
+  step_add S3 preflight_server "Try the backup folder" "$L" ""
+  for h in "${NEW_HOST[@]}"; do step_add S3 preflight_new "Try a transfer and the folders the restore writes" "$h" ""; done
   # what an earlier node of the same name left (found by the checks above): before anything changes, and before the
   # backup so that the master's row does not go to the new node with it
   if [ ${#OLDREC[@]} -gt 0 ]; then
@@ -5490,8 +5490,8 @@ build_steps() {
     for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S14 first_copylog "First copy of the replication log" "$h" "$db"; done; done
   fi
   if [ "$START_HA" = 1 ] && [ "$FULL_RESTART" = 0 ]; then
-    for h in "${NEW_SLAVES[@]}"; do step_add S15 new_ha_start "Start HA on the new slave" "$h" ""; done
-    for h in "${NEW_REPLICAS[@]}"; do step_add S15 new_ha_start "Start HA on the new replica" "$h" ""; done
+    for h in "${NEW_SLAVES[@]}"; do step_add S15 new_ha_start_slave "Start HA on the new slave" "$h" ""; done
+    for h in "${NEW_REPLICAS[@]}"; do step_add S15 new_ha_start_replica "Start HA on the new replica" "$h" ""; done
     if [ ${#NEW_SLAVES[@]} -ge 2 ]; then
       for h in "${NEW_SLAVES[@]}"; do step_add S16 peer_repl_start "Start replication between the new slaves" "$h" ""; done
     fi
@@ -5503,7 +5503,7 @@ build_steps() {
     for h in $(fr_stop_order); do step_add S18 full_stop "Full restart: stop HA, then the CUBRID service" "$h" ""; done
     step_add S18 full_start_master "Full restart: start HA on the old master" "$MASTER_HOST" ""
     step_add S18 full_master_server "Full restart: wait until the old master's databases run (with the new names)" "$MASTER_HOST" ""
-    for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S18 first_copylog "First copy of the replication log (from the restarted master)" "$h" "$db"; done; done
+    for db in "${D[@]}"; do for h in "${NEW_HOST[@]}"; do step_add S18 full_first_copylog "First copy of the replication log (from the restarted master)" "$h" "$db"; done; done
     for h in "${NEW_HOST[@]}"; do step_add S18 full_start_new "Full restart: start HA on the new node (without waiting for the master)" "$h" ""; done
     step_add S18 full_wait_master "Full restart: wait until the old master is active" "$MASTER_HOST" ""
     for h in $(existing_order); do
@@ -5676,8 +5676,8 @@ run_step() {   # run_step <index>
   for k in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$k]}" = "$h" ] && role=${NEW_ROLE[$k]}; done
   case $id in
     precheck) st_precheck ;;
-    preflight) st_preflight "$h" ;;
-    node_check)
+    preflight_server|preflight_new) st_preflight "$h" ;;
+    node_check_existing|node_check_new)
       if [[ " ${EX_HOST[*]} " == *" $h "* ]]; then st_node_check "$h" existing ""; else st_node_check "$h" new "$role"; fi ;;
     convert_stop) st_convert_stop "$no" ;;
     convert_config) st_convert_config "$no" ;;
@@ -5689,8 +5689,8 @@ run_step() {   # run_step <index>
     send_backup) st_send_backup "$no" "$h" "$db" ;;
     keep_old_db) st_keep_old "$no" "$h" "$db" ;;
     restore) st_restore "$no" "$h" "$db" ;;
-    first_copylog) st_first_copylog "$no" "$h" "$db" ;;
-    new_ha_start) st_new_ha_start "$no" "$h" ;;
+    first_copylog|full_first_copylog) st_first_copylog "$no" "$h" "$db" ;;
+    new_ha_start_slave|new_ha_start_replica) st_new_ha_start "$no" "$h" ;;
     peer_repl_start) st_peer_repl_start "$no" "$h" ;;
     existing_config) st_existing_config "$no" "$h" ;;
     existing_reload) st_existing_reload "$no" "$h" ;;
@@ -5734,7 +5734,9 @@ master_guard() {   # master_guard <index>: before S9 record, before the first S1
   [ "$1" -gt 0 ] && prev=${S_ID[$(($1 - 1))]}
   case $id in
     backup) [ -n "$MSNAP" ] && return 0 ;;
-    new_ha_start|existing_config) [ "$prev" = "$id" ] && return 0; [ -n "$MSNAP" ] || return 0 ;;
+    # the new slaves and then the new replicas are one S15: before the first of them only
+    new_ha_start_slave|new_ha_start_replica) [[ $prev == new_ha_start_* ]] && return 0; [ -n "$MSNAP" ] || return 0 ;;
+    existing_config) [ "$prev" = "$id" ] && return 0; [ -n "$MSNAP" ] || return 0 ;;
     *) return 0 ;;
   esac
   # a busy server can answer changemode with "unknown" once: read up to 5 times, 3 s apart, before deciding
@@ -5801,7 +5803,7 @@ write_changes() {   # write_changes <failed step no>
     if [ "${S_ID[$((step - 1))]:-}" = new_config ] && { [ "$kind" = master_start ] || [ "$kind" = server_start ]; }; then
       local j started=0
       for j in "${!S_ID[@]}"; do
-        if [ "${S_ID[$j]}" = new_ha_start ] && [ "${S_NODE[$j]}" = "$h" ] && [ "${S_STATE[$j]}" != pending ]; then started=1; eff=$((j + 1)); fi
+        if [[ ${S_ID[$j]} == new_ha_start_* ]] && [ "${S_NODE[$j]}" = "$h" ] && [ "${S_STATE[$j]}" != pending ]; then started=1; eff=$((j + 1)); fi
       done
       [ $started = 1 ] || continue
     fi
@@ -6931,7 +6933,7 @@ jd_check_fail() {
 # the first change (T-0022)
 jd_after_checks() {
   local k lc=-1
-  for k in "${!S_ID[@]}"; do case ${S_ID[$k]} in precheck|node_check|preflight) lc=$k ;; esac; done
+  for k in "${!S_ID[@]}"; do case ${S_ID[$k]} in precheck|node_check_*|preflight_*) lc=$k ;; esac; done
   [ "$lc" -ge 0 ] && { [ "$JD_LOST" = 1 ] || jd_full; } || return 0
   FAIL_CODE=job_dir_no_room
   FAIL_MSG="the job's folder cannot be written (the disk of $JOB_DIR is full or read-only), so the job cannot go on after the checks (nothing was changed)"
@@ -7048,7 +7050,7 @@ ck_step() {
   FAIL_CODE="" FAIL_MSG=""
   if ! jd_check_fail "${S_ID[$i]}${node:+ $node}" && "$@"; then
     step_set "$i" done
-    [ "${S_ID[$i]}" = node_check ] && nc_set "$node" ok ""
+    [[ ${S_ID[$i]} == node_check_* ]] && nc_set "$node" ok ""
     return 0
   fi
   [ "$FAIL_CODE" = job_dir_no_room ] || jd_check_fail "${S_ID[$i]}${node:+ $node}"
@@ -7062,13 +7064,14 @@ ck_role_of() { local i; for i in "${!NEW_HOST[@]}"; do [ "${NEW_HOST[$i]}" = "$1
 if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = check_options ]; then
   S_ID=(precheck) S_TITLE=("Check this server") S_NODE=("") S_DB=("") S_STATE=(running) S_DETAIL=("") S_STAGE=(S1)
   case $ACTION in
-    check_server) S_ID+=(preflight); S_TITLE+=("Try the backup folder"); S_NODE+=("$L"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3) ;;
+    check_server) S_ID+=(preflight_server); S_TITLE+=("Try the backup folder"); S_NODE+=("$L"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3) ;;
     check_node)
       ckh=${NEW_HOST[0]:-${EX_HOST[0]:-}}
-      S_ID+=(node_check); S_TITLE+=("$([ ${#NEW_HOST[@]} -gt 0 ] && echo "Check a new node" || echo "Check an existing node")"); S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2)
-      if [ ${#NEW_HOST[@]} -gt 0 ]; then S_ID+=(preflight); S_TITLE+=("Try a transfer and the folders the restore writes"); S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3); fi ;;
+      if [ ${#NEW_HOST[@]} -gt 0 ]; then S_ID+=(node_check_new); S_TITLE+=("Check a new node"); else S_ID+=(node_check_existing); S_TITLE+=("Check an existing node"); fi; S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2)
+      if [ ${#NEW_HOST[@]} -gt 0 ]; then S_ID+=(preflight_new); S_TITLE+=("Try a transfer and the folders the restore writes"); S_NODE+=("$ckh"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S3); fi ;;
     check_options)
-      for h in "${EX_HOST[@]}" "${NEW_HOST[@]}"; do S_ID+=(node_check); S_TITLE+=("Check a node"); S_NODE+=("$h"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2); done ;;
+      for h in "${EX_HOST[@]}"; do S_ID+=(node_check_existing); S_TITLE+=("Check an existing node"); S_NODE+=("$h"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2); done
+      for h in "${NEW_HOST[@]}"; do S_ID+=(node_check_new); S_TITLE+=("Check a new node"); S_NODE+=("$h"); S_DB+=(""); S_STATE+=(pending); S_DETAIL+=(""); S_STAGE+=(S2); done ;;
   esac
   steps_write
   if ! st_precheck; then
@@ -7091,11 +7094,11 @@ if [ "$ACTION" = check_server ] || [ "$ACTION" = check_node ] || [ "$ACTION" = c
     fi
     h=${S_NODE[$i]}
     case ${S_ID[$i]} in
-      preflight)
+      preflight_server|preflight_new)
         # account or paths differ (S2): the folders are not tried, the refusal below says what differs
         [ ${#ENV_MISMATCH[@]} -gt 0 ] && break
         ck_step "$i" st_preflight "$h" ;;
-      node_check)
+      node_check_existing|node_check_new)
         if [[ " ${EX_HOST[*]} " == *" $h "* ]]; then ck_step "$i" st_node_check "$h" existing ""
         else ck_step "$i" st_node_check "$h" new "$(ck_role_of "$h")"
         fi ;;
@@ -7141,19 +7144,19 @@ JOB[case]=$CASE_NO; JOB[db_names]="${D[*]}"; job_write
 # the node checks (plan: only these, nothing changes)
 ENV_FAIL_MSG=""
 for i in "${!S_ID[@]}"; do
-  case ${S_ID[$i]} in node_check|preflight) ;; *) continue ;; esac
+  case ${S_ID[$i]} in node_check_*|preflight_*) ;; *) continue ;; esac
   # row 381: a cancel between the checks (a plan too) ends the job here; nothing was changed
   if [ "$CANCEL" = 1 ]; then
     JOB[error]=cancelled JOB[message]="cancelled before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}: nothing was changed on the nodes"
     JOB[error_action]="Nothing was changed: run the plan again when needed"; finish cancelled
   fi
   # account or paths differ (S2): the preflights are not tried; the plan lists every difference, then the refusal
-  if [ "${S_ID[$i]}" = preflight ] && [ ${#ENV_MISMATCH[@]} -gt 0 ]; then break; fi
+  if [[ ${S_ID[$i]} == preflight_* ]] && [ ${#ENV_MISMATCH[@]} -gt 0 ]; then break; fi
   step_set "$i" running
   FAIL_CODE="" FAIL_MSG=""
   if ! jd_check_fail "${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}" && run_step "$i"; then
     step_set "$i" done
-    [ "${S_ID[$i]}" = node_check ] && nc_set "${S_NODE[$i]}" ok ""
+    [[ ${S_ID[$i]} == node_check_* ]] && nc_set "${S_NODE[$i]}" ok ""
   else
     [ "$FAIL_CODE" = job_dir_no_room ] || jd_check_fail "${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}}"
     [ -n "${S_NODE[$i]}" ] && nc_set "${S_NODE[$i]}" "$FAIL_CODE" "$FAIL_MSG"
@@ -7170,7 +7173,7 @@ if [ ${#ENV_MISMATCH[@]} -eq 0 ] && ! os_names_check; then
   # this server's failure goes on its own check (precheck), a node's on that node's check
   for i in "${!S_ID[@]}"; do
     if [ "$OS_NAME_NODE" = "$L" ]; then [ "${S_ID[$i]}" = precheck ] || continue
-    else [ "${S_ID[$i]}" = node_check ] && [ "${S_NODE[$i]}" = "$OS_NAME_NODE" ] || continue; fi
+    else [[ ${S_ID[$i]} == node_check_* ]] && [ "${S_NODE[$i]}" = "$OS_NAME_NODE" ] || continue; fi
     step_set "$i" failed "$FAIL_MSG"; fill_fail "$i"
   done
   [ -n "$OS_NAME_NODE" ] && [ "$OS_NAME_NODE" != "$L" ] && nc_set "$OS_NAME_NODE" "$FAIL_CODE" "$FAIL_MSG"
@@ -7194,7 +7197,7 @@ if [ "$FULL_RESTART" = 1 ] || [ ${#OLDREC[@]} -gt 0 ]; then
   ks=("${S_STATE[@]}") kd=("${S_DETAIL[@]}") ki=("${S_ID[@]}")
   build_steps
   for i in "${!ki[@]}"; do
-    case ${ki[$i]} in precheck|node_check|preflight) S_STATE[$i]=${ks[$i]}; S_DETAIL[$i]=${kd[$i]} ;; esac
+    case ${ki[$i]} in precheck|node_check_*|preflight_*) S_STATE[$i]=${ks[$i]}; S_DETAIL[$i]=${kd[$i]} ;; esac
   done
   steps_write
 fi
@@ -7263,7 +7266,7 @@ failed_at=-1
 # before the first change: a job folder that filled since the checks refuses the job (nothing was changed yet)
 [ "$ACTION" = run ] && jd_after_checks
 for i in "${!S_ID[@]}"; do
-  case ${S_ID[$i]} in precheck|node_check|preflight) continue ;; esac
+  case ${S_ID[$i]} in precheck|node_check_*|preflight_*) continue ;; esac
   # also after a step that went well: removed temporary files may have let small state writes through
   if jd_full; then state_full; FAIL_CODE=state_write_failed; FAIL_MSG="the job's state could not be written (the disk of $JOB_DIR is full or read-only): stopped before ${S_ID[$i]}${S_NODE[$i]:+ ${S_NODE[$i]}} (step $((i + 1)))"; failed_at=$i; break; fi
   # M07: a cancel that comes when only the tidying steps are left (the changes are all done) is not taken
