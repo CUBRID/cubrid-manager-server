@@ -1,0 +1,55 @@
+[
+ {
+  "task": "backupdb",
+  "token": "",
+  "dbname": "cancelsrcdb",
+  "level": "0",
+  "volname": "cancel_backup3",
+  "backupdir": "$CUBRID_DATABASES/cancelsrcdb/backup3",
+  "removelog": "n",
+  "check": "n",
+  "mt": "1",
+  "zip": "n",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_no_wait": true,
+  "test_value": {
+   "job-status": "running",
+   "cancellable": "yes"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "task": "canceltask",
+   "note": "none"
+  },
+  "test_wait_utility": "backupdb cancelsrcdb",
+  "test_sleep": 0.3
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "backupdb was cancelled. ",
+  "test_value": {
+   "job-status": "error",
+   "error": "cancelled",
+   "task": "backupdb"
+  },
+  "test_no_key": "cancellable",
+  "test_no_utility": "backupdb cancelsrcdb"
+ }
+]

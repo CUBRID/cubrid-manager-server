@@ -608,7 +608,9 @@ static const struct
   {
     "backupdb",
     "The database is not changed. Delete the incomplete backup volumes (<database>_bk<level>v<number>) in the backup "
-    "directory. Older backups of the same or a higher level in that directory may have been deleted when this backup "
+    "directory. If the database server was running, it ends the backup and deletes these volumes by itself shortly "
+    "after the cancel, so delete only what is left after that; until then a new backup can fail with 'Backup is "
+    "already running'. Older backups of the same or a higher level in that directory may have been deleted when this backup "
     "started, so check the list of backups and take a full backup if needed." CANCEL_GUIDE_RECOVERY,
     "The database and its backups are not changed."
   },

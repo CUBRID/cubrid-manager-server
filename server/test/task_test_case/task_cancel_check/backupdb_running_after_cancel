@@ -1,0 +1,13 @@
+{
+ "task": "backupdb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "level": "0",
+ "volname": "cancel_backup3",
+ "backupdir": "$CUBRID_DATABASES/cancelsrcdb/backup3",
+ "removelog": "n",
+ "check": "n",
+ "mt": "1",
+ "zip": "n",
+ "test_sleep": 5
+}

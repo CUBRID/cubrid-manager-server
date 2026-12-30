@@ -23,6 +23,14 @@ restoredb_after_cancel,success
 cancel_unsupported,success
 cancel_backupdb,success
 backupdb_after_cancel,success
+
+// backupdb of a running database: cub_server writes the volumes. It needs a
+// moment to end the backup after the cancel, so the next one waits 5 seconds.
+startdb_src,success
+cancel_backupdb_running,success
+backupdb_running_after_cancel,success
+stopdb_src,success
+
 cancel_unloaddb,success
 unloaddb_after_cancel,success
 

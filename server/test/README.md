@@ -978,6 +978,7 @@ automail은 두 빌드에 모두 있고 cm.conf의 `smtp_server`로만 보내므
 | `cancel_loaddb` | `delete_orignal_files`가 `y`여도 취소하면 입력 파일이 남음 |
 | `cancel_restoredb`, `restoredb_after_cancel` | 취소 뒤 같은 백업으로 다시 복구할 수 있음 |
 | `cancel_backupdb`, `cancel_unloaddb`, `cancel_copydb`와 각 `*_after_cancel` | 취소 뒤 같은 요청을 다시 실행하면 성공함 |
+| `cancel_backupdb_running`, `backupdb_running_after_cancel` | 실행 중인 DB의 백업 (`--CS-mode`)도 취소되고, 5초 뒤 같은 백업을 다시 실행하면 성공함. 백업 볼륨을 `cub_server`가 쓰므로 서버가 백업을 정리하기 전에 다시 실행하면 `Backup is already running`으로 실패할 수 있음 |
 | `cancel_copydb_move` | `move`가 `y`여도 원본 DB가 남음 |
 | `cancel_unsupported` | 취소를 지원하지 않는 `checkdb`는 거부되고 정상 종료함 |
 
