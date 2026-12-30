@@ -1,0 +1,17 @@
+{
+ "task": "loaddb",
+ "token": "",
+ "dbname": "cancelsrcdb",
+ "checkoption": "both",
+ "period": "none",
+ "user": "dba",
+ "estimated": "none",
+ "oiduse": "yes",
+ "nolog": "no",
+ "schema": "$CUBRID_DATABASES/test_cancel_schema",
+ "object": "$CUBRID_DATABASES/test_cancel_objects",
+ "index": "none",
+ "errorcontrolfile": "none",
+ "ignoreclassfile": "none",
+ "delete_orignal_files": "n"
+}

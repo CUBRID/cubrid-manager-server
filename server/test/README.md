@@ -112,6 +112,8 @@ server/test/
     task_session_ip_check/<case>      그 세트의 요청 JSON
     task_sendmail_check.txt           세트 5: sendmail (cm.conf smtp_server, 4.12 참고)
     task_sendmail_check/<case>        그 세트의 요청 JSON
+    task_cancel_check.txt             세트 6: 실행 중인 작업 취소 (canceltask, 4.13 참고)
+    task_cancel_check/<case>          그 세트의 요청 JSON
   unit/                               단위 테스트 (CUBRID 빌드 없이 실행, unit/README.md)
   task_test_config/                   케이스가 읽을 픽스처
     test_analyzecaslog.sql.log          analyzecaslog 용 CAS 로그
@@ -248,6 +250,7 @@ server/test/
 | `$TEST_KILL_PID` | `build_env()`가 띄운 더미 프로세스의 pid (`killprocess`용) |
 | `$TEST_TRANINDEX` | `build_env()`가 demodb에 열어 둔 트랜잭션의 인덱스 (`killtransaction`용) |
 | `$LAST_ASYNC_UUID` | 러너가 마지막으로 따라간 async 작업의 `uuid` (`gettaskstatus` 재조회용, 4.5 참고) |
+| `$CASE_ASYNC_UUID` | 같은 케이스에서 `uuid`가 있던 마지막 응답의 `uuid`. 최상위 `uuid`에만 쓴다. 다른 값은 케이스 파일을 읽을 때 치환되지만 이것은 요청을 보내기 직전에 치환되므로, 케이스 안에서 시작한 작업을 가리킬 수 있다 (4.13 참고) |
 
 `$AUTO_*`는 예약 작업(backup/exec query 등)을 “곧 실행되도록” 만들기 위한 것이다.
 `task_result_check`/`task_status_check`의 `setbackupinfo`·`setautoexecquery`는 이것을 쓰지 않고
@@ -700,6 +703,9 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `"test_build": "debug"` / `"release"` | 그 빌드의 manager에만 요청을 보낸다. 다른 빌드면 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. 두 빌드에 모두 있지만 동작이 다른 task용이다 (debug 빌드에만 있는 task는 `test_debug_only`) |
 | `"test_needs_ipv6": true` | 이 요청은 IPv6 loopback (`::1`)이 있어야 한다. 가짜 SMTP 서버가 `::1`에 뜨지 못한 호스트에서는 요청을 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. `task_sendmail_check` 세트에서만 쓴다 (4.12) |
 | `"test_file_mode": {"<경로>": "<8진수>", ...}` | 응답을 받은 뒤 이 호스트의 각 파일(링크면 대상)의 모드가 그 값이어야 통과. 러너가 지우고 보낸다. 예: `{"$CUBRID/tmp/a.sh": "0755"}`. 거부된 쓰기가 파일을 그대로 두었는지, 새 파일의 모드를 확인할 때 쓴다. 모드 대신 `"none"`이면 그 경로가 없어야 통과(만들어지면 안 되는 파일). 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 빈 객체나 8진수도 `"none"`도 아닌 값은 오류로 실행을 멈춘다 |
+| `"test_no_wait": true` | 응답이 `"job-status":"running"`이어도 작업을 따라가지 않고 그 응답으로 판정한다. 러너가 지우고 보낸다. 실행 중인 작업에 요청을 보내는 케이스에 쓴다. 작업이 끝나기를 기다리려면 뒤에 이 key 없는 `gettaskstatus`를 둔다 (4.13) |
+| `"test_wait_utility": "<유틸리티> <db>"` | 보내기 전에 (`test_sleep`보다 먼저) 이 호스트에서 그 cubrid 유틸리티가 실행될 때까지 최대 120초 (`UTILITY_WAIT_SEC`) 기다린다. 그때까지 실행되지 않으면 요청을 보내지 않고 실패로 기록한다. 러너가 지우고 보낸다. 예: `"unloaddb cancelsrcdb"`. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다 (4.13) |
+| `"test_no_utility": "<유틸리티> <db>"` | 응답을 받은 뒤 이 호스트에 그 cubrid 유틸리티가 없어야 통과. 러너가 지우고 보낸다. 취소한 작업이 프로세스를 남기지 않았는지 확인한다. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다 (4.13) |
 | `"test_confdata_file": "<경로>"` | 이 호스트의 파일을 읽어 각 줄을 `confdata`로 보낸다. 파일 전체를 다시 쓰는 `broker_setparam`에 쓴다. 응답을 받은 뒤 파일의 줄이 그대로여야 통과하고, 달라졌으면 원래 내용으로 되돌리고 실패로 기록한다. 비교와 복원은 바이트 단위로 한다. 파일이 UTF-8이 아니면 JSON으로 그대로 보낼 수 없으므로, 요청을 보내지 않고 `skipped`로 기록한다 (실패 아님). 러너가 지우고 보낸다. 러너가 CMS 호스트에서 돌 때만 쓸 수 있다. 이 key가 있는 케이스는 `--dump`로 실행할 수 없다 (요청을 보내기 전에 거부). 예: `"$CUBRID/conf/cubrid_broker.conf"` |
 | `"test_no_key": "<a.b.c>"` | 응답 JSON에 이 key 경로가 없어야 통과. 러너가 지우고 보낸다. `.`으로 key를 잇고, 경로 중간의 배열은 모든 원소를 찾는다(예: `userlist.user.@passwd`). 값이 무엇이든 key가 있으면 실패하므로 암호문 형태의 유출도 잡는다 |
 | `"test_value": {"<a.b.c>": <값>, ...}` | 응답 JSON의 각 key 경로 값이 `<값>`과 같아야 통과. 러너가 지우고 보낸다. 경로는 `test_no_key`와 같고, 경로 중간의 배열은 원소 하나라도 같으면 통과. JSON 타입까지 비교한다(`2`와 `"2"`, `true`와 `1`은 다르다). 기대값이 배열·객체이면 원소와 key까지 같은 방식으로 비교한다. 빈 객체(`{}`)는 아무것도 비교하지 않으므로 오류로 실행을 멈춘다. 예: `{"closed_sessions": 2}` |
@@ -952,6 +958,54 @@ automail은 두 빌드에 모두 있고 cm.conf의 `smtp_server`로만 보내므
 실패 네 경우 (`rejected`, `timeout`, `refused`, `unresolved`)는 `status`와 `note`가 모두 같은지를
 `test_value`로 본다. 포트를 생략했을 때의 25는 root 권한이 필요해 이 세트로 확인하지 않고, 단위
 테스트 (`unit/test_smtp_client.cpp`)가 확인한다. 목록의 마지막 줄이 세트가 바꾼 cm.conf를 되돌린다.
+
+### 4.13 작업 취소 세트 (`task_cancel_check`)
+
+`"async":"yes"`로 시작한 작업을 실행 중에 `canceltask`로 취소하고, `gettaskstatus`의 결과와 취소 뒤의
+상태를 확인한다 (CBRD-29220). 유틸리티가 도는 동안 취소해야 하므로 2 GB 볼륨의 DB와 100만 행의 테이블을
+만든다. `$CUBRID_DATABASES`에 약 7 GB의 빈 공간이 필요하고, 러너와 manager가 같은 호스트 (Linux) 에
+있어야 한다. 그래서 **이름을 지정했을 때만 실행한다** (`run_tests.sh`의 `NAMED_ONLY_SETS`).
+
+```sh
+./run_tests.sh task_cancel_check.txt
+```
+
+| 케이스 | 확인하는 것 |
+| --- | --- |
+| `cancel_createdb` | 실행 중 `cancellable`이 `yes`. 취소하면 `error`가 `cancelled`인 실패로 끝나고 프로세스가 남지 않음. 다시 취소하면 거부. 새 DB가 cmdb.pass에 등록되지 않음 |
+| `createdb_after_cancel` | 취소 직후 같은 이름의 DB를 다른 폴더에 생성할 수 있음 |
+| `cancel_owner` | 다른 사용자의 취소와 `gettaskstatus` 조회는 `invalid uuid`. 시작한 사용자와 admin은 취소하고 결과를 조회할 수 있음. 시작 직후 취소이므로 유틸리티가 시작되기 전이거나 후이고, 둘 다 통과 |
+| `cancel_loaddb` | `delete_orignal_files`가 `y`여도 취소하면 입력 파일이 남음 |
+| `cancel_restoredb`, `restoredb_after_cancel` | 취소 뒤 같은 백업으로 다시 복구할 수 있음 |
+| `cancel_backupdb`, `cancel_unloaddb`, `cancel_copydb`와 각 `*_after_cancel` | 취소 뒤 같은 요청을 다시 실행하면 성공함 |
+| `cancel_backupdb_running`, `backupdb_running_after_cancel` | 실행 중인 DB의 백업 (`--CS-mode`)도 취소되고, 5초 뒤 같은 백업을 다시 실행하면 성공함. 백업 볼륨을 `cub_server`가 쓰므로 서버가 백업을 정리하기 전에 다시 실행하면 `Backup is already running`으로 실패할 수 있음 |
+| `cancel_copydb_move` | `move`가 `y`여도 원본 DB가 남음 |
+| `cancel_unsupported` | 취소를 지원하지 않는 `checkdb`는 거부되고 정상 종료함 |
+
+`*_src`, `deletedb_*`는 준비와 정리다. 목록의 순서가 곧 시나리오이므로 케이스를 따로 떼어 실행할 수 없다.
+작업이 없는 `uuid`의 거부 (`canceltask_*`) 는 기존 두 세트에서 확인한다.
+
+케이스의 흐름은 다음과 같다.
+
+```
+backupdb (async, test_no_wait)              작업을 시작하고 즉시 응답으로 판정
+gettaskstatus (test_no_wait)                실행 중인 상태 확인
+canceltask (test_wait_utility, test_sleep)  유틸리티가 뜬 뒤 취소
+gettaskstatus                               끝날 때까지 폴링하고 최종 응답으로 판정
+```
+
+- 취소 요청이 `the job is already finished`로 실패하면 디스크가 빨라 유틸리티가 먼저 끝난 것이다.
+  `createdb_src`의 `numpage`나 `test_tasks.py`의 `CANCEL_INPUT_ROWS`를 늘린다.
+- `unloaddb`는 유틸리티보다 먼저 `csql`로 비밀번호를 확인한다. 정지된 DB는 `csql`이 standalone 모드로 직접
+  열기 때문에 느린 디스크에서는 이 단계만 10초 넘게 걸릴 수 있다. 그래서 `cancel_unloaddb`는 `test_sleep`만으로
+  취소 시점을 맞추지 않고 `test_wait_utility`로 유틸리티가 뜨기를 기다린다.
+- 취소 뒤의 케이스가 `Database(...) is running in standalone mode`로 실패하면 끝난 유틸리티의 프로세스가
+  zombie로 남은 것이다. CMS는 잠금 파일의 pid가 있으면 DB가 사용 중이라고 본다. pid 1이 zombie를 거두지
+  않는 컨테이너에서 일어나므로 `docker run --init`으로 띄운다.
+- SIGKILL까지 가는 취소와 `cancel_failed`는 이 세트로 만들 수 없다. 앞의 것은 단위 테스트
+  `unit/test_cancel_child`가 확인한다.
+
+---
 
 ## 5. API를 추가하거나 변경할 때
 

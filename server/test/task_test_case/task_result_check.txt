@@ -50,6 +50,13 @@ startdb_fail,failure
 
 checkdb
 checkdb_nullname,failure
+
+// canceltask with no such job (cancel of real jobs: task_cancel_check)
+canceltask_nouuid,failure
+canceltask_emptyuuid,failure
+canceltask_negativeuuid,failure
+canceltask_textuuid,failure
+canceltask_notfound,failure
 getdbsize
 gettransactioninfo
 killtransaction

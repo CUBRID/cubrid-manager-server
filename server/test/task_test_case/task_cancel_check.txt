@@ -1,0 +1,43 @@
+// Cancel of running jobs (CBRD-29220): canceltask, and gettaskstatus of the
+// cancelled job. See README.md 4.13. The cases depend on each other: run the
+// whole list. It needs about 7 GB in $CUBRID_DATABASES.
+//
+// a new database
+cancel_createdb,success
+createdb_after_cancel,success
+// only the user who started the job and an administrator can cancel it
+// and get its status
+cancel_owner,success
+
+// the source database of the cases below: 2 GB, a million rows, and a backup
+createdb_src,success
+loaddb_src,success
+backupdb_src,success
+
+// loaddb leaves a part of the rows; restoredb of the backup removes them. The
+// cancelled restoredb must be done again before the database is used.
+cancel_loaddb,success
+cancel_restoredb,success
+restoredb_after_cancel,success
+
+cancel_unsupported,success
+cancel_backupdb,success
+backupdb_after_cancel,success
+
+// backupdb of a running database: cub_server writes the volumes. It needs a
+// moment to end the backup after the cancel, so the next one waits 5 seconds.
+startdb_src,success
+cancel_backupdb_running,success
+backupdb_running_after_cancel,success
+stopdb_src,success
+
+cancel_unloaddb,success
+unloaddb_after_cancel,success
+
+// copydb: the source database is kept, with "move" too
+cancel_copydb,success
+cancel_copydb_move,success
+copydb_after_cancel,success
+
+deletedb_dest,success
+deletedb_src,success

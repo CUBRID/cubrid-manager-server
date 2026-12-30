@@ -152,7 +152,8 @@ bind_socket (int port)
   memset (&addr, 0, sizeof (addr));
   addr.sin_family = AF_INET;
   addr.sin_port = htons (port);
-  r = bind (nfd, (struct sockaddr *) &addr, sizeof (addr));
+  /* ::bind, because Visual Studio takes std::bind of <functional> without it */
+  r = ::bind (nfd, (struct sockaddr *) &addr, sizeof (addr));
   if (r < 0)
     {
       close (nfd);

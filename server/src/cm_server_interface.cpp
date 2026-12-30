@@ -43,6 +43,8 @@
 #include "cm_log.h"
 #include "cm_mon_stat.h"
 #include "cm_job_task.h"
+#include "cm_cancel_child.h"
+#include "cm_user.h"
 
 using namespace std;
 
@@ -571,6 +573,88 @@ static const char *async_capable_tasks[] =
   NULL
 };
 
+/*
+ * task names that may be cancelled while their utility runs. Each of them is
+ * also in async_capable_tasks [] and runs its utility with
+ * run_cancellable_task () (cm_job_task.cpp).
+ */
+static const char *cancellable_tasks[] =
+{
+  "backupdb",
+  "copydb",
+  "createdb",
+  "loaddb",
+  "restoredb",
+  "unloaddb",
+  NULL
+};
+
+/* for the tasks whose utility opens the database without its server */
+#define CANCEL_GUIDE_RECOVERY \
+  " If the database server was not running, the next start of the database recovers it first and may take longer " \
+  "than usual."
+
+/*
+ * what is left when a task in cancellable_tasks [] is cancelled, and what the
+ * user has to do about it. CMS itself does not delete or repair anything.
+ */
+static const struct
+{
+  const char *task_name;
+  const char *after_start;      /* the utility was ended while it ran */
+  const char *before_start;     /* the utility was not started */
+} cancel_guides[] =
+{
+  {
+    "backupdb",
+    "The database is not changed. Delete the incomplete backup volumes (<database>_bk<level>v<number>) in the backup "
+    "directory. If the database server was running, it ends the backup and deletes these volumes by itself shortly "
+    "after the cancel, so delete only what is left after that; until then a new backup can fail with 'Backup is "
+    "already running'. Older backups of the same or a higher level in that directory may have been deleted when this backup "
+    "started, so check the list of backups and take a full backup if needed." CANCEL_GUIDE_RECOVERY,
+    "The database and its backups are not changed."
+  },
+  {
+    "copydb",
+    "The source database is kept, even if 'move' was requested. Delete the files that this job created in the paths of "
+    "the new database, such as the volumes, _vinf, _lgat and _lginf; the new database may not be in databases.txt, and "
+    "then deletedb cannot delete them. If 'overwrite' was requested, the database to overwrite may be already deleted."
+    CANCEL_GUIDE_RECOVERY,
+    "No database is changed. Empty folders for the new database may have been created."
+  },
+  {
+    "createdb",
+    "The new database is not registered in cmdb.pass. If this job added it to databases.txt, delete it with "
+    "'cubrid deletedb' and then check the folders for remaining files. If it is not in databases.txt, delete the files "
+    "that this job created in the volume, log, additional volume and lob folders. Also delete the cubrid.conf that this "
+    "job created in the volume folder.",
+    "No database is created. The folders for the new database and a cubrid.conf in the volume folder may have been "
+    "created."
+  },
+  {
+    "loaddb",
+    "The rows committed before the cancel stay in the database, and the rows after the last commit are rolled back at "
+    "the next start of the database. Before loading again, delete the loaded rows or restore a backup taken before the "
+    "load. The input files are kept, even if their deletion was requested." CANCEL_GUIDE_RECOVERY,
+    "The database is not changed. The input files are kept, even if their deletion was requested."
+  },
+  {
+    "restoredb",
+    "The volumes are only partly restored, so do not start or use the database. Restore it again from the beginning "
+    "with the same backup, and check the log folder for remaining *_tmp files. If 'recoverypath' was given, the path of "
+    "the database in databases.txt is already changed to it.",
+    "The volumes are not changed. If 'recoverypath' was given, the path of the database in databases.txt may be already "
+    "changed to it."
+  },
+  {
+    "unloaddb",
+    "The database is not changed. Delete the incomplete output files (<prefix>_schema, <prefix>_objects, "
+    "<prefix>_indexes, <prefix>_trigger and others) and the hash file in the target directory." CANCEL_GUIDE_RECOVERY,
+    "The database is not changed."
+  },
+  {NULL, NULL, NULL}
+};
+
 class async_request
 {
   public:
@@ -585,6 +669,9 @@ class async_request
     bool holds_async_slot;
     bool holds_timeout_fallback_slot;
     bool is_long_async_job;
+    bool is_cancellable;                /* started with "async":"yes" and in cancellable_tasks [] */
+    cancel_child_control cancel_control;        /* used only if is_cancellable */
+    bool is_cancel_failure_logged;
 #ifndef WINDOWS
     pthread_mutex_t *mutex;
     pthread_cond_t *cond;
@@ -603,6 +690,52 @@ is_async_capable_task (const string &task_name)
     }
 
   return false;
+}
+
+/*
+ * is_cancellable_task () - true if task_name is in cancellable_tasks []
+ */
+static bool
+is_cancellable_task (const string &task_name)
+{
+  for (int i = 0; cancellable_tasks[i] != NULL; i++)
+    {
+      if (task_name == cancellable_tasks[i])
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * set_cancelled_response () - make response say that the job was cancelled:
+ *   "error" is "cancelled", and "note" tells what is left.
+ *
+ *   response(in/out): the response of the task
+ *   task_name(in): a task in cancellable_tasks []
+ *   is_started(in): true if its utility was started
+ */
+static void
+set_cancelled_response (Json::Value &response, const string &task_name, bool is_started)
+{
+  string note = task_name + (is_started ? " was cancelled." : " was cancelled before it started.");
+
+  for (int i = 0; cancel_guides[i].task_name != NULL; i++)
+    {
+      if (task_name == cancel_guides[i].task_name)
+	{
+	  note += " ";
+	  note += is_started ? cancel_guides[i].after_start : cancel_guides[i].before_start;
+	  break;
+	}
+    }
+
+  response["task"] = task_name;
+  response["status"] = STATUS_FAILURE;
+  response["error"] = "cancelled";
+  response["note"] = note;
 }
 
 /*
@@ -710,6 +843,106 @@ join_dbnames (const vector <string> &dbnames)
     }
 
   return joined;
+}
+
+/* whether a job that has not finished can be cancelled now */
+typedef enum
+{
+  CANCELLABLE_YES = 0,
+  CANCELLABLE_NO_NOT_ASYNC,             /* a synchronous request that ran past http_timeout */
+  CANCELLABLE_NO_TASK,                  /* not in cancellable_tasks [] */
+  CANCELLABLE_NO_REQUESTED,             /* a cancel was already accepted */
+  CANCELLABLE_NO_FINISHING              /* the utility ended, and the task does what follows it */
+} CANCELLABLE_STATE;
+
+/*
+ * get_cancellable_state () - whether job can be cancelled now. gettaskstatus
+ *   and canceltask both use this, so that they never disagree.
+ *
+ *   job(in): a job that has not finished. caller must hold cm_mutex.
+ */
+static CANCELLABLE_STATE
+get_cancellable_state (const async_request &job)
+{
+  if (!job.is_cancellable)
+    {
+      return job.holds_async_slot ? CANCELLABLE_NO_TASK : CANCELLABLE_NO_NOT_ASYNC;
+    }
+
+  CANCEL_CHILD_STATUS cancel_status = job.cancel_control.get_status ();
+
+  if (cancel_status.cancel_requested)
+    {
+      return CANCELLABLE_NO_REQUESTED;
+    }
+  return (cancel_status.phase == CANCEL_PHASE_FINISHING) ? CANCELLABLE_NO_FINISHING : CANCELLABLE_YES;
+}
+
+/*
+ * get_not_cancellable_reason () - why a job cannot be cancelled, for the user
+ *
+ *   state(in): other than CANCELLABLE_YES
+ */
+static const char *
+get_not_cancellable_reason (CANCELLABLE_STATE state)
+{
+  switch (state)
+    {
+    case CANCELLABLE_NO_NOT_ASYNC:
+      return "only a job started with \"async\":\"yes\" can be cancelled";
+    case CANCELLABLE_NO_TASK:
+      return "this task does not support cancel";
+    case CANCELLABLE_NO_REQUESTED:
+      return "a cancel of this job was already requested";
+    case CANCELLABLE_NO_FINISHING:
+      return "the utility of this task has ended, and the work that follows it cannot be cancelled";
+    default:
+      return "none";
+    }
+}
+
+/*
+ * describe_job () - "job <uuid> (task '<task>', db '<dbname>')", for the log
+ */
+static string
+describe_job (const async_request &job)
+{
+  char uuid[32];
+
+  snprintf (uuid, sizeof (uuid), "%lld", (long long) job.uuid);
+  return string ("job ") + uuid + " (task '" + job.request.get ("task", "unknown").asString () + "', db '"
+	 + join_dbnames (job.db_names) + "')";
+}
+
+/*
+ * describe_cancel_result () - how a job whose cancel was accepted ended, for
+ *   the log
+ */
+static const char *
+describe_cancel_result (CANCEL_CHILD_RESULT run_result, CANCEL_SIGNAL sent_signal)
+{
+  if (run_result == CANCEL_CHILD_WAIT_FAILED)
+    {
+      return "failed: the end of the utility cannot be known, and it may still be running";
+    }
+  if (run_result != CANCEL_CHILD_CANCELLED)
+    {
+      return "cancelled before the utility started";
+    }
+
+  switch (sent_signal)
+    {
+    case CANCEL_SIGNAL_TERM:
+      return "cancelled, SIGTERM was sent";
+    case CANCEL_SIGNAL_KILL:
+#if defined (WINDOWS)
+      return "cancelled, the processes were terminated";
+#else
+      return "cancelled, SIGTERM and then SIGKILL were sent";
+#endif
+    default:
+      return "cancelled";
+    }
 }
 
 /*
@@ -1135,13 +1368,24 @@ reap_stale_async_jobs (void)
 
 	  LOG_ERROR ("reap_stale_async_jobs : job %lld (task '%s', db '%s') has been "
 		     "running for %d sec, past async_long_job_sec (%d sec); "
-		     "its worker thread cannot be safely cancelled, so it is being "
-		     "left in request_map until it actually finishes.",
+		     "it is being left in request_map until it actually finishes.",
 		     (long long) cur->uuid, task_name.c_str (), join_dbnames (cur->db_names).c_str (),
 		     (int) (now - cur->created_at), sco.iAsyncLongJobSec);
 
 	  /* log this only once per job, not on every reap_stale_async_jobs () call */
 	  cur->is_long_async_job = true;
+	}
+
+      if (cur->status == 0 && cur->is_cancellable && !cur->is_cancel_failure_logged)
+	{
+	  int remaining_pid = cur->cancel_control.get_status ().remaining_pid;
+
+	  if (remaining_pid != 0)
+	    {
+	      LOG_ERROR ("%s : cancel failed, process %d is still running after it was killed; waiting for its end.",
+			 describe_job (*cur).c_str (), remaining_pid);
+	      cur->is_cancel_failure_logged = true;
+	    }
 	}
 
       ++itor;
@@ -1162,9 +1406,15 @@ cm_async_request_handler (void *lpArg)
   async_request *async_param = (async_request *) lpArg;
   Json::Value &request = async_param->request;
   Json::Value &response = async_param->response;
+  /* what it stays as if the task ends before it runs its utility */
+  CANCEL_CHILD_RESULT run_result = CANCEL_CHILD_NOT_STARTED;
 
   cli_request = nv_create (5, NULL, "\n", ":", "\n");
   cli_response = nv_create (5, NULL, "\n", ":", "\n");
+  if (async_param->is_cancellable)
+    {
+      set_thread_cancel_control (&async_param->cancel_control, &run_result);
+    }
   try
     {
       json_to_nv (request, NULL, cli_request);
@@ -1183,6 +1433,32 @@ cm_async_request_handler (void *lpArg)
 		 "while processing an async task.");
       response["status"] = STATUS_FAILURE;
       response["note"] = "internal server error";
+    }
+  if (async_param->is_cancellable)
+    {
+      set_thread_cancel_control (NULL, NULL);
+      /*
+       * An accepted cancel decides the response, whatever the task made of
+       * the end of its utility. The exception is CANCEL_CHILD_WAIT_FAILED:
+       * the utility may still be running, so the failure is kept. A cancel
+       * dropped because the utility had ended by itself is not one of them:
+       * the response is that of the task.
+       */
+      if (!async_param->cancel_control.begin_finishing ())
+	{
+	  if (run_result != CANCEL_CHILD_WAIT_FAILED)
+	    {
+	      set_cancelled_response (response, request.get ("task", "").asString (),
+				      run_result == CANCEL_CHILD_CANCELLED);
+	    }
+	  LOG_ERROR ("%s : %s.", describe_job (*async_param).c_str (),
+		     describe_cancel_result (run_result, async_param->cancel_control.get_status ().sent_signal));
+	}
+      else if (async_param->cancel_control.get_status ().cancel_dropped)
+	{
+	  LOG_ERROR ("%s : not cancelled, the utility had already ended by itself.",
+		     describe_job (*async_param).c_str ());
+	}
     }
 
   nv_destroy (cli_request);
@@ -1352,6 +1628,8 @@ cm_execute_request_async (Json::Value &request, Json::Value &response,
   pstmt->holds_async_slot = no_wait;
   pstmt->holds_timeout_fallback_slot = false;
   pstmt->is_long_async_job = false;
+  pstmt->is_cancellable = no_wait && is_cancellable_task (task_name);
+  pstmt->is_cancel_failure_logged = false;
   {
     cm_lock_guard lg;
     pstmt->uuid = next_async_uuid ();
@@ -1489,6 +1767,8 @@ cm_execute_request_async (Json::Value &request, Json::Value &response,
   pstmt->holds_async_slot = no_wait;
   pstmt->holds_timeout_fallback_slot = false;
   pstmt->is_long_async_job = false;
+  pstmt->is_cancellable = no_wait && is_cancellable_task (task_name);
+  pstmt->is_cancel_failure_logged = false;
 
   {
     cm_lock_guard lg;
@@ -1646,54 +1926,84 @@ parse_uuid (const Json::Value &v, INT64 &out)
 }
 
 /*
+ * set_running_response () - the gettaskstatus answer for a job that has not
+ *   finished: whether it can be cancelled now, and if a cancel could not end
+ *   it, "error" "cancel_failed" and the process that remains.
+ *
+ *   job(in): the job. caller must hold cm_mutex.
+ */
+static void
+set_running_response (Json::Value &response, const async_request &job)
+{
+  CANCELLABLE_STATE state = get_cancellable_state (job);
+  int remaining_pid = job.is_cancellable ? job.cancel_control.get_status ().remaining_pid : 0;
+
+  put_uuid (response, job.uuid);
+  response["job-status"] = "running";
+  response["cancellable"] = (state == CANCELLABLE_YES) ? "yes" : "no";
+  if (state != CANCELLABLE_YES)
+    {
+      response["cancellable-reason"] = get_not_cancellable_reason (state);
+    }
+
+  if (remaining_pid == 0)
+    {
+      build_server_header (response, ERR_NO_ERROR, "none");
+      return;
+    }
+
+  /* the job goes on until the process ends; its database stays busy until then */
+  response["error"] = "cancel_failed";
+  response["remaining-pid"] = remaining_pid;
+  build_server_header (response, ERR_WITH_MSG,
+		       "The job was cancelled, but a process of its utility is still running after it was killed. "
+		       "The job ends when the process ends.");
+}
+
+/*
  * cub_check_async_status () - handle a "gettaskstatus"
  *   poll for a job previously started with "async":"yes" (or one that
  *   fell back to async because it ran past sco.iHttpTimeout).
  *
- *   return: true if the request was a gettaskstatus; `response` is then the
- *           final answer to it, whether the lookup succeeded or not.
- *           false for any other task, which the caller goes on to run.
+ *   `response` is the final answer, whether the lookup succeeded or not.
+ *   caller must hold cm_mutex.
+ *
+ *   The user who started the job and an administrator get its status. Anyone
+ *   else gets "invalid uuid".
+ *
+ *   is_admin(in): as for cub_cancel_async_job ()
  */
-static bool
-cub_check_async_status (Json::Value &request, Json::Value &response)
+static void
+cub_check_async_status (const Json::Value &request, Json::Value &response, bool is_admin)
 {
-  string task;
   INT64 uuid;
   map < INT64, async_request * > ::iterator itor;
-  task = request["task"].asString ();
-
-  if (task != "gettaskstatus")
-    {
-      return false;
-    }
 
   reap_stale_async_jobs ();
 
   if (!parse_uuid (request["uuid"], uuid))
     {
       build_server_header (response, ERR_WITH_MSG, "invalid uuid");
-      return true;
+      return;
     }
 
   itor = request_map.find (uuid);
   if (itor == request_map.end ())
     {
       build_server_header (response, ERR_WITH_MSG, "uuid not found");
-      return true;
+      return;
     }
 
-  if (request.get ("_ID", "").asString () != itor->second->requester_id)
+  if (request.get ("_ID", "").asString () != itor->second->requester_id && !is_admin)
     {
       build_server_header (response, ERR_WITH_MSG, "invalid uuid");
-      return true;
+      return;
     }
 
   if (itor->second->status == 0)
     {
-      put_uuid (response, itor->second->uuid);
-      response["job-status"] = "running";
-      build_server_header (response, ERR_NO_ERROR, "none");
-      return true;
+      set_running_response (response, *itor->second);
+      return;
     }
 
   /* NOTE: a finished job is intentionally left in request_map here,
@@ -1708,7 +2018,113 @@ cub_check_async_status (Json::Value &request, Json::Value &response)
   put_uuid (response, itor->second->uuid);
   response["job-status"] = (response["status"].isString () &&
 			    response["status"].asString () == STATUS_SUCCESS) ? "success" : "error";
-  return true;
+}
+
+/*
+ * refuse_cancel () - answer a canceltask that is refused, and log it
+ *
+ *   job(in): the job that uuid names, or NULL if there is none
+ *   reason(in): the note of the response
+ */
+static void
+refuse_cancel (const Json::Value &request, Json::Value &response, const async_request *job, const char *reason)
+{
+  string message = "cancel refused: " + string (reason);
+
+  if (job != NULL)
+    {
+      message += ", " + describe_job (*job);
+    }
+  ext_ut_error_log (request, message.c_str ());
+  build_server_header (response, ERR_WITH_MSG, reason);
+}
+
+/*
+ * is_async_job_of_other_user () - true if "uuid" of the request names a job
+ *   that another user started. caller must hold cm_mutex.
+ */
+static bool
+is_async_job_of_other_user (const Json::Value &request)
+{
+  INT64 uuid;
+  map < INT64, async_request * > ::const_iterator itor;
+
+  if (!parse_uuid (request["uuid"], uuid))
+    {
+      return false;
+    }
+  itor = request_map.find (uuid);
+  return itor != request_map.end () && request.get ("_ID", "").asString () != itor->second->requester_id;
+}
+
+/*
+ * cub_cancel_async_job () - handle a "canceltask": ask for the job "uuid" to
+ *   be cancelled. It does not wait for the job to end; gettaskstatus tells
+ *   the result. `response` is the final answer. caller must hold cm_mutex.
+ *
+ *   The job can be cancelled by the user who started it and by an
+ *   administrator. Anyone else gets "invalid uuid", as from gettaskstatus.
+ *
+ *   is_admin(in): the requester is an administrator. It is needed only for a
+ *           job of another user (is_async_job_of_other_user ()), and the
+ *           caller finds it before it takes cm_mutex: dbmt_user_has_auth ()
+ *           can wait long for the lock of cmdb.pass.
+ */
+static void
+cub_cancel_async_job (const Json::Value &request, Json::Value &response, bool is_admin)
+{
+  INT64 uuid;
+  string requester_id;
+  map < INT64, async_request * > ::iterator itor;
+  CANCELLABLE_STATE state;
+
+  response["task"] = "canceltask";
+  reap_stale_async_jobs ();
+
+  if (!parse_uuid (request["uuid"], uuid))
+    {
+      refuse_cancel (request, response, NULL, "invalid uuid");
+      return;
+    }
+
+  itor = request_map.find (uuid);
+  if (itor == request_map.end ())
+    {
+      refuse_cancel (request, response, NULL, "uuid not found");
+      return;
+    }
+
+  async_request &job = *itor->second;
+
+  requester_id = request.get ("_ID", "").asString ();
+  if (requester_id != job.requester_id && !is_admin)
+    {
+      refuse_cancel (request, response, &job, "invalid uuid");
+      return;
+    }
+
+  put_uuid (response, job.uuid);
+  if (job.status != 0)
+    {
+      refuse_cancel (request, response, &job, "the job is already finished");
+      return;
+    }
+
+  state = get_cancellable_state (job);
+  /* the utility may have ended since then: only request_cancel () decides */
+  if (state == CANCELLABLE_YES && job.cancel_control.request_cancel () != CANCEL_REQUEST_ACCEPTED)
+    {
+      state = get_cancellable_state (job);
+    }
+  if (state != CANCELLABLE_YES)
+    {
+      response["cancellable"] = "no";
+      refuse_cancel (request, response, &job, get_not_cancellable_reason (state));
+      return;
+    }
+
+  LOG_ERROR ("%s : cancel requested by '%s'.", describe_job (job).c_str (), requester_id.c_str ());
+  build_server_header (response, ERR_NO_ERROR, "none");
 }
 
 /*
@@ -1870,6 +2286,8 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 {
   bool want_async = false;
   bool dispatched = false;
+  bool is_job_request = false;
+  bool is_admin_needed = false;
   string task_name;
 
   if (!request["task"].isString ())
@@ -1903,12 +2321,13 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 	return 1;
       }
 
-    if (cub_check_async_status (request, response))
-      {
-	return 1;
-      }
-
     task_name = request["task"].asString ();
+    is_job_request = (task_name == "gettaskstatus" || task_name == "canceltask");
+
+    if (is_job_request)
+      {
+	is_admin_needed = is_async_job_of_other_user (request);
+      }
 
     /*
      * ext_get_server_status () reads request_map/db_running_async/the
@@ -1923,6 +2342,23 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 	  }
       }
   }
+
+  if (is_job_request)
+    {
+      /* reads cmdb.pass, so not with cm_mutex held: every other request would wait */
+      bool is_admin = is_admin_needed && dbmt_user_has_auth (request["_ID"].asString ().c_str (), AU_ADMIN);
+      cm_lock_guard lg;
+
+      if (task_name == "gettaskstatus")
+	{
+	  cub_check_async_status (request, response, is_admin);
+	}
+      else
+	{
+	  cub_cancel_async_job (request, response, is_admin);
+	}
+      return 1;
+    }
 
   if (!dispatched && cub_cm_extend_request (request, response))
     {

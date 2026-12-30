@@ -21,6 +21,7 @@ Permissions required to run this task: one of DBC, DBO
 | async | default "no", if "yes" run the task in asynchronous mode |
 
 * The status of a task running in asynchronous mode can be checked using the 'gettaskstatus' api
+* A task running in asynchronous mode can be cancelled with [canceltask](canceltask.md): the database is not changed, and the incomplete backup volumes are left. See [What Is Left After a Cancel](canceltask.md#what-is-left-after-a-cancel)
 * Only one of these database tasks — addvoldb, backupdb, checkdb, compactdb, copydb, createdb, deletedb, loaddb, optimizedb, renamedb, restoredb, startdb, stopdb, unloaddb — can run against the same `dbname` at a time, whether or not `async` is used; a request is rejected immediately if another one of them is already running on that database
 
 ## Request Sample

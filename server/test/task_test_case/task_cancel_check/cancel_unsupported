@@ -1,0 +1,50 @@
+[
+ {
+  "task": "checkdb",
+  "token": "",
+  "dbname": "cancelsrcdb",
+  "repairdb": "n",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_no_wait": true,
+  "test_value": {
+   "job-status": "running",
+   "cancellable": "no",
+   "cancellable-reason": "this task does not support cancel"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "this task does not support cancel",
+  "test_value": {
+   "cancellable": "no"
+  }
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "job-status": "success"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "the job is already finished"
+ }
+]

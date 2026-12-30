@@ -1,0 +1,12 @@
+{
+ "task": "copydb",
+ "token": "",
+ "srcdbname": "cancelsrcdb",
+ "destdbname": "canceldestdb",
+ "destdbpath": "$CUBRID_DATABASES/canceldestdb",
+ "exvolpath": "$CUBRID_DATABASES/canceldestdb",
+ "logpath": "$CUBRID_DATABASES/canceldestdb",
+ "overwrite": "y",
+ "move": "n",
+ "advanced": "off"
+}

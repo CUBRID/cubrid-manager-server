@@ -1,0 +1,5 @@
+{
+ "task": "stopdb",
+ "token": "",
+ "dbname": "cancelsrcdb"
+}

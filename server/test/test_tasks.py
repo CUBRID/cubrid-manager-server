@@ -49,7 +49,7 @@ HELPER_PID_FILE = "log/helper_pids"
 # Every database the task list creates. They are removed before and after a run
 TEST_DBS = ("alatestdb", "compactdbtest", "destinationdb", "anotherdb",
             "copydb", "destinationdb1", "renameadvdb", "renamedadvdb",
-            "optionaldb")
+            "optionaldb", "cancelsrcdb", "cancelnewdb", "canceldestdb")
 
 # Sets that drive an instance this host does not own. Everything the suite does
 # around the task list -- reset_leftovers(), the "cubrid service" bounce in
@@ -554,6 +554,32 @@ helper_procs = []
 #                                  exist. Only for sets that run on the CMS
 #                                  host; an empty object or a value that is
 #                                  neither octal nor "none" stops the run
+#   "test_no_wait": true           judge the immediate response of a job
+#                                  ("job-status":"running") instead of
+#                                  following the job until it ends (removed
+#                                  before sending). For requests that act on a
+#                                  running job, e.g. canceltask; the case then
+#                                  sends a gettaskstatus without this key to
+#                                  wait for the end of the job
+#   "test_wait_utility": "<utility> <db>"
+#                                  before sending (and before "test_sleep"),
+#                                  wait until that cubrid utility runs on this
+#                                  host (removed before sending), so that the
+#                                  request reaches a job whose utility has
+#                                  started. If it does not start within
+#                                  UTILITY_WAIT_SEC, the request is not sent and
+#                                  is recorded as a failure
+#   "test_no_utility": "<utility> <db>"
+#                                  after the response, that cubrid utility must
+#                                  not run on this host (removed before
+#                                  sending); checks that a cancelled job left
+#                                  no process. Like "test_wait_utility", only
+#                                  for sets that run on the CMS host
+#   "uuid": "$CASE_ASYNC_UUID"     send the uuid of the last response of the
+#                                  same case that had one. $LAST_ASYNC_UUID
+#                                  cannot be used for that: it is replaced when
+#                                  the case file is read, before its requests
+#                                  are sent
 #   "test_confdata_file": "<path>"
 #                                  send the lines of this file on this host as
 #                                  "confdata" (removed before sending), for
@@ -573,6 +599,7 @@ helper_procs = []
 #            case checks a task it must not really run (bad parameters)
 #   any      not judged (setup or cleanup that may legitimately fail)
 CASE_LOGIN_TOKEN = "$CASE_LOGIN_TOKEN"
+CASE_ASYNC_UUID = "$CASE_ASYNC_UUID"
 CASE_LOGIN_TOKEN_N = re.compile(r"^\$CASE_LOGIN_TOKEN#([1-9][0-9]*)$")
 
 
@@ -679,6 +706,46 @@ def value_mismatch(data, values):
     return None
 
 
+# How long "test_wait_utility" waits for the utility to start. It can take long:
+# unloaddb first checks the password with csql, which opens a stopped database
+# in standalone mode by itself, and on a slow disk that took more than 10
+# seconds.
+UTILITY_WAIT_SEC = 120
+
+
+def utility_pids(utility):
+    """Pids of the processes on this host that run `utility`, "<name> <db>".
+
+    "cubrid <name> ..." runs the utility in a child and clears its own
+    arguments, so the process with the database name is the one that does the
+    work. A zombie has no arguments and is not listed.
+    """
+    name, dbname = utility.split()
+    pids = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                argv = f.read().decode(errors="replace").split("\0")
+        except (IOError, OSError):
+            continue  # ended meanwhile
+        if (os.path.basename(argv[0]) in ("cubrid", "cub_admin")
+                and argv[1:2] == [name] and dbname in argv[2:]):
+            pids.append(int(pid))
+    return pids
+
+
+def wait_for_utility(utility):
+    """Whether `utility`, "<name> <db>", runs within UTILITY_WAIT_SEC."""
+    deadline = time.time() + UTILITY_WAIT_SEC
+    while not utility_pids(utility):
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
 def file_mode_mismatch(modes):
     """The first test_file_mode entry the files on this host do not satisfy."""
     for path, want in modes.items():
@@ -735,10 +802,14 @@ def restore_changed_conf(path, content):
 
 
 def judged_status(data, expected, note_text=None, no_text=None, body="",
-                  no_key=None, values=None, file_modes=None, smtp_mismatch=None):
+                  no_key=None, values=None, file_modes=None, smtp_mismatch=None,
+                  no_utility=None):
     """The value compared with `expected` for a response `data`."""
     if smtp_mismatch is not None:
         return "%s (%s)" % (data.get("status"), smtp_mismatch)
+    if no_utility and utility_pids(no_utility):
+        return "%s (%r still runs, pid %s)" % (data.get("status"), no_utility,
+                                               utility_pids(no_utility))
     if file_modes:
         mismatch = file_mode_mismatch(file_modes)
         if mismatch is not None:
@@ -1023,7 +1094,8 @@ def smtp_connection_mismatch(expected, before, mail_texts=None,
 def send_one(name, req, token, expected="success", casefile="",
              must_be_sync=False, note_text=None, no_text=None, no_key=None,
              values=None, source_ip=None, file_modes=None,
-             smtp_connections=None, smtp_mail=None, smtp_mail_no_text=None):
+             smtp_connections=None, smtp_mail=None, smtp_mail_no_text=None,
+             no_wait=False, no_utility=None):
     req["token"] = token
     task = req.get("task", name)
     started = time.time()
@@ -1050,7 +1122,7 @@ def send_one(name, req, token, expected="success", casefile="",
                    % (data.get("uuid"), data.get("job-status")),
                    expected, body, quiet=file_check)
             return data
-    elif is_running_job(data):
+    elif is_running_job(data) and not no_wait:
         timed_out = is_timeout_fallback(data)
         uuid = str(data["uuid"])
         if timed_out:
@@ -1078,7 +1150,8 @@ def send_one(name, req, token, expected="success", casefile="",
                                                           smtp_before,
                                                           smtp_mail,
                                                           smtp_mails_before,
-                                                          smtp_mail_no_text)),
+                                                          smtp_mail_no_text),
+                                 no_utility),
                    data.get("note", ""), expected, body,
                    quiet=(file_check or strict_timeout))
             flag_timeout_fallback(name, uuid, started)
@@ -1092,7 +1165,8 @@ def send_one(name, req, token, expected="success", casefile="",
                          smtp_connection_mismatch(smtp_connections,
                                                   smtp_before, smtp_mail,
                                                   smtp_mails_before,
-                                                  smtp_mail_no_text)),
+                                                  smtp_mail_no_text),
+                         no_utility),
            data.get("note", ""), expected, body, quiet=file_check)
     return data
 
@@ -1136,6 +1210,8 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
     case_tokens = []
     # a "test_debug_only" request against a release build: judged by status
     undefined_in_release = False
+    # for "$CASE_ASYNC_UUID"
+    case_async_uuid = ""
     data = {}
     requests = request if isinstance(request, list) else [request]
     for index, req in enumerate(requests):
@@ -1162,6 +1238,15 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
                   "of path to octal mode or \"none\".\033[0m" % taskfile)
             sys.exit(1)
         req_sleep = req.pop("test_sleep", None)
+        req_no_wait = req.pop("test_no_wait", False)
+        req_wait_utility = req.pop("test_wait_utility", None)
+        req_no_utility = req.pop("test_no_utility", None)
+        for utility in (req_wait_utility, req_no_utility):
+            if utility is not None and len(str(utility).split()) != 2:
+                print("\033[31m%s: \"test_wait_utility\" and "
+                      "\"test_no_utility\" must be \"<utility> <db>\"."
+                      "\033[0m" % taskfile)
+                sys.exit(1)
         req_source_ip = req.pop("test_source_ip", None)
         req_smtp = req.pop("test_smtp_connections", None)
         req_needs_ipv6 = req.pop("test_needs_ipv6", False)
@@ -1206,6 +1291,14 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
             continue
         req_token = case_login_token(req.get("token"), case_tokens, token)
         resolve_nested_tokens(req, case_tokens)
+        if req.get("uuid") == CASE_ASYNC_UUID:
+            req["uuid"] = case_async_uuid
+        if req_wait_utility and not wait_for_utility(req_wait_utility):
+            record(label, taskfile, req.get("task", name), "not sent",
+                   "%r did not start within %d s"
+                   % (req_wait_utility, UTILITY_WAIT_SEC), req_expected,
+                   quiet=file_check)
+            continue
         if req_sleep:
             time.sleep(float(req_sleep))
         if req_confdata_file is not None:
@@ -1219,7 +1312,10 @@ def do_one_job(name, taskfile, token, expected="success", record_files=True,
         data = send_one(label, req, req_token, req_expected, taskfile,
                         must_be_sync, req_note, req_no_text, req_no_key,
                         req_values, req_source_ip, req_file_modes, req_smtp,
-                        req_smtp_mail, req_smtp_mail_no_text)
+                        req_smtp_mail, req_smtp_mail_no_text, req_no_wait,
+                        req_no_utility)
+        # a string as received: never through a number, see follow_job ()
+        case_async_uuid = data.get("uuid") or case_async_uuid
         if (req_confdata_file is not None
                 and restore_changed_conf(req_confdata_file, conf_content)):
             record(label, taskfile, req.get("task", name), "conf changed",
@@ -1361,6 +1457,8 @@ def report_status_only(name, entries):
 
 # The set whose cases send mail to the fake SMTP servers of fake_smtp.py.
 SENDMAIL_SET = "task_sendmail_check"
+# The set whose cases cancel running jobs, see make_cancel_input().
+CANCEL_SET = "task_cancel_check"
 
 SLEEP_LINE = re.compile(r"^sleep[ \t]+(\d+(?:\.\d+)?)$")
 # "cm_conf <key>=<value>" sets a cm.conf entry, "cm_conf <key>" removes it;
@@ -1674,6 +1772,40 @@ def make_loaddb_input(tmpdir):
                      "--CS-mode", "-u", "dba", "-O", tmpdir,
                      "--output-prefix", "test_loaddb", "demodb"],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# Input of the loaddb cases of task_cancel_check, in $CUBRID_DATABASES: a table
+# of a million rows (about 300 MB), so that loaddb, unloaddb and backupdb of it
+# still run when the case cancels them.
+CANCEL_INPUT_ROWS = 1000000
+CANCEL_INPUT_SCHEMA = "test_cancel_schema"
+CANCEL_INPUT_OBJECTS = "test_cancel_objects"
+
+
+def make_cancel_input():
+    schema = ("CREATE TABLE [dba].[cancel_data] "
+              "([id] INTEGER, [val] STRING);\n")
+    with open(os.path.join(CUBRID_DATABASES, CANCEL_INPUT_SCHEMA), "w") as f:
+        f.write(schema)
+    val = "x" * 300
+    with open(os.path.join(CUBRID_DATABASES, CANCEL_INPUT_OBJECTS), "w") as f:
+        f.write("%id [dba].[cancel_data] 1\n"
+                "%class [dba].[cancel_data] ([id] [val])\n")
+        for i in range(CANCEL_INPUT_ROWS):
+            f.write("%d '%s'\n" % (i, val))
+    # cancel_loaddb checks with "test_file_mode" that loaddb kept the file
+    os.chmod(os.path.join(CUBRID_DATABASES, CANCEL_INPUT_OBJECTS), 0o644)
+
+
+def remove_cancel_input():
+    if not CUBRID_DATABASES:
+        # Not known yet: the paths would resolve against the current directory.
+        return
+    for name in (CANCEL_INPUT_SCHEMA, CANCEL_INPUT_OBJECTS):
+        try:
+            os.remove(os.path.join(CUBRID_DATABASES, name))
+        except OSError:
+            pass
 
 
 # checkdb_inputclassfile reads the list under $CUBRID_DATABASES, which is in
@@ -2190,6 +2322,8 @@ def build_env():
     probe({"task": "deletedbmtuser", "targetid": "yifan"})
     wait_for_mon_data()
     start_kill_targets()
+    if REPORT_BASE == CANCEL_SET:
+        make_cancel_input()
     if REPORT_BASE == SENDMAIL_SET:
         # The SMTP servers sendmail and automail are pointed at by "cm_conf smtp_server=..."
         # lines; a taken port stops the run (OSError).
@@ -2208,6 +2342,7 @@ def clean_env():
     remove_copy_dirs()
     remove_createdb_dirs()
     remove_checkdb_class_lists()
+    remove_cancel_input()
 
 
 def reset_leftovers():
@@ -2239,6 +2374,7 @@ def reset_leftovers():
     remove_script_files()
     remove_copy_dirs()
     remove_createdb_dirs()
+    remove_cancel_input()
 
 
 def xml_escape(text):

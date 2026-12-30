@@ -1,0 +1,53 @@
+[
+ {
+  "task": "copydb",
+  "token": "",
+  "srcdbname": "cancelsrcdb",
+  "destdbname": "canceldestdb",
+  "destdbpath": "$CUBRID_DATABASES/canceldestdb",
+  "exvolpath": "$CUBRID_DATABASES/canceldestdb",
+  "logpath": "$CUBRID_DATABASES/canceldestdb",
+  "overwrite": "y",
+  "move": "y",
+  "advanced": "off",
+  "async": "yes",
+  "test_no_wait": true,
+  "test_expect": "success",
+  "test_value": {
+   "job-status": "running"
+  }
+ },
+ {
+  "task": "canceltask",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_value": {
+   "task": "canceltask",
+   "note": "none"
+  },
+  "test_wait_utility": "copydb cancelsrcdb",
+  "test_sleep": 0.3
+ },
+ {
+  "task": "gettaskstatus",
+  "token": "",
+  "uuid": "$CASE_ASYNC_UUID",
+  "test_expect": "failure",
+  "test_note": "copydb was cancelled. ",
+  "test_value": {
+   "job-status": "error",
+   "error": "cancelled",
+   "task": "copydb"
+  },
+  "test_no_key": "cancellable",
+  "test_no_utility": "copydb cancelsrcdb",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/cancelsrcdb/cancelsrcdb": "0600"
+  }
+ },
+ {
+  "task": "dbspaceinfo",
+  "token": "",
+  "dbname": "cancelsrcdb"
+ }
+]
