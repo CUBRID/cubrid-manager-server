@@ -974,7 +974,7 @@ automail은 두 빌드에 모두 있고 cm.conf의 `smtp_server`로만 보내므
 | --- | --- |
 | `cancel_createdb` | 실행 중 `cancellable`이 `yes`. 취소하면 `error`가 `cancelled`인 실패로 끝나고 프로세스가 남지 않음. 다시 취소하면 거부. 새 DB가 cmdb.pass에 등록되지 않음 |
 | `createdb_after_cancel` | 취소 직후 같은 이름의 DB를 다른 폴더에 생성할 수 있음 |
-| `cancel_owner` | 다른 사용자의 취소는 `invalid uuid`. 시작한 사용자와 admin은 취소할 수 있음. 시작 직후 취소이므로 유틸리티가 시작되기 전이거나 후이고, 둘 다 통과 |
+| `cancel_owner` | 다른 사용자의 취소와 `gettaskstatus` 조회는 `invalid uuid`. 시작한 사용자와 admin은 취소하고 결과를 조회할 수 있음. 시작 직후 취소이므로 유틸리티가 시작되기 전이거나 후이고, 둘 다 통과 |
 | `cancel_loaddb` | `delete_orignal_files`가 `y`여도 취소하면 입력 파일이 남음 |
 | `cancel_restoredb`, `restoredb_after_cancel` | 취소 뒤 같은 백업으로 다시 복구할 수 있음 |
 | `cancel_backupdb`, `cancel_unloaddb`, `cancel_copydb`와 각 `*_after_cancel` | 취소 뒤 같은 요청을 다시 실행하면 성공함 |

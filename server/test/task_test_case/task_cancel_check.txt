@@ -6,6 +6,7 @@
 cancel_createdb,success
 createdb_after_cancel,success
 // only the user who started the job and an administrator can cancel it
+// and get its status
 cancel_owner,success
 
 // the source database of the cases below: 2 GB, a million rows, and a backup

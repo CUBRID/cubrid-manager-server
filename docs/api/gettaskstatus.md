@@ -2,7 +2,7 @@
 
 Check the status of a task asynchronously running
 
-Permissions required to run this task: none (only the user who started the job gets its result)
+Permissions required to run this task: none (only the user who started the job, or a user with ADMIN)
 
 ## Request JSON Syntax
 

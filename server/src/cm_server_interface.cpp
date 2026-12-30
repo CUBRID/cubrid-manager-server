@@ -1963,48 +1963,45 @@ set_running_response (Json::Value &response, const async_request &job)
  *   poll for a job previously started with "async":"yes" (or one that
  *   fell back to async because it ran past sco.iHttpTimeout).
  *
- *   return: true if the request was a gettaskstatus; `response` is then the
- *           final answer to it, whether the lookup succeeded or not.
- *           false for any other task, which the caller goes on to run.
+ *   `response` is the final answer, whether the lookup succeeded or not.
+ *   caller must hold cm_mutex.
+ *
+ *   The user who started the job and an administrator get its status. Anyone
+ *   else gets "invalid uuid".
+ *
+ *   is_admin(in): as for cub_cancel_async_job ()
  */
-static bool
-cub_check_async_status (Json::Value &request, Json::Value &response)
+static void
+cub_check_async_status (const Json::Value &request, Json::Value &response, bool is_admin)
 {
-  string task;
   INT64 uuid;
   map < INT64, async_request * > ::iterator itor;
-  task = request["task"].asString ();
-
-  if (task != "gettaskstatus")
-    {
-      return false;
-    }
 
   reap_stale_async_jobs ();
 
   if (!parse_uuid (request["uuid"], uuid))
     {
       build_server_header (response, ERR_WITH_MSG, "invalid uuid");
-      return true;
+      return;
     }
 
   itor = request_map.find (uuid);
   if (itor == request_map.end ())
     {
       build_server_header (response, ERR_WITH_MSG, "uuid not found");
-      return true;
+      return;
     }
 
-  if (request.get ("_ID", "").asString () != itor->second->requester_id)
+  if (request.get ("_ID", "").asString () != itor->second->requester_id && !is_admin)
     {
       build_server_header (response, ERR_WITH_MSG, "invalid uuid");
-      return true;
+      return;
     }
 
   if (itor->second->status == 0)
     {
       set_running_response (response, *itor->second);
-      return true;
+      return;
     }
 
   /* NOTE: a finished job is intentionally left in request_map here,
@@ -2019,7 +2016,6 @@ cub_check_async_status (Json::Value &request, Json::Value &response)
   put_uuid (response, itor->second->uuid);
   response["job-status"] = (response["status"].isString () &&
 			    response["status"].asString () == STATUS_SUCCESS) ? "success" : "error";
-  return true;
 }
 
 /*
@@ -2288,6 +2284,7 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 {
   bool want_async = false;
   bool dispatched = false;
+  bool is_job_request = false;
   bool is_admin_needed = false;
   string task_name;
 
@@ -2322,14 +2319,10 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
 	return 1;
       }
 
-    if (cub_check_async_status (request, response))
-      {
-	return 1;
-      }
-
     task_name = request["task"].asString ();
+    is_job_request = (task_name == "gettaskstatus" || task_name == "canceltask");
 
-    if (task_name == "canceltask")
+    if (is_job_request)
       {
 	is_admin_needed = is_async_job_of_other_user (request);
       }
@@ -2348,13 +2341,20 @@ cub_cm_request_handler (Json::Value &request, Json::Value &response)
       }
   }
 
-  if (task_name == "canceltask")
+  if (is_job_request)
     {
       /* reads cmdb.pass, so not with cm_mutex held: every other request would wait */
       bool is_admin = is_admin_needed && dbmt_user_has_auth (request["_ID"].asString ().c_str (), AU_ADMIN);
       cm_lock_guard lg;
 
-      cub_cancel_async_job (request, response, is_admin);
+      if (task_name == "gettaskstatus")
+	{
+	  cub_check_async_status (request, response, is_admin);
+	}
+      else
+	{
+	  cub_cancel_async_job (request, response, is_admin);
+	}
       return 1;
     }
 
