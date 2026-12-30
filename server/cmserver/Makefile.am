@@ -58,6 +58,7 @@ cub_manager_SOURCES = \
         $(DBMT_DIR)/cm_auto_task.cpp \
         $(DBMT_DIR)/cm_httpd.cpp \
         $(DBMT_DIR)/cm_mon_stat.cpp \
+        $(DBMT_DIR)/cm_ha_applyinfo.cpp \
         $(DBMT_DIR)/cm_user.cpp \
         $(DBMT_DIR)/cm_http_server.cpp \
         $(DBMT_DIR)/cm_server_extend_interface.cpp \
