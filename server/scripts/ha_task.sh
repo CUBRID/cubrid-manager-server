@@ -4108,11 +4108,84 @@ warn_items_json() {
   printf ']'
 }
 
+# ---- this server's check, kept by check_server for the check_node and check_options that follow (ts_*). They take it
+# when nothing it depends on has changed and it is at most TS_MAX_AGE seconds old; otherwise, or when the file cannot
+# be read, they read this server again. The HA mode (and the heartbeat of a slave or replica) is read every time, so a
+# failover is seen. plan and run never take it.
+TS_FILE="$CUBRID/tmp/ha_add_nodes/this_server"
+TS_MAX_AGE=600
+TS_INFO="" TS_TIME="" TS_BK="" TS_FREE=""
+declare -A TS_DU=() TS_USED=()
+# ts_key: what the kept check depends on, as one checksum: the account and its folders, the databases asked for, the
+# job's PATH and LD_LIBRARY_PATH and those of the login shell (as info reads them), the CUBRID programs' change times,
+# and the files info reads
+ts_key() {
+  local sh_ f
+  sh_=$(getent passwd "$(id -un)" | cut -d: -f7)
+  {
+    printf '%s\n' "$(id -un)" "$CUBRID" "$CUBRID_DATABASES" "${DBS_ARG[*]}" "PATH=${PATH:-}" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" "$sh_"
+    case $sh_ in */csh|*/tcsh) "$sh_" -c env ;; *) bash -l -c env ;; esac </dev/null 2>/dev/null | grep -E '^(PATH|LD_LIBRARY_PATH|CUBRID_TMP|TMPDIR)=' | sort
+    for f in "$CUBRID"/bin/cubrid "$CUBRID"/bin/cubrid_rel "$CUBRID"/bin/cub_server "$CUBRID"/bin/cub_master "$CUBRID"/lib/libcubrid.so; do
+      printf '%s %s\n' "$f" "$(stat -L -c '%Y %s' "$f" 2>/dev/null)"
+    done
+    for f in "$CUBRID/conf/cubrid.conf" "$CUBRID/conf/cubrid_ha.conf" "$CUBRID/conf/cubrid_hosts.conf" "$CUBRID/conf/cubrid_broker.conf" "$CUBRID_DATABASES/databases.txt"; do
+      printf '== %s\n' "$f"; cat "$f" 2>/dev/null
+    done
+  } | cksum | awk '{ print $1 "-" $2 }'
+}
+# ts_load: 0 when the kept check can be taken (TS_* set), 1 otherwise; any line that does not read right is a 1
+ts_load() {
+  local now key w a b info=0 ln
+  case $ACTION in check_node|check_options) ;; *) return 1 ;; esac
+  [ -f "$TS_FILE" ] && [ -r "$TS_FILE" ] || return 1
+  TS_INFO="" TS_TIME="" TS_BK="" TS_FREE="" TS_DU=() TS_USED=()
+  while IFS= read -r ln; do
+    if [ $info = 1 ]; then TS_INFO+="$ln"$'\n'; continue; fi
+    read -r w a b <<< "$ln"
+    case $w in
+      KEY) key=$a ;;
+      TIME) [[ $a =~ ^[0-9]+$ ]] && TS_TIME=$a ;;
+      BK) TS_BK=${ln#BK } ;;
+      FREE) [[ $a =~ ^[0-9]+$ ]] && TS_FREE=$a ;;
+      DU) [[ $b =~ ^[0-9]+$ ]] && TS_DU[$a]=$b ;;
+      USED) [[ $b =~ ^[0-9]+$ ]] && TS_USED[$a]=$b ;;
+      INFO) info=1 ;;
+    esac
+  done < "$TS_FILE" 2>/dev/null
+  [ $info = 1 ] && [ -n "$TS_TIME" ] && [ -n "$TS_BK" ] && [ -n "$TS_FREE" ] && [ -n "${key:-}" ] || return 1
+  [ -n "$(kv "$TS_INFO" VERSION)" ] || return 1
+  printf -v now '%(%s)T' -1
+  [ "$now" -ge "$TS_TIME" ] && [ $(( now - TS_TIME )) -le $TS_MAX_AGE ] || return 1
+  [ "$key" = "$(ts_key)" ] || return 1
+  return 0
+}
+# ts_save <free>: check_server keeps this server's check (a new file moved in place; one that cannot be written is
+# left out: the next checks read this server again)
+ts_save() {
+  [ "$ACTION" = check_server ] || return 0
+  local tmp="$TS_FILE.$JOB.tmp" now db
+  printf -v now '%(%s)T' -1
+  if ( umask 077
+       { echo "KEY $(ts_key)"; echo "TIME $now"; echo "BK $BK_PATH"; echo "FREE $1"
+         for db in "${D[@]}"; do echo "DU $db ${DB_BYTES[$db]:-0}"; [ -z "${DB_EST[$db]:-}" ] || echo "USED $db ${DB_EST[$db]}"; done
+         echo INFO; printf '%s\n' "${NODE_INFO[$L]}"; } > "$tmp" ) 2>/dev/null && mv -f "$tmp" "$TS_FILE" 2>/dev/null; then
+    :
+  else
+    rm -f "$tmp" 2>/dev/null
+  fi
+  return 0
+}
 st_precheck() {
   local want_master=$MASTER_HOST
   MASTER_HOST=$L
   NODE_LOCAL[$L]=1
-  on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
+  local ts=0
+  if ts_load; then
+    ts=1; OUT=${TS_INFO%$'\n'}
+    log "this server: the check of $(printf '%(%T)T' "$TS_TIME") (check_server) is taken; its HA mode is read again"
+  else
+    on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
+  fi
   NODE_INFO[$L]=$OUT
   [ -z "$(kv "$OUT" SERVERS_ERROR)" ] || { fail precheck_failed "cannot read which databases run here (cubrid server status: $(kv "$OUT" SERVERS_ERROR))"; return 1; }
   SA_L_SERVERS=$(kv "$OUT" SERVERS)
@@ -4249,20 +4322,32 @@ st_precheck() {
   [ "$LOCAL_STATE" = single ] || check_ha_values || return 1
   # backup room here: the size of the databases' volumes
   local need=0 free sz
-  for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); DB_BYTES[$db]=${sz:-0}; need=$(( need + ${sz:-0} )); done
-  on_node "$L" 60 0 free "$BK_PATH" || { fail precheck_failed "cannot read the free room of $BK_PATH: $(call_why)"; return 1; }
-  free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
+  # the kept check has the size of every database here, or none is taken
+  if [ $ts = 1 ]; then for db in "${D[@]}"; do [ -n "${TS_DU[$db]:-}" ] || ts=0; done; fi
+  if [ $ts = 1 ]; then
+    for db in "${D[@]}"; do DB_BYTES[$db]=${TS_DU[$db]}; need=$(( need + TS_DU[$db] )); [ -z "${TS_USED[$db]:-}" ] || DB_EST[$db]=${TS_USED[$db]}; done
+  else
+    for db in "${D[@]}"; do sz=$(du -sk "${DB_VOL[$db]}" 2>/dev/null | awk '{ print $1 * 1024 }'); DB_BYTES[$db]=${sz:-0}; need=$(( need + ${sz:-0} )); done
+  fi
+  # another backup folder than the kept check's (check_options): its free room is read
+  if [ $ts = 1 ] && [ "$TS_BK" = "$BK_PATH" ]; then
+    free=$TS_FREE
+  else
+    on_node "$L" 60 0 free "$BK_PATH" || { fail precheck_failed "cannot read the free room of $BK_PATH: $(call_why)"; return 1; }
+    free=$(printf '%s\n' "$OUT" | grep -E '^[0-9]+$' | tail -1)
+  fi
   JOB[backup_bytes]=$need
   # a closer estimate of each backup: the used data pages (the backup source is this server)
   local w
   # row 115: an estimate that could not be read is said (the plan shows only the upper bound for that database)
-  if on_node "$L" 300 0 used_bytes "${D[@]}"; then
+  if [ $ts = 0 ] && on_node "$L" 300 0 used_bytes "${D[@]}"; then
     while read -r w db sz; do [ "$w" = USED ] && [[ $sz =~ ^[0-9]+$ ]] && DB_EST[$db]=$sz; done <<< "$OUT"
   fi
   local noest=()
   for db in "${D[@]}"; do [ -n "${DB_EST[$db]:-}" ] || noest+=("$db"); done
   [ ${#noest[@]} -eq 0 ] || warn db_size_unknown "$L" "the used size of ${noest[*]} could not be read (cubrid spacedb): the plan shows only the size of the volume folder"
   [ "${free:-0}" -gt "$need" ] || { fail no_room "not enough room in $BK_PATH (${free:-0} bytes free, about $need needed)"; return 1; }
+  ts_save "${free:-0}"
   for i in "${!EX_HOST[@]}"; do NODE_LOCAL[${EX_HOST[$i]}]=0; done
   for i in "${!NEW_HOST[@]}"; do NODE_LOCAL[${NEW_HOST[$i]}]=0; done
   log "this server: $L ($LOCAL_STATE), CUBRID $VERSION, databases ${D[*]}, case $CASE_NO"
