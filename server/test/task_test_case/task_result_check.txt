@@ -166,6 +166,12 @@ deletedb_for_renamedb
 // advanced mode maps every permanent volume by hand, so it runs against a
 // database of its own whose volume set is known: <db> and <db>_x001.
 createdb_for_renameadv
+// an empty "open" or "close" must not stop the manager (CBRD-29367). None of
+// these requests renames renameadvdb: the volume is not there or is refused.
+renamedb_emptyopen,failure
+renamedb_emptyclose,failure
+renamedb_volume_emptyopen,failure
+renamedb_volume_emptyclose,failure
 renamedb_advanced
 deletedb_for_renameadv
 unloaddb
