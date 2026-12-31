@@ -88,6 +88,35 @@
 # hash of this file (the same file on every node).
 
 # build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
+# ha_task.sh: the bash entry check
+# Only bash runs this file, as a program. This part is plain sh so any shell reads it before the rest: read with "."
+# or source, it does nothing and returns; run by sh (bash in posix mode, or another shell), it runs itself again
+# with bash; when that cannot be done, it says how to run it and ends with 2
+if [ -n "${ZSH_EVAL_CONTEXT:-}" ]; then
+  case $ZSH_EVAL_CONTEXT in *:file*) ha_task_src=1 ;; *) ha_task_src=0 ;; esac
+elif (return 0 2>/dev/null); then
+  # dash also lets a script it runs return: there $0 is this file (its marker line below), when read it is not
+  if [ -z "${BASH_VERSION:-}" ] && [ -f "$0" ] && grep -qxF '# ha_task.sh: the bash entry check' "$0" 2>/dev/null; then ha_task_src=0
+  else ha_task_src=1
+  fi
+else ha_task_src=0
+fi
+if [ "$ha_task_src" = 1 ]; then
+  unset ha_task_src
+  echo "Run it with bash ha_task.sh or ./ha_task.sh." >&2
+  return 2
+fi
+unset ha_task_src
+if [ -z "${BASH_VERSION:-}" ] || case ":${SHELLOPTS:-}:" in *:posix:*) true ;; *) false ;; esac; then
+  if [ -z "${HA_TASK_REEXEC:-}" ] && [ -f "$0" ] && command -v bash >/dev/null 2>&1; then
+    unset POSIXLY_CORRECT
+    HA_TASK_REEXEC=1; export HA_TASK_REEXEC
+    exec bash "$0" "$@"
+  fi
+  echo "Run it with bash ha_task.sh or ./ha_task.sh." >&2
+  exit 2
+fi
+unset HA_TASK_REEXEC
 SCRIPT_VERSION=5.0.0-20261229.1
 # the interface between the manager and this file (arguments, result files): <major>.<minor>; the manager refuses a
 # script whose major differs from its own. The major goes up only when a meaning changes or goes
