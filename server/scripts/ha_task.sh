@@ -2316,7 +2316,7 @@ if case ${1:-} in --interactive|--input-file|--input-file=*) true ;; *) false ;;
 {
 unset SSH_ASKPASS SSH_ASKPASS_REQUIRE HA_ASKPASS_FIFO HA_TASK_MODE
 umask 077
-IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_LFAIL="" IA_IF="" IA_IFSET="" IA_MISS="" IA_NEWF=""
+IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_LFAIL="" IA_IF="" IA_IFSET="" IA_MISS="" IA_NEWF="" IA_BACKOK="" IA_PREP="" IA_LATE=""
 IA_ME=$(id -un)
 IA_REST=() IA_DBS=() IA_NEW=() IA_EX=() IA_IP=() IA_OPT=() IA_CONF=() IA_ACC=() IA_DBA=() IA_ARGS=() IA_DLIST=()
 declare -A IA_PW=() IA_FP=() IA_ADDR=() IA_PORT=() IA_USER=() IA_AUTH=() IA_SEEN=() IA_IPGIVEN=() IA_IN=() IA_INL=()
@@ -2836,11 +2836,16 @@ ia_user_ok() { [ -z "$1" ] || ia_name "$1"; }
 ia_role_ok() { [ "$1" = slave ] || [ "$1" = replica ]; }
 ia_role_end_ok() { [ -z "$1" ] || ia_role_ok "$1"; }
 ia_dbs_ok() { local d a=(); read -r -a a <<< "$1"; [ ${#a[@]} -gt 0 ] || return 1; for d in "${a[@]}"; do ia_name "$d" || return 1; done; }
+# "<" goes back to the question before among the questions asked together (IA_BACKOK set by their caller: ia_askv and
+# ia_askc return 3); the first of them, or a question asked alone, says so and asks again. Not for passwords (one may be
+# "<") or yes/no questions.
+ia_noback() { ia_say "  This is the first question here, so there is no question before it to go back to."; }
 # ia_askv <var> <question> <default> <check> <what to enter>: a wrong answer is asked again
 ia_askv() {
   local ia_v
   while :; do
     ia_ask ia_v "$2" "$3"
+    if [ "$ia_v" = "<" ]; then [ -z "$IA_BACKOK" ] || return 3; ia_noback; continue; fi
     "$4" "$ia_v" && break
     if [ -n "$ia_v" ]; then ia_say "  The answer \"$ia_v\" is not valid. Enter $5."
     else ia_say "  An empty answer is not valid here. Enter $5."; fi
@@ -2854,6 +2859,7 @@ ia_askc() {
   while :; do
     if [ -n "$5" ]; then ia_ask ia_v "$2 Enter - to clear it and $4." "$5"
     else ia_ask ia_v "$2 $3" ""; fi
+    if [ "$ia_v" = "<" ]; then [ -z "$IA_BACKOK" ] || return 3; ia_noback; continue; fi
     [ "$ia_v" != - ] || ia_v=""
     "$6" "$ia_v" && break
     if [ -n "$5" ]; then ia_say "  The answer \"$ia_v\" is not valid. Enter $7, or enter - to clear it."
@@ -2876,29 +2882,45 @@ ia_acc_user() { local i; for (( i = 0; i < ${#IA_ACC[@]}; i += 3 )); do [ "${IA_
 ia_acc_drop() { local i a=(); for (( i = 0; i < ${#IA_ACC[@]}; i += 3 )); do [ "${IA_ACC[i]}" = "$1" ] || a+=("${IA_ACC[@]:i:3}"); done; IA_ACC=("${a[@]}"); }
 
 # ---- the values of a node: asked once, then (those that failed) when its check fails
-# ia_ask_node <ex|new> <index> <fields> [again]: fields out of role host port user addr, the earlier values as the
-# defaults. A changed host, port or address confirms the host key again; a changed host or user asks the password again.
+# ia_ask_node <ex|new> <index> <fields> [again]: fields out of role (role0: of the first new node, role1: of the next,
+# with no default, so that Enter always means there is none: 1) host port user addr, the earlier values as the defaults; "<" goes back to the field
+# before. A changed host, port or address confirms the host key again; a changed host or user asks the password again.
 # An address given with --node-ip is taken the first time and asked (as the default) when the node is asked again.
 ia_ask_node() {
-  local k=$1 i=$2 f=" $3 " r="" h p u a h0 p0 u0 a0 x
+  local k=$1 i=$2 fl=() j=0 rc r="" h p u a h0 p0 u0 a0 x
+  read -r -a fl <<< "$3"
   if [ "$k" = ex ]; then IFS=: read -r h p u <<< "${IA_EX[$i]}"; x=12
   else IFS=: read -r r h p u <<< "${IA_NEW[$i]}"; x=13; fi
   h0=$h p0=$p u0=$u a0=""
   [ -z "$h" ] || a0=${IA_ADDR[$h]:-}
   a=$a0
-  [[ $f != *" role "* ]] || ia_askv r "  What is the role of the new node $h? Enter slave or replica." "$r" ia_role_ok "slave or replica"
-  [[ $f != *" host "* ]] || ia_askv h "  What is the host name of the new $r?" "$h" ia_name "a host name made of letters, digits, '.', '_' or '-', for example node2"
-  [[ $f != *" port "* ]] || ia_askv p "  What is the SSH port of $h?" "${p:-22}" ia_port "a port number from 1 to 65535, for example 22"
-  [[ $f != *" user "* ]] || ia_askv u "  Which OS user should be used to log in to $h over SSH?" "${u:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"
-  if [[ $f == *" addr "* ]]; then
-    if [ -n "${IA_IPGIVEN[$h]:-}" ] && [ -z "${4:-}" ]; then
-      a=${IA_ADDR[$h]}
-      ia_say "  The IP address of $h is $a, as given with --node-ip."
-    else
-      ia_askc a "  What is the IP address of $h?" "Press Enter without an address to connect by host name." "connect by host name" "$a0" ia_addr_ok "an IPv4 address such as 192.168.1.$x"
+  IA_BACKOK=1
+  while [ $j -lt ${#fl[@]} ]; do
+    rc=0
+    case ${fl[j]} in
+      role) ia_askv r "  What is the role of the new node $h? Enter slave or replica." "$r" ia_role_ok "slave or replica"; rc=$? ;;
+      role0) ia_askv r "  What is the role of the first new node? Enter slave or replica." "$r" ia_role_ok "slave or replica"; rc=$? ;;
+      role1) ia_askv r "  What is the role of the next new node? Enter slave or replica, or press Enter if there are no more nodes." "" ia_role_end_ok "slave or replica, or press Enter if there are no more nodes"; rc=$?
+             [ $rc -ne 0 ] || [ -n "$r" ] || { IA_BACKOK=""; return 1; } ;;
+      host) ia_askv h "  What is the host name of the new $r?" "$h" ia_name "a host name made of letters, digits, '.', '_' or '-', for example node2"; rc=$? ;;
+      port) ia_askv p "  What is the SSH port of $h?" "${p:-22}" ia_port "a port number from 1 to 65535, for example 22"; rc=$? ;;
+      user) ia_askv u "  Which OS user should be used to log in to $h over SSH?" "${u:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"; rc=$? ;;
+      addr)
+        if [ -n "${IA_IPGIVEN[$h]:-}" ] && [ -z "${4:-}" ]; then
+          a=${IA_ADDR[$h]}
+          ia_say "  The IP address of $h is $a, as given with --node-ip."
+        else
+          ia_askc a "  What is the IP address of $h?" "Press Enter without an address to connect by host name." "connect by host name" "$a" ia_addr_ok "an IPv4 address such as 192.168.1.$x"; rc=$?
+        fi ;;
+    esac
+    if [ $rc -eq 3 ]; then
+      if [ $j -eq 0 ]; then ia_noback; else j=$((j - 1)); fi
+      continue
     fi
-    unset "IA_IPGIVEN[$h]"
-  fi
+    j=$((j + 1))
+  done
+  IA_BACKOK=""
+  [[ " $3 " != *" addr "* ]] || unset "IA_IPGIVEN[$h]"
   if [ "$h" != "$h0" ]; then
     [ -z "$h0" ] || unset "IA_ADDR[$h0]" "IA_FP[$h0]" "IA_PW[$h0]" "IA_AUTH[$h0]" "IA_PORT[$h0]" "IA_USER[$h0]" "IA_IPGIVEN[$h0]"
     unset "IA_FP[$h]" "IA_PW[$h]" "IA_AUTH[$h]"
@@ -2909,6 +2931,105 @@ ia_ask_node() {
   if [ -n "$a" ]; then IA_ADDR[$h]=$a; else unset "IA_ADDR[$h]"; fi
   ia_node_from "$h" "$p" "$u"
   if [ "$k" = ex ]; then IA_EX[$i]="$h:$p:$u"; else IA_NEW[$i]="$r:$h:$p:$u"; fi
+}
+# ---- the values before a check: a number asks that value again (the same rules as above), Enter goes on, n stops
+ia_fname() { case $1 in role) echo Role ;; host) echo "Host name" ;; port) echo "SSH port" ;; user) echo "OS user" ;; addr) echo "IP address" ;; pw) echo "OS password" ;; esac; }
+ia_fval() {   # ia_fval <field> <host> [role port user]: a value as the summaries show it (a password only whether it is in)
+  case $1 in
+    role) printf '%s' "${3:-}" ;; host) printf '%s' "$2" ;; port) printf '%s' "${4:-}" ;; user) printf '%s' "${5:-}" ;;
+    addr) printf '%s' "${IA_ADDR[$2]:-none (by host name)}" ;;
+    pw) if [ -n "${IA_PW[$2]+x}" ]; then printf 'entered'; else printf 'not entered (asked at the login)'; fi ;;
+  esac
+}
+# ia_change <ex|new> <index> <field>: one value of a node asked again (the password without echo)
+ia_change() {
+  local h u d
+  if [ "$1" = ex ]; then IFS=: read -r h d u <<< "${IA_EX[$2]}"; else IFS=: read -r d h d u <<< "${IA_NEW[$2]}"; fi
+  if [ "$3" = pw ]; then ia_secret "IA_PW[$h]" "  What is the OS password of $u on $h? (The input is not shown.)"
+  else ia_ask_node "$1" "$2" "$3" again; fi
+}
+# ia_review_node <ex|new> <index>: the values of one node before its check
+ia_review_node() {
+  local k=$1 i=$2 fl r h p u v n f
+  if [ "$k" = ex ]; then fl=(port user addr pw); else fl=(role host port user addr pw); fi
+  while :; do
+    if [ "$k" = ex ]; then IFS=: read -r h p u <<< "${IA_EX[$i]}"; r=""; else IFS=: read -r r h p u <<< "${IA_NEW[$i]}"; fi
+    ia_say "  The values for $h:"
+    n=0
+    for f in "${fl[@]}"; do n=$((n + 1)); printf '    %d. %-12s %s\n' "$n" "$(ia_fname "$f")" "$(ia_fval "$f" "$h" "$r" "$p" "$u")"; done
+    ia_ask v "  Enter a number to change that value, press Enter to check $h, or enter n to stop." ""
+    case $v in
+      "") return 0 ;;
+      n|N) ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0 ;;
+    esac
+    if [[ $v =~ ^[0-9]+$ ]] && [ "$((10#$v))" -ge 1 ] && [ "$((10#$v))" -le $n ]; then ia_change "$k" "$i" "${fl[$((10#$v - 1))]}"
+    else ia_say "  The answer \"$v\" is not valid. Enter a number from 1 to $n, press Enter, or enter n."; fi
+  done
+}
+# ia_review_all <check | file>: every node and option, numbered (check: before the check of all nodes, a changed node
+# is checked again at once; file: the values of an input file and the answers, before any check)
+ia_review_all() {
+  local m=$1 i h p u r v n rc sel=() rows=() w c j line k f o lab val opt
+  while :; do
+    sel=() rows=("|Node|Role|SSH port|OS user|IP address|OS password") n=0
+    [ ${#IA_EX[@]} -eq 0 ] || rows+=("Existing nodes")
+    for i in "${!IA_EX[@]}"; do
+      IFS=: read -r h p u <<< "${IA_EX[$i]}"
+      rows+=("|$h|${IA_EXROLE[$i]:-existing}|$((n + 1))) $p|$((n + 2))) $u|$((n + 3))) ${IA_ADDR[$h]:-by host name}|$((n + 4))) $([ -n "${IA_PW[$h]+x}" ] && echo entered || echo 'not entered')")
+      sel+=("ex:$i:port" "ex:$i:user" "ex:$i:addr" "ex:$i:pw"); n=$((n + 4))
+    done
+    [ ${#IA_NEW[@]} -eq 0 ] || rows+=("New nodes")
+    for i in "${!IA_NEW[@]}"; do
+      IFS=: read -r r h p u <<< "${IA_NEW[$i]}"
+      rows+=("|$((n + 1))) $h|$((n + 2))) $r|$((n + 3))) $p|$((n + 4))) $u|$((n + 5))) ${IA_ADDR[$h]:-by host name}|$((n + 6))) $([ -n "${IA_PW[$h]+x}" ] && echo entered || echo 'not entered')")
+      sel+=("new:$i:host" "new:$i:role" "new:$i:port" "new:$i:user" "new:$i:addr" "new:$i:pw"); n=$((n + 6))
+    done
+    echo
+    if [ "$m" = file ]; then ia_say "  ${C_B}The values for this run$C_0 (from the input file and your answers)"; else ia_say "  ${C_B}The values for the check of all nodes$C_0"; fi
+    w=(0 0 0 0 0 0 0)
+    for line in "${rows[@]}"; do
+      [[ $line == "|"* ]] || continue
+      IFS='|' read -r -a c <<< "$line"
+      for j in 1 2 3 4 5 6; do [ ${#c[j]} -le "${w[j]}" ] || w[j]=${#c[j]}; done
+    done
+    for line in "${rows[@]}"; do
+      if [[ $line != "|"* ]]; then ia_say "  $line"; continue; fi
+      IFS='|' read -r -a c <<< "$line"
+      printf '    %-*s  %-*s  %-*s  %-*s  %-*s  %s\n' "${w[1]}" "${c[1]}" "${w[2]}" "${c[2]}" "${w[3]}" "${c[3]}" "${w[4]}" "${c[4]}" "${w[5]}" "${c[5]}" "${c[6]}"
+    done
+    ia_say "  Options"
+    for o in nr:--name-resolution ha:--no-start-ha tl:--transfer-limit-mb bk:--backup-path rbk:--remote-backup-path; do
+      opt=${o#*:} o=${o%%:*}
+      case $o in
+        nr) lab="Where CUBRID reads the host names" val=$IA_NR ;;
+        ha) lab="Start HA on the new nodes at the end" val=$([ "$IA_HA" = n ] && echo no || echo yes) ;;
+        tl) lab="Maximum speed of each backup transfer" val=$([ "$IA_TL" = 0 ] && echo "no limit" || echo "$IA_TL MB per second") ;;
+        bk) lab="Backup folder on this server" val=${IA_BK:-\$CUBRID_DATABASES} ;;
+        rbk) lab="Backup folder on the new nodes" val=${IA_RBK:-\$CUBRID_DATABASES of each node} ;;
+      esac
+      if ia_given "$opt"; then ia_say "    $lab: given on the command line ($opt)"
+      else n=$((n + 1)); sel+=("opt:$o:"); ia_say "    $n) $lab: $val"; fi
+    done
+    ia_ask v "  Enter a number to change that value, press Enter to $([ "$m" = file ] && echo "go on" || echo "check all nodes"), or enter n to stop." ""
+    case $v in
+      "") return 0 ;;
+      n|N) ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0 ;;
+    esac
+    if ! [[ $v =~ ^[0-9]+$ ]] || [ "$((10#$v))" -lt 1 ] || [ "$((10#$v))" -gt $n ]; then
+      ia_say "  The answer \"$v\" is not valid. Enter a number from 1 to $n, press Enter, or enter n."; continue
+    fi
+    IFS=: read -r k i f <<< "${sel[$((10#$v - 1))]}"
+    if [ "$k" = opt ]; then ia_ask_opt "$i"; ia_opt_args; continue; fi
+    ia_change "$k" "$i" "$f"
+    if [ "$m" = check ]; then
+      ia_check_node "$k" "$i"; rc=$?
+      [ $rc -ne 1 ] || return 1
+      if [ $rc -eq 2 ]; then
+        IA_NEW=("${IA_NEW[@]}")
+        [ ${#IA_NEW[@]} -gt 0 ] || { ia_say "  No new node is left to add. Stopped. Nothing was changed."; return 1; }
+      fi
+    fi
+  done
 }
 # ia_codes <job dir>: the error codes of a job (its job file and check.json)
 ia_codes() {
@@ -2953,33 +3074,50 @@ ia_node_failed() {
 
 # ---- the options: asked once, then again (those that failed) when a check fails
 IA_NR="" IA_HA="" IA_TL="" IA_BK="" IA_RBK=""
-ia_ask_opts() {   # ia_ask_opts <all | names and/or paths>
-  if [ "$1" = all ] && ia_in name_resolution; then IA_NR=${IA_IN[name_resolution]}
-  elif [ "$1" = all ] || [[ " $1 " == *" names "* ]]; then
-    if ! ia_given --name-resolution; then
-      ia_wrap 2 "CUBRID needs the IP address of each node's host name. It can read them from /etc/hosts (or DNS) or from \$CUBRID/conf/cubrid_hosts.conf."
-      ia_wrap 2 "auto: use cubrid_hosts.conf if this server is not in HA yet or a node already uses that file; otherwise use /etc/hosts as now, and write nothing."
-      ia_wrap 2 "cubrid_hosts: write the host names into cubrid_hosts.conf on every node. If the HA group uses /etc/hosts now, the whole group must be restarted."
-      ia_askv IA_NR "  Which one do you want to use, auto or cubrid_hosts?" "${IA_NR:-auto}" ia_nameres_ok "auto or cubrid_hosts"
+# ia_ask_opt <nr|ha|tl|bk|rbk>: one option asked, the earlier value as the default (3 for "<")
+ia_ask_opt() {
+  case $1 in
+    nr) ia_wrap 2 "CUBRID needs the IP address of each node's host name. It can read them from /etc/hosts (or DNS) or from \$CUBRID/conf/cubrid_hosts.conf."
+        ia_wrap 2 "auto: use cubrid_hosts.conf if this server is not in HA yet or a node already uses that file; otherwise use /etc/hosts as now, and write nothing."
+        ia_wrap 2 "cubrid_hosts: write the host names into cubrid_hosts.conf on every node. If the HA group uses /etc/hosts now, the whole group must be restarted."
+        ia_askv IA_NR "  Which one do you want to use, auto or cubrid_hosts?" "${IA_NR:-auto}" ia_nameres_ok "auto or cubrid_hosts" ;;
+    ha) if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; return 0 ;;
+    tl) ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit" ;;
+    bk) ia_askc IA_BK "  In which folder on this server should the backup be created?" "Press Enter to use \$CUBRID_DATABASES." "use \$CUBRID_DATABASES" "$IA_BK" ia_path_ok "an absolute path such as /data/backup" ;;
+    rbk) ia_askc IA_RBK "  In which folder on the new nodes should the backup be stored?" "Press Enter to use \$CUBRID_DATABASES of each node." "use \$CUBRID_DATABASES of each node" "$IA_RBK" ia_path_ok "an absolute path such as /data/backup" ;;
+  esac
+}
+# ia_ask_opts <all | names and/or paths>: the options asked together ("<" goes back among them; all: what the input
+# file gives is taken), then IA_OPT
+ia_ask_opts() {
+  local fl=() t=() j=0 rc o f key opt
+  for o in nr:name_resolution:--name-resolution ha:start_ha:--no-start-ha tl:transfer_limit_mb:--transfer-limit-mb bk:backup_path:--backup-path rbk:remote_backup_path:--remote-backup-path; do
+    IFS=: read -r f key opt <<< "$o"
+    ! ia_given "$opt" || continue
+    if [ "$1" = all ]; then
+      if ia_in "$key"; then
+        case $f in nr) IA_NR=${IA_IN[$key]} ;; ha) IA_HA=${IA_IN[$key]:0:1} ;; tl) IA_TL=${IA_IN[$key]} ;; bk) IA_BK=${IA_IN[$key]} ;; rbk) IA_RBK=${IA_IN[$key]} ;; esac
+        t+=("$key = ${IA_IN[$key]}")
+      else fl+=("$f"); fi
+    else
+      [[ " $1 " != *" names "* || $f != nr ]] || fl+=(nr)
+      [[ " $1 " != *" paths "* ]] || { [ "$f" != bk ] && [ "$f" != rbk ]; } || fl+=("$f")
     fi
-  fi
-  if [ "$1" = all ]; then
-    if ia_in start_ha; then IA_HA=${IA_IN[start_ha]:0:1}
-    else ia_given --no-start-ha || { if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; }; fi
-    if ia_in transfer_limit_mb; then IA_TL=${IA_IN[transfer_limit_mb]}
-    else ia_given --transfer-limit-mb || ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit"; fi
-  fi
-  if [ "$1" = all ] || [[ " $1 " == *" paths "* ]]; then
-    if [ "$1" = all ] && ia_in backup_path; then IA_BK=${IA_IN[backup_path]}
-    else ia_given --backup-path || ia_askc IA_BK "  In which folder on this server should the backup be created?" "Press Enter to use \$CUBRID_DATABASES." "use \$CUBRID_DATABASES" "$IA_BK" ia_path_ok "an absolute path such as /data/backup"; fi
-    if [ "$1" = all ] && ia_in remote_backup_path; then IA_RBK=${IA_IN[remote_backup_path]}
-    else ia_given --remote-backup-path || ia_askc IA_RBK "  In which folder on the new nodes should the backup be stored?" "Press Enter to use \$CUBRID_DATABASES of each node." "use \$CUBRID_DATABASES of each node" "$IA_RBK" ia_path_ok "an absolute path such as /data/backup"; fi
-  fi
-  if [ "$1" = all ]; then
-    local k t=()
-    for k in name_resolution start_ha transfer_limit_mb backup_path remote_backup_path; do ! ia_in $k || t+=("$k = ${IA_IN[$k]}"); done
-    [ ${#t[@]} -eq 0 ] || ia_wrap 2 "From the input file: $(printf '%s, ' "${t[@]}" | sed 's/, $//')"
-  fi
+  done
+  IA_BACKOK=1
+  while [ $j -lt ${#fl[@]} ]; do
+    ia_ask_opt "${fl[j]}"; rc=$?
+    if [ $rc -eq 3 ]; then
+      if [ $j -eq 0 ]; then ia_noback; else j=$((j - 1)); fi
+      continue
+    fi
+    j=$((j + 1))
+  done
+  IA_BACKOK=""
+  [ ${#t[@]} -eq 0 ] || ia_wrap 2 "From the input file: $(printf '%s, ' "${t[@]}" | sed 's/, $//')"
+  ia_opt_args
+}
+ia_opt_args() {
   IA_OPT=()
   ia_given --name-resolution || IA_OPT+=(--name-resolution "$IA_NR")
   ia_given --no-start-ha || [ "$IA_HA" != n ] || IA_OPT+=(--no-start-ha)
@@ -3273,8 +3411,7 @@ ia_main() {
     for s in $f; do u=$(ia_acc_user "$s"); ia_acc_drop "$s"; ia_ask_pk "$s" "$u"; done
   done
 
-  # 2 existing nodes: the group's own nodes (as check_server named them), each asked about, then checked
-  ia_banner 2 "Existing nodes" "This stage asks how to log in to each existing node of the HA group, then logs in to it and checks it. Nothing is changed."
+  # the nodes: the group's own (as check_server named them, unless given with --existing) and the new ones of the file
   a=0; [ ${#IA_EX[@]} -gt 0 ] && a=1   # given with --existing: not asked
   if [ $a = 0 ] && [ "$st" != single ]; then
     while IFS= read -r it; do
@@ -3286,32 +3423,52 @@ ia_main() {
     v=(); for s in "${IA_EX[@]}"; do v+=("${s%%:*}"); done
     ia_in_hosts "${v[@]}" || return 2
   fi
+  if ia_in new_nodes; then for h in ${IA_IN[new_nodes]}; do IA_NEW+=(":$h::"); done; IA_NEWF=1; fi
+  # an input file: what it does not give is asked now, then every value is shown once; the stages then ask no values
+  if [ -n "$IA_IFSET" ]; then
+    echo; ia_wrap 2 "The values that the input file does not give are asked now. Then all values are shown together before the checks."
+    if [ $a = 0 ]; then
+      for i in "${!IA_EX[@]}"; do
+        h=${IA_EX[$i]%%:*}
+        echo; ia_say "  $C_B$h${IA_EXROLE[$i]:+ (${IA_EXROLE[$i]})}, existing node $((i + 1)) of ${#IA_EX[@]}$C_0"
+        ia_in_node ex "$i"; [ -z "$IA_MISS" ] || ia_ask_node ex "$i" "$IA_MISS"
+      done
+    fi
+    if [ -n "$IA_NEWF" ]; then
+      for i in "${!IA_NEW[@]}"; do
+        s=${IA_NEW[$i]#*:}; r=${IA_IN[node.${s%%:*}.role]:-}
+        echo; ia_say "  $C_B${s%%:*}${r:+ ($r)}, new node $((i + 1)) of ${#IA_NEW[@]}$C_0"
+        ia_in_node new "$i"; [ -z "$IA_MISS" ] || ia_ask_node new "$i" "$IA_MISS"
+      done
+    fi
+    echo; ia_ask_opts all
+    ia_review_all file
+    IA_PREP=1
+  fi
+
+  # 2 existing nodes: each asked about (unless given), its values shown, then checked
+  ia_banner 2 "Existing nodes" "This stage asks how to log in to each existing node of the HA group, then logs in to it and checks it. Nothing is changed."
   if [ ${#IA_EX[@]} -eq 0 ]; then
     ia_say "  This server is not in HA yet, so there are no existing nodes. This stage is skipped."
   fi
   for i in "${!IA_EX[@]}"; do
     h=${IA_EX[$i]%%:*}
     echo; ia_say "  $C_B$h${IA_EXROLE[$i]:+ (${IA_EXROLE[$i]})}, existing node $((i + 1)) of ${#IA_EX[@]}$C_0"
-    if [ $a = 0 ]; then
-      IA_MISS="port user addr"
-      [ -z "$IA_IFSET" ] || ia_in_node ex "$i"
-      [ -z "$IA_MISS" ] || { ia_say "  The next questions are about the existing node $h (${IA_EXROLE[$i]:-node})."; ia_ask_node ex "$i" "$IA_MISS"; }
+    if [ -z "$IA_PREP" ]; then
+      [ $a = 1 ] || { ia_say "  The next questions are about the existing node $h (${IA_EXROLE[$i]:-node})."; ia_ask_node ex "$i" "port user addr"; }
+      ia_review_node ex "$i"
     fi
-    ia_go
     ia_check_node ex "$i" || return 1
   done
 
-  # 3 new nodes: each one asked about and checked before the next
-  if ia_in new_nodes; then for h in ${IA_IN[new_nodes]}; do IA_NEW+=(":$h::"); done; IA_NEWF=1; fi
+  # 3 new nodes: each one asked about, its values shown, and checked before the next
   ia_banner 3 "New nodes" "This stage asks for the new nodes one at a time. Each new node is logged in to and checked as soon as it is entered. Nothing is changed."
-  if [ ${#IA_NEW[@]} -gt 0 ]; then   # given with --new or in new_nodes of the input file: not asked (what the file lacks is)
+  if [ ${#IA_NEW[@]} -gt 0 ]; then   # given with --new or in new_nodes of the input file: not asked here
     v=${#IA_NEW[@]}
     for i in "${!IA_NEW[@]}"; do
       s=${IA_NEW[$i]#*:} r=${IA_NEW[$i]%%:*}
-      [ -z "$IA_NEWF" ] || r=${IA_IN[node.${s%%:*}.role]:-}
       echo; ia_say "  $C_B${s%%:*}${r:+ ($r)}, new node $((i + 1)) of $v$C_0"
-      if [ -n "$IA_NEWF" ]; then ia_in_node new "$i"; [ -z "$IA_MISS" ] || ia_ask_node new "$i" "$IA_MISS"; fi
-      ia_go
+      [ -n "$IA_PREP" ] || ia_review_node new "$i"
       ia_check_node new "$i"; rc=$?
       [ $rc -ne 1 ] || return 1
     done
@@ -3321,17 +3478,13 @@ ia_main() {
     while :; do
       i=${#IA_NEW[@]}
       echo
-      if [ "$i" -eq 0 ]; then
-        ia_askv r "  What is the role of the first new node? Enter slave or replica." "" ia_role_ok "slave or replica"
-      else
-        ia_askv r "  What is the role of the next new node? Enter slave or replica, or press Enter if there are no more nodes." "" ia_role_end_ok "slave or replica, or press Enter if there are no more nodes"
-        [ -n "$r" ] || break
-      fi
-      IA_NEW[$i]="$r:::"
-      ia_ask_node new "$i" "host port user addr"
-      s=${IA_NEW[$i]#*:}
+      IA_NEW[$i]=":::"
+      f=role1; [ "$i" -gt 0 ] || f=role0
+      ia_ask_node new "$i" "$f host port user addr" || { unset "IA_NEW[$i]"; break; }
+      s=${IA_NEW[$i]#*:} r=${IA_NEW[$i]%%:*}
       ia_say "  $C_B${s%%:*} ($r), new node $((i + 1))$C_0"
-      ia_go
+      ia_review_node new "$i"
+      IA_LATE=1
       ia_check_node new "$i"; rc=$?
       [ $rc -ne 1 ] || return 1
     done
@@ -3339,10 +3492,18 @@ ia_main() {
   IA_IPGIVEN=()   # from here on an address is asked when a node is asked again
 
   # 3 options
-  ia_banner 4 "Options" "The next questions are about where CUBRID reads the host names of the nodes, whether to start HA on the new nodes, the transfer limit and the backup folders. All nodes are then checked together. Nothing is changed in this stage."
-  ia_ask_opts all
+  if [ -n "$IA_PREP" ]; then
+    ia_banner 4 "Options" "All nodes are checked together with the options shown before. Nothing is changed in this stage."
+    ia_opt_args
+  else
+    ia_banner 4 "Options" "The next questions are about where CUBRID reads the host names of the nodes, whether to start HA on the new nodes, the transfer limit and the backup folders. All nodes are then checked together. Nothing is changed in this stage."
+    ia_ask_opts all
+  fi
+  f=1
   while :; do
-    ia_go
+    # the first check: every value shown (unless an input file showed them and no node was entered after it)
+    if [ $f = 1 ] && { [ -z "$IA_PREP" ] || [ -n "$IA_LATE" ]; }; then ia_review_all check || return 1; else ia_go; fi
+    f=0
     ia_full_args
     jd=$(ia_newjob) || return 1
     ia_job check_options "$jd" "${IA_HS[@]}"; rc=$?
