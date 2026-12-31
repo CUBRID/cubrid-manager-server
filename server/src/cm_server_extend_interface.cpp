@@ -99,7 +99,7 @@ static T_EXTEND_TASK_INFO ext_task_info[] =
   {"getserverinfo", 0, ext_get_server_info, AU_ANY},
   {"force_logout", 0, ext_force_logout, AU_ADMIN},
 #if !defined(WINDOWS) && !defined(AIX)
-  /* HA jobs (node adding): the work is done by $CUBRID/share/cms/ha_task.sh (cm_ha_add_nodes.cpp) */
+  /* HA jobs (node adding): the work is done by $CUBRID/share/scripts/ha/ha_task.sh (cm_ha_add_nodes.cpp) */
   {"ha_task", 0, ext_ha_task, AU_ADMIN},
 #endif
   {NULL, 0, NULL, 0}

@@ -17,7 +17,7 @@
  */
 
 /*
- * cm_ha_add_nodes.h - the task that runs the HA job script ($CUBRID/share/cms/ha_task.sh)
+ * cm_ha_add_nodes.h - the task that runs the HA job script ($CUBRID/share/scripts/ha/ha_task.sh)
  */
 
 #ifndef _CM_HA_ADD_NODES_H_
