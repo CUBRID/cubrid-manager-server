@@ -2540,6 +2540,7 @@ ia_yn() {   # ia_yn <question> <y|n> [k]: 0 for yes; k: typed-ahead input droppe
   while :; do
     read -r -p "$1 [$([ "$2" = y ] && echo Y/n || echo y/N)] " ia_a </dev/tty || ia_quit
     ia_clean ia_a
+    [ "$ia_a" != "<" ] || [ -z "$IA_BACKOK" ] || return 3   # among the questions asked together: the one before
     case ${ia_a:-$2} in
       y|Y|yes) [ "${3:-}" != k ] || ia_say "  Your answer: yes"; return 0 ;;
       n|N|no) [ "${3:-}" != k ] || ia_say "  Your answer: no"; return 1 ;;
@@ -2837,8 +2838,8 @@ ia_role_ok() { [ "$1" = slave ] || [ "$1" = replica ]; }
 ia_role_end_ok() { [ -z "$1" ] || ia_role_ok "$1"; }
 ia_dbs_ok() { local d a=(); read -r -a a <<< "$1"; [ ${#a[@]} -gt 0 ] || return 1; for d in "${a[@]}"; do ia_name "$d" || return 1; done; }
 # "<" goes back to the question before among the questions asked together (IA_BACKOK set by their caller: ia_askv and
-# ia_askc return 3); the first of them, or a question asked alone, says so and asks again. Not for passwords (one may be
-# "<") or yes/no questions.
+# ia_askc return 3, ia_yn too); the first of them, or a question asked alone, says so and asks again. Not for passwords
+# (one may be "<").
 ia_noback() { ia_say "  This is the first question here, so there is no question before it to go back to."; }
 # ia_askv <var> <question> <default> <check> <what to enter>: a wrong answer is asked again
 ia_askv() {
@@ -3076,6 +3077,7 @@ ia_node_failed() {
     ia_say "  The answer \"$v\" is not valid. Enter a number from 1 to $n."
   done
   if [ -z "$f" ]; then f="port user addr"; [ "$k" = ex ] || f="role host $f"; fi
+  [ -z "$IA_PREP" ] || IA_LATE=1   # values of the table of an input file changed: the table is shown again before stage 4
   ia_ask_node "$k" "$i" "$f" again
 }
 
@@ -3088,7 +3090,8 @@ ia_ask_opt() {
         ia_wrap 2 "auto: use cubrid_hosts.conf if this server is not in HA yet or a node already uses that file; otherwise use /etc/hosts as now, and write nothing."
         ia_wrap 2 "cubrid_hosts: write the host names into cubrid_hosts.conf on every node. If the HA group uses /etc/hosts now, the whole group must be restarted."
         ia_askv IA_NR "  Which one do you want to use, auto or cubrid_hosts?" "${IA_NR:-auto}" ia_nameres_ok "auto or cubrid_hosts" ;;
-    ha) if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; return 0 ;;
+    ha) ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"
+        case $? in 0) IA_HA=y ;; 1) IA_HA=n ;; *) return 3 ;; esac ;;
     tl) ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit" ;;
     bk) ia_askc IA_BK "  In which folder on this server should the backup be created?" "Press Enter to use \$CUBRID_DATABASES." "use \$CUBRID_DATABASES" "$IA_BK" ia_path_ok "an absolute path such as /data/backup" ;;
     rbk) ia_askc IA_RBK "  In which folder on the new nodes should the backup be stored?" "Press Enter to use \$CUBRID_DATABASES of each node." "use \$CUBRID_DATABASES of each node" "$IA_RBK" ia_path_ok "an absolute path such as /data/backup" ;;
@@ -3508,7 +3511,7 @@ ia_main() {
   fi
   f=1
   while :; do
-    # the first check: every value shown (unless an input file showed them and no node was entered after it)
+    # the first check: every value shown (unless an input file showed them and no node was entered or changed after it)
     if [ $f = 1 ] && { [ -z "$IA_PREP" ] || [ -n "$IA_LATE" ]; }; then ia_review_all check || return 1; else ia_go; fi
     f=0
     ia_full_args
