@@ -20,7 +20,7 @@ Permissions required to run this task: DBC
 | charset | language and charset, ex. en_US.iso88591, ko_KR.utf8. please refer to $CUBRID/conf/cubrid_locales.all.txt |
 | logpagesize | the page size of the log volume |
 | overwrite_config_file | y or n (yes or no is also accepted, case-insensitive), default y. If n, `cubrid.conf` in `genvolpath` is neither written nor removed. Otherwise it is overwritten when it already exists, and removed after the database is created |
-| overwrite_exvol_file | y or n (yes or no is also accepted, case-insensitive), default y. If n, the task fails when an additional volume file already exists |
+| overwrite_exvol_file | y or n (yes or no is also accepted, case-insensitive), default y. If n, the task fails when an additional volume file already exists, before any directory or file is created or changed |
 | async | default "no", if "yes" run the task in asynchronous mode |
 
 * The status of a task running in asynchronous mode can be checked using the 'gettaskstatus' api

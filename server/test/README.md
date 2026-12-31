@@ -998,7 +998,9 @@ task_test_case/task_status_check/unloaddb_optional  # as-dba 등 선택 파라�
 `createdb_overwrite_create`는 한 케이스 안에서 `overwritedb`를 두 번 만들고 지운다.
 `overwrite_config_file`이 `n`, `NO`일 때 생성에 성공한 뒤에도 `genvolpath`의 일반 파일
 `cubrid.conf`(0644)가 내용까지 그대로인지, `overwrite_exvol_file`이 `y`이거나 생략되면
-이미 있는 추가 볼륨 파일이 생성을 막지 않는지 확인한다(CBRD-29375). 그 볼륨 파일은
+이미 있는 추가 볼륨 파일이 생성을 막지 않는지 확인한다(CBRD-29375). 그보다 먼저
+`overwrite_exvol_file`이 `n`이라 거절된 요청이 이미 있는 `cubrid.conf`와 `extvol.spec`의
+내용을 바꾸지 않고, 다른 추가 볼륨의 새 디렉터리도 만들지 않는지 확인한다. 이미 있는 볼륨 파일은
 `build_env()`가 만드는 빈 파일이다. 엔진은 빈 파일은 덮어쓰지만, CUBRID 볼륨이 아닌
 내용이 든 파일이면 생성을 거부한다.
 

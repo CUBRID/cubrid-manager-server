@@ -3120,6 +3120,52 @@ is_authorized_exvol_paths (nvplist *req, char *_dbmt_error)
 }
 
 /*
+ * exvol_file_exists () - createdb with overwrite_exvol_file "n": whether a
+ *   file is already at PATH/NAME of any extended volume of the "exvol" section
+ *   of `req`. Called after is_authorized_exvol_paths () and before createdb
+ *   creates or writes anything, so that a refused request changes no file.
+ *
+ *   return: true if there is any, with all of their names in _dbmt_error.
+ */
+static bool
+exvol_file_exists (nvplist *req, char *_dbmt_error)
+{
+  int pos, len, i;
+  char *tn, *tv;
+  char buf[1024], *val[3];
+  char vol_path[PATH_MAX];
+  std::string names;
+
+  nv_locate (req, "exvol", &pos, &len);
+  for (i = pos; i < len + pos; ++i)
+    {
+      nv_lookup (req, i, &tn, &tv);
+      if (tn == NULL || tv == NULL)
+	{
+	  continue;
+	}
+      strcpy_limit (buf, tv, sizeof (buf));
+      if (string_tokenize2 (buf, val, 3, ';') < 0)
+	{
+	  continue;		/* skipped by createdb as well */
+	}
+      snprintf (vol_path, sizeof (vol_path), "%s/%s", val[2], tn);
+      if (access (vol_path, F_OK) == 0)
+	{
+	  names += names.empty () ? "" : ", ";
+	  names += tn;
+	}
+    }
+
+  if (names.empty ())
+    {
+      return false;
+    }
+  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "ext volume files exists: %s", names.c_str ());
+  return true;
+}
+
+/*
  * open_db_dir_file_for_write () - open `path`, a file createdb writes in a
  *   directory the request names, with ut_open_for_content_write (): an
  *   executable file there is refused and left as it is, as the contents
@@ -3182,9 +3228,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   int argc = 0;
   int gen_dir_created, log_dir_created, ext_dir_created;
   char *overwrite_exvol_file = NULL;
-  bool donot_overwrite_exvol = false;
   bool overwrite_config = true;
-  bool extvol_file_exists = false;
 
   targetdir[0] = '\0';
   extvolfile[0] = '\0';
@@ -3242,11 +3286,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   /* a missing overwrite_config_file means yes, for backward compatibility */
   overwrite_config = !is_param_no (overwrite_config_file);
 
-  if (is_param_no (overwrite_exvol_file))
-    {
-      donot_overwrite_exvol = true;
-    }
-
   if (genvolpath == NULL)
     {
       strcpy (_dbmt_error, "volumn path");
@@ -3286,6 +3325,12 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
     }
 
   if (!is_authorized_exvol_paths (req, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  /* before any directory or file is created or written */
+  if (is_param_no (overwrite_exvol_file) && exvol_file_exists (req, _dbmt_error))
     {
       return ERR_WITH_MSG;
     }
@@ -3453,7 +3498,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 #if defined(WINDOWS)
       char val2_buf[1024];
 #endif
-      char extvol_path[PATH_MAX];
       int open_err;
 
       snprintf (extvolfile, sizeof (extvolfile), "%s/extvol.spec", targetdir);
@@ -3497,30 +3541,9 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 		  ext_dir_created = 1;
 		}
 	    }
-
-	  snprintf (extvol_path, PATH_MAX - 1, "%s/%s", val[2], tn);
-
-	  if (donot_overwrite_exvol && access (extvol_path, F_OK) == 0)
-	    {
-	      if (!extvol_file_exists)
-		{
-		  sprintf (_dbmt_error, "ext volume files exists: %s", tn);
-		  extvol_file_exists = true;
-		}
-	      else
-		{
-		  strcat (_dbmt_error, ", ");
-		  strcat (_dbmt_error, tn);
-		}
-	    }
 	}
 
       fclose (outfile);
-    }
-
-  if (extvol_file_exists)
-    {
-      return ERR_WITH_MSG;
     }
 
   /* construct command */

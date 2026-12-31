@@ -2103,8 +2103,9 @@ def make_copy_dirs():
             os.chmod(path, mode)
 
 
-# Content of the cubrid.conf in overwritedb.
+# Content of the cubrid.conf and extvol.spec in overwritedb.
 CREATEDB_CONF_TEXT = "# overwritedb fixture\nmax_clients=77\n"
+CREATEDB_SPEC_TEXT = "# overwritedb fixture\nNAME keep\n"
 
 # Directories of the createdb cases, under $CUBRID_DATABASES:
 # {directory: {file in it: (mode, content)}}.
@@ -2114,8 +2115,9 @@ CREATEDB_CONF_TEXT = "# overwritedb fixture\nmax_clients=77\n"
 # skips cubrid.conf, because the error then names extvol.spec. authtest_exvol
 # has an additional volume file.
 # createdb_overwrite_create (CBRD-29375): creates overwritedb for real, so
-# cubrid.conf is a regular file, and the additional volume files are empty,
-# because the engine overwrites an empty file but not one that is not a volume.
+# cubrid.conf and extvol.spec are regular files, and the additional volume
+# files are empty, because the engine overwrites an empty file but not one that
+# is not a volume.
 EXEC_FIXTURE = (0o755, EXEC_WRITE_TEXT)
 CREATEDB_DIRS = {"authtest_exec_conf": {"cubrid.conf": EXEC_FIXTURE},
                  "authtest_exec_spec": {"extvol.spec": EXEC_FIXTURE},
@@ -2123,6 +2125,7 @@ CREATEDB_DIRS = {"authtest_exec_conf": {"cubrid.conf": EXEC_FIXTURE},
                                         "extvol.spec": EXEC_FIXTURE},
                  "authtest_exvol": {"authtest_exvol_x001": EXEC_FIXTURE},
                  "overwritedb": {"cubrid.conf": (0o644, CREATEDB_CONF_TEXT),
+                                 "extvol.spec": (0o644, CREATEDB_SPEC_TEXT),
                                  "overwritedb_x001": (0o644, ""),
                                  "overwritedb_x002": (0o644, "")}}
 

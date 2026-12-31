@@ -12,6 +12,60 @@
   "logvolpath": "$CUBRID_DATABASES/overwritedb",
   "exvol": [
    {
+    "overwritedb_new": "data;100;$CUBRID_DATABASES/overwritedb/new",
+    "overwritedb_x001": "data;100;$CUBRID_DATABASES/overwritedb"
+   }
+  ],
+  "overwrite_exvol_file": "n",
+  "test_expect": "failure",
+  "test_note": "ext volume files exists: overwritedb_x001",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/overwritedb/cubrid.conf": "0644",
+   "$CUBRID_DATABASES/overwritedb/extvol.spec": "0644",
+   "$CUBRID_DATABASES/overwritedb/new": "none"
+  }
+ },
+ {
+  "task": "viewlog",
+  "token": "",
+  "path": "$CUBRID_DATABASES/overwritedb/cubrid.conf",
+  "start": "1",
+  "end": "10",
+  "test_expect": "success",
+  "test_value": {
+   "log.line": [
+    "# overwritedb fixture",
+    "max_clients=77"
+   ]
+  }
+ },
+ {
+  "task": "viewlog",
+  "token": "",
+  "path": "$CUBRID_DATABASES/overwritedb/extvol.spec",
+  "start": "1",
+  "end": "10",
+  "test_expect": "success",
+  "test_value": {
+   "log.line": [
+    "# overwritedb fixture",
+    "NAME keep"
+   ]
+  }
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "overwritedb",
+  "numpage": "10240",
+  "pagesize": "4096",
+  "logsize": "10240",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/overwritedb",
+  "logvolpath": "$CUBRID_DATABASES/overwritedb",
+  "exvol": [
+   {
     "overwritedb_x001": "data;100;$CUBRID_DATABASES/overwritedb"
    }
   ],
