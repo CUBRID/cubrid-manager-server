@@ -11231,6 +11231,44 @@ analyzecaslog_file_key (const char *logfile)
 }
 
 /*
+ * rename_over_fs () - rename a file, also when src and dest are on different
+ *   file systems (move_file () copies it in that case).
+ *
+ *   return: 0 on success, -1 on failure (diag_error is set). On failure src
+ *           is left as it is; removing it is up to the caller.
+ *   src (in): the file to move
+ *   dest (in): the new path
+ *   diag_error (out): the error message
+ */
+static int
+rename_over_fs (const char *src, char *dest, char *diag_error)
+{
+  int saved_errno;
+
+  errno = 0;
+  /* move_file () does not modify the path */
+  if (move_file (const_cast<char *> (src), dest) == 0)
+    {
+      return 0;
+    }
+
+  /* errno can be modified inside LOG_ERROR() */
+  saved_errno = errno;
+  if (saved_errno != 0)
+    {
+      LOG_ERROR ("rename_over_fs (): failed to move '%s' to '%s': %s", src, dest, strerror (saved_errno));
+      snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "failed to move %s: %s", src, strerror (saved_errno));
+    }
+  else
+    {
+      /* on Windows, MoveFileEx () in move_file () does not set errno */
+      LOG_ERROR ("rename_over_fs (): failed to move '%s' to '%s'", src, dest);
+      snprintf (diag_error, DBMT_ERROR_MSG_SIZE, "failed to move %s", src);
+    }
+  return -1;
+}
+
+/*
  * ts_analyzecaslog () - analyzecaslog: run broker_log_top over the CAS logs
  *   of logfilelist and answer its report.
  *
@@ -11356,12 +11394,26 @@ ts_analyzecaslog (nvplist *cli_request, nvplist *cli_response,
 
     if ((option_t != NULL) && (strcmp (option_t, "yes") == 0))
       {
-	rename ("./log_top.t", tmpfileT);
+	if (rename_over_fs ("./log_top.t", tmpfileT, diag_error) < 0)
+	  {
+	    unlink ("./log_top.t");
+	    return ERR_WITH_MSG;
+	  }
       }
     else
       {
-	rename ("./log_top.q", tmpfileQ);
-	rename ("./log_top.res", tmpfileRes);
+	if (rename_over_fs ("./log_top.q", tmpfileQ, diag_error) < 0)
+	  {
+	    unlink ("./log_top.q");
+	    unlink ("./log_top.res");
+	    return ERR_WITH_MSG;
+	  }
+	if (rename_over_fs ("./log_top.res", tmpfileRes, diag_error) < 0)
+	  {
+	    unlink ("./log_top.res");
+	    unlink (tmpfileQ);
+	    return ERR_WITH_MSG;
+	  }
       }
   }
 

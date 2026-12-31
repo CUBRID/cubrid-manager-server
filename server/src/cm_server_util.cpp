@@ -2501,6 +2501,11 @@ file_copy (char *src_file, char *dest_file)
       write_size = (int) write (dest_fd, strbuf, (unsigned int) read_size);
       if (write_size != read_size)
 	{
+	  if (write_size >= 0)
+	    {
+	      /* a short write, as on a full disk, does not set errno */
+	      errno = ENOSPC;
+	    }
 	  close (src_fd);
 	  close (dest_fd);
 	  unlink (dest_file);
