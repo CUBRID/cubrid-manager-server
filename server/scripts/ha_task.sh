@@ -119,7 +119,7 @@ if [ -z "${BASH_VERSION:-}" ] || case ":${SHELLOPTS:-}:" in *:posix:*) true ;; *
 fi
 unset HA_TASK_REEXEC
 # build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
-SCRIPT_VERSION=5.0.0-20261231.6
+SCRIPT_VERSION=5.0.0-20261231.7
 # the interface between the manager and this file (arguments, result files): <major>.<minor>; the manager refuses a
 # script whose major differs from its own. The major goes up only when a meaning changes or goes
 INTERFACE_VERSION=1.0
@@ -2914,7 +2914,7 @@ ia_ask_node() {
           a=${IA_ADDR[$h]}
           ia_say "  The IP address of $h is $a, as given with --node-ip."
         else
-          ia_askc a "  What is the IP address of $h?" "Press Enter without an address to connect by host name." "connect by host name" "$a" ia_addr_ok "an IPv4 address such as 192.168.1.$x"; rc=$?
+          ia_askc a "  What is the IP address of $h?" "Press Enter without an address to connect by host name." "connect by host name" "$a" ia_addr_ok "an IPv4 address such as 192.0.2.$x"; rc=$?
         fi ;;
     esac
     if [ $rc -eq 3 ]; then
