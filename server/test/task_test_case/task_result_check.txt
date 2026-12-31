@@ -93,6 +93,11 @@ backupvolinfo,success
 createdb_optional
 loaddb_optional
 deletedb_for_optional
+// createdb with overwrite_config_file "n" and "NO" keeps the cubrid.conf in
+// genvolpath, and existing additional volume files do not stop it unless
+// overwrite_exvol_file is "n" or "no" (CBRD-29375). Creates and deletes
+// overwritedb; needs the files of build_env()
+createdb_overwrite_create,success
 
 loaddb
 restoredb

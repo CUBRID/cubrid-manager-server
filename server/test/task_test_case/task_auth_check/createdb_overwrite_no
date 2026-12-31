@@ -94,6 +94,21 @@
  {
   "task": "createdb",
   "token": "",
+  "dbname": "authtest_exec_bothdb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "exvol": [],
+  "test_expect": "failure",
+  "test_note": "writing to an executable file is not allowed: $CUBRID_DATABASES/authtest_exec_both/cubrid.conf"
+ },
+ {
+  "task": "createdb",
+  "token": "",
   "dbname": "authtest_exvoldb",
   "numpage": "1",
   "pagesize": "4096",

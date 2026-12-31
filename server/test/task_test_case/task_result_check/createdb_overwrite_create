@@ -1,0 +1,91 @@
+[
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "overwritedb",
+  "numpage": "10240",
+  "pagesize": "4096",
+  "logsize": "10240",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/overwritedb",
+  "logvolpath": "$CUBRID_DATABASES/overwritedb",
+  "exvol": [
+   {
+    "overwritedb_x001": "data;100;$CUBRID_DATABASES/overwritedb"
+   }
+  ],
+  "overwrite_config_file": "n",
+  "overwrite_exvol_file": "y",
+  "test_expect": "success",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/overwritedb/cubrid.conf": "0644",
+   "$CUBRID_DATABASES/overwritedb/extvol.spec": "none"
+  }
+ },
+ {
+  "task": "viewlog",
+  "token": "",
+  "path": "$CUBRID_DATABASES/overwritedb/cubrid.conf",
+  "start": "1",
+  "end": "10",
+  "test_expect": "success",
+  "test_value": {
+   "log.line": [
+    "# overwritedb fixture",
+    "max_clients=77"
+   ]
+  }
+ },
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "overwritedb",
+  "delbackup": "y",
+  "test_expect": "success"
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "overwritedb",
+  "numpage": "10240",
+  "pagesize": "4096",
+  "logsize": "10240",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/overwritedb",
+  "logvolpath": "$CUBRID_DATABASES/overwritedb",
+  "exvol": [
+   {
+    "overwritedb_x002": "data;100;$CUBRID_DATABASES/overwritedb"
+   }
+  ],
+  "overwrite_config_file": "NO",
+  "test_expect": "success",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/overwritedb/cubrid.conf": "0644",
+   "$CUBRID_DATABASES/overwritedb/extvol.spec": "none"
+  }
+ },
+ {
+  "task": "viewlog",
+  "token": "",
+  "path": "$CUBRID_DATABASES/overwritedb/cubrid.conf",
+  "start": "1",
+  "end": "10",
+  "test_expect": "success",
+  "test_value": {
+   "log.line": [
+    "# overwritedb fixture",
+    "max_clients=77"
+   ]
+  }
+ },
+ {
+  "task": "deletedb",
+  "token": "",
+  "dbname": "overwritedb",
+  "delbackup": "y",
+  "test_expect": "success"
+ }
+]

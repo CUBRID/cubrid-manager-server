@@ -49,7 +49,7 @@ HELPER_PID_FILE = "log/helper_pids"
 # Every database the task list creates. They are removed before and after a run
 TEST_DBS = ("alatestdb", "compactdbtest", "destinationdb", "anotherdb",
             "copydb", "destinationdb1", "renameadvdb", "renamedadvdb",
-            "optionaldb")
+            "optionaldb", "overwritedb")
 
 # Sets that drive an instance this host does not own. Everything the suite does
 # around the task list -- reset_leftovers(), the "cubrid service" bounce in
@@ -2103,15 +2103,28 @@ def make_copy_dirs():
             os.chmod(path, mode)
 
 
-# Directories of the file_exec_createdb case of task_auth_check, under
-# $CUBRID_DATABASES: {directory: executable files in it}. createdb must not
-# write cubrid.conf or extvol.spec there while they are executable.
-# authtest_exec_both tells whether createdb skips cubrid.conf: the error then
-# names extvol.spec. authtest_exvol has an additional volume file (CBRD-29375).
-CREATEDB_DIRS = {"authtest_exec_conf": ("cubrid.conf",),
-                 "authtest_exec_spec": ("extvol.spec",),
-                 "authtest_exec_both": ("cubrid.conf", "extvol.spec"),
-                 "authtest_exvol": ("authtest_exvol_x001",)}
+# Content of the cubrid.conf in overwritedb.
+CREATEDB_CONF_TEXT = "# overwritedb fixture\nmax_clients=77\n"
+
+# Directories of the createdb cases, under $CUBRID_DATABASES:
+# {directory: {file in it: (mode, content)}}.
+# file_exec_createdb: createdb must not write cubrid.conf or extvol.spec while
+# they are executable.
+# createdb_overwrite_no (CBRD-29375): authtest_exec_both tells whether createdb
+# skips cubrid.conf, because the error then names extvol.spec. authtest_exvol
+# has an additional volume file.
+# createdb_overwrite_create (CBRD-29375): creates overwritedb for real, so
+# cubrid.conf is a regular file, and the additional volume files are empty,
+# because the engine overwrites an empty file but not one that is not a volume.
+EXEC_FIXTURE = (0o755, EXEC_WRITE_TEXT)
+CREATEDB_DIRS = {"authtest_exec_conf": {"cubrid.conf": EXEC_FIXTURE},
+                 "authtest_exec_spec": {"extvol.spec": EXEC_FIXTURE},
+                 "authtest_exec_both": {"cubrid.conf": EXEC_FIXTURE,
+                                        "extvol.spec": EXEC_FIXTURE},
+                 "authtest_exvol": {"authtest_exvol_x001": EXEC_FIXTURE},
+                 "overwritedb": {"cubrid.conf": (0o644, CREATEDB_CONF_TEXT),
+                                 "overwritedb_x001": (0o644, ""),
+                                 "overwritedb_x002": (0o644, "")}}
 
 
 def remove_createdb_dirs():
@@ -2126,15 +2139,15 @@ def remove_createdb_dirs():
 def make_createdb_dirs():
     """Lay CREATEDB_DIRS under $CUBRID_DATABASES (see there)."""
     remove_createdb_dirs()
-    for name, filenames in CREATEDB_DIRS.items():
+    for name, files in CREATEDB_DIRS.items():
         directory = os.path.join(CUBRID_DATABASES, name)
         os.makedirs(directory)
-        for filename in filenames:
+        for filename, (mode, text) in files.items():
             path = os.path.join(directory, filename)
             with open(path, "w") as f:
-                f.write(EXEC_WRITE_TEXT)
+                f.write(text)
             # chmod, not the mode of open(): the umask must not take bits away
-            os.chmod(path, 0o755)
+            os.chmod(path, mode)
 
 
 def build_env():
@@ -2187,7 +2200,7 @@ def build_env():
     make_script_path_files()
     # Executable files copyfolder must not overwrite.
     make_copy_dirs()
-    # Executable files createdb must not write.
+    # Files that are already there when createdb runs.
     make_createdb_dirs()
     # adddbmtuser creates "yifan" and deletedbmtuser drops it again. A run that
     # died between the two leaves the user behind, and the next adddbmtuser
