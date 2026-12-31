@@ -83,7 +83,7 @@
 # remove old_records) and "account" <db> <user> <password> (the primary key check). They stay in this shell's memory
 # only; csql gets each at its own prompt (tty_csql).
 #
-# Work on a node runs the installed copy of this file in node mode: "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node"
+# Work on a node runs the installed copy of this file in node mode: "ssh <node> <$CUBRID>/share/scripts/ha/ha_task.sh --node"
 # with the call on stdin; this server runs its own copy the same way. --node-script-sha256 is the manager's reference
 # hash of this file (the same file on every node).
 
@@ -125,7 +125,7 @@ if [ "${1:-}" = --interface-version ]; then echo "$INTERFACE_VERSION"; exit 0; f
 
 # =========================================================================== node mode
 # The node side of the job: one action per call on an HA node (or on this server), started by
-# "ssh <node> <$CUBRID>/share/cms/ha_task.sh --node" with the call on stdin (see node_main).
+# "ssh <node> <$CUBRID>/share/scripts/ha/ha_task.sh --node" with the call on stdin (see node_main).
 # Each call prints its result between "@@BEGIN" and "@@END <status>", so text from login files does not mix in.
 if [ "${1:-}" = --node ]; then
 shift
@@ -135,7 +135,7 @@ shift
 # lines into Korean. Only for those reading calls: the processes started here keep the account's own settings
 EN=(env CUBRID_MSG_LANG=en_US LANG=C LC_ALL=C)
 HERE_FILE=$(readlink -f "$0")
-HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../..")
+HERE_CUBRID=$(readlink -f "${HERE_FILE%/*}/../../..")
 JOB=""
 
 valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; }
@@ -1562,9 +1562,9 @@ action_for() {
     login_timeout) echo "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again" ;;
     account_no_shell|remote_shell_failed) echo "Check the account's login shell on the node" ;;
     cubrid_not_found) echo "Give the account that has CUBRID installed" ;;
-    node_script_missing) echo "Install the CUBRID package with the manager on the node" ;;
+    node_script_missing) echo "Install a CUBRID package that has ha_task.sh in \$CUBRID/share/scripts/ha on the node" ;;
     version_mismatch) echo "Install the same CUBRID version on every node" ;;
-    node_script_tampered) echo "Put back the packaged ha_task.sh and find out who changed it" ;;
+    node_script_tampered) echo "Install the same CUBRID package on the node as on this server; if it is the same already, put back the package's ha_task.sh there and find out who changed it" ;;
     node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
     db_path_conflict) echo "Give the database a folder of its own" ;;
@@ -2969,7 +2969,7 @@ ia_main() {
   trap ia_quit INT
   [ -t 0 ] && [ -t 1 ] || { ia_err "--interactive must be run in a terminal. Do not redirect its input or output."; return 2; }
   [ -n "${CUBRID:-}" ] || { ia_err "The environment variable CUBRID is not set. Load the CUBRID environment and run the command again."; return 2; }
-  IA_NS=$CUBRID/share/cms/ha_task.sh
+  IA_NS=$CUBRID/share/scripts/ha/ha_task.sh
   [ -f "$IA_NS" ] || { ia_err "The file $IA_NS was not found. Check that the environment variable CUBRID points to the CUBRID installation folder."; return 2; }
   command -v setsid >/dev/null 2>&1 || { ia_err "The setsid command was not found on this server. Install the util-linux package and run the command again."; return 2; }
   IA_SHA=$(sha256sum "$IA_NS" | cut -c1-64)
@@ -3349,7 +3349,7 @@ ha_mode_of() {
 
 umask 077
 [ -n "${CUBRID:-}" ] || { echo "$PROG: CUBRID is not set" >&2; exit 2; }
-NODE_SCRIPT_L="$CUBRID/share/cms/ha_task.sh"
+NODE_SCRIPT_L="$CUBRID/share/scripts/ha/ha_task.sh"
 CANCEL=0
 IN_ROLLBACK=0
 # D21: a cancel during the rollback (RB_CANCEL): the rollback stops before its next undo line, or at once in a start
@@ -3762,7 +3762,7 @@ on_node() {
   elif ! ssh_alive "$host"; then
     RC=255; TIMED_OUT=0; CANCEL_KILLED=0; not_sent="the connection to $host is gone"
   else
-    RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/cms/ha_task.sh --node"
+    RUN_IN=$in run_bg "$limit" "$intr" ssh -F "$SSH_CONFIG" -T "$host" "${N_CUBRID[$host]}/share/scripts/ha/ha_task.sh --node"
   fi
   if [ -n "$feeder" ]; then kill_tree "$feeder"; wait "$feeder" 2>/dev/null; fi
   rm -f "$call" "$fifo" "$JOB_DIR/inflight"
@@ -4900,7 +4900,7 @@ node_login_check() {
   fi
   # the node script is checked before it runs (its own report could be made up): hash, version line and the
   # owner and mode of the file, of every folder above it (real path) and of the folder that holds a link to it
-  local v f="${N_CUBRID[$h]}/share/cms/ha_task.sh"
+  local v f="${N_CUBRID[$h]}/share/scripts/ha/ha_task.sh"
   v=$(ssh60 "$h" 'sh -s' <<READ
 f='$f'
 [ -f "\$f" ] || { echo "@@MISSING"; exit 0; }
@@ -4920,7 +4920,7 @@ done
 READ
 )
   if [[ $v == *"@@MISSING"* ]]; then
-    fail node_script_missing "$h: $f is missing (the CUBRID package with the manager is needed)"; return 1
+    fail node_script_missing "$h: $f is missing"; return 1
   fi
   local sv sh sv_l
   sv=$(kv "$v" SCRIPT_VERSION); sh=$(kv "$v" SELF_SHA256)
