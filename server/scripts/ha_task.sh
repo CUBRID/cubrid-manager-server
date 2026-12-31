@@ -119,7 +119,7 @@ if [ -z "${BASH_VERSION:-}" ] || case ":${SHELLOPTS:-}:" in *:posix:*) true ;; *
 fi
 unset HA_TASK_REEXEC
 # build identifier: bump the last part whenever this file changes (a node's copy is compared with this server's)
-SCRIPT_VERSION=5.0.0-20261231.4
+SCRIPT_VERSION=5.0.0-20261231.5
 # the interface between the manager and this file (arguments, result files): <major>.<minor>; the manager refuses a
 # script whose major differs from its own. The major goes up only when a meaning changes or goes
 INTERFACE_VERSION=1.0
