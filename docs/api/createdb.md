@@ -19,13 +19,13 @@ Permissions required to run this task: DBC
 | exvol | extend volume information |
 | charset | language and charset, ex. en_US.iso88591, ko_KR.utf8. please refer to $CUBRID/conf/cubrid_locales.all.txt |
 | logpagesize | the page size of the log volume |
-| overwrite_config_file | y or n, overwrite the configuration file when it already exists |
-| overwrite_exvol_file | y or n, overwrite the additional volume file when it already exists |
+| overwrite_config_file | y or n (yes or no is also accepted, case-insensitive), default y. If n, `cubrid.conf` in `genvolpath` is neither written nor removed. Otherwise it is overwritten when it already exists, and removed after the database is created |
+| overwrite_exvol_file | y or n (yes or no is also accepted, case-insensitive), default y. If n, the task fails when an additional volume file already exists |
 | async | default "no", if "yes" run the task in asynchronous mode |
 
 * The status of a task running in asynchronous mode can be checked using the 'gettaskstatus' api
 * `genvolpath`, `logvolpath`, and for each `exvol` volume both PATH and PATH/NAME are a new database, so they must be under `allowed_db_dirs` of `cm.conf`; see [DB Utility Task Paths](README.md#db-utility-task-paths). They are all checked before any directory or file is created.
-* Before the database is created, CMS writes `cubrid.conf` (unless `overwrite_config_file` is `n`) and `extvol.spec` into `genvolpath`. If either of them is already there and executable, it is not written and the task fails with `writing to an executable file is not allowed: <file>` before the database is created; see [File Access](README.md#file-access). A new file has no execute bit.
+* Before the database is created, CMS writes `cubrid.conf` (unless `overwrite_config_file` is `n` or `no`) and `extvol.spec` into `genvolpath`. If either of them is already there and executable, it is not written and the task fails with `writing to an executable file is not allowed: <file>` before the database is created; see [File Access](README.md#file-access). A new file has no execute bit.
 * Only one of these database tasks — addvoldb, backupdb, checkdb, compactdb, copydb, createdb, deletedb, loaddb, optimizedb, renamedb, restoredb, startdb, stopdb, unloaddb — can run against the same `dbname` at a time, whether or not `async` is used; a request is rejected immediately if another one of them is already running on that database
 
 ## Request Sample

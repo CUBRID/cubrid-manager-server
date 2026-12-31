@@ -2104,10 +2104,14 @@ def make_copy_dirs():
 
 
 # Directories of the file_exec_createdb case of task_auth_check, under
-# $CUBRID_DATABASES: {directory: executable file in it}. createdb must not
+# $CUBRID_DATABASES: {directory: executable files in it}. createdb must not
 # write cubrid.conf or extvol.spec there while they are executable.
-CREATEDB_DIRS = {"authtest_exec_conf": "cubrid.conf",
-                 "authtest_exec_spec": "extvol.spec"}
+# authtest_exec_both tells whether createdb skips cubrid.conf: the error then
+# names extvol.spec. authtest_exvol has an additional volume file (CBRD-29375).
+CREATEDB_DIRS = {"authtest_exec_conf": ("cubrid.conf",),
+                 "authtest_exec_spec": ("extvol.spec",),
+                 "authtest_exec_both": ("cubrid.conf", "extvol.spec"),
+                 "authtest_exvol": ("authtest_exvol_x001",)}
 
 
 def remove_createdb_dirs():
@@ -2122,14 +2126,15 @@ def remove_createdb_dirs():
 def make_createdb_dirs():
     """Lay CREATEDB_DIRS under $CUBRID_DATABASES (see there)."""
     remove_createdb_dirs()
-    for name, filename in CREATEDB_DIRS.items():
+    for name, filenames in CREATEDB_DIRS.items():
         directory = os.path.join(CUBRID_DATABASES, name)
         os.makedirs(directory)
-        path = os.path.join(directory, filename)
-        with open(path, "w") as f:
-            f.write(EXEC_WRITE_TEXT)
-        # chmod, not the mode of open(): the umask must not take bits away
-        os.chmod(path, 0o755)
+        for filename in filenames:
+            path = os.path.join(directory, filename)
+            with open(path, "w") as f:
+                f.write(EXEC_WRITE_TEXT)
+            # chmod, not the mode of open(): the umask must not take bits away
+            os.chmod(path, 0o755)
 
 
 def build_env():

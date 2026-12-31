@@ -3144,6 +3144,13 @@ open_db_dir_file_for_write (const char *path, FILE **fp, char *_dbmt_error)
     }
 }
 
+/* "n" or "no", ignoring case; false if the parameter is missing */
+static bool
+is_param_no (const char *value)
+{
+  return uStringEqualIgnoreCase (value, "n") || uStringEqualIgnoreCase (value, "no");
+}
+
 int
 tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -3176,6 +3183,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   int gen_dir_created, log_dir_created, ext_dir_created;
   char *overwrite_exvol_file = NULL;
   bool donot_overwrite_exvol = false;
+  bool overwrite_config = true;
   bool extvol_file_exists = false;
 
   targetdir[0] = '\0';
@@ -3231,7 +3239,10 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   overwrite_config_file = nv_get_val (req, "overwrite_config_file");
   overwrite_exvol_file = nv_get_val (req, "overwrite_exvol_file");
 
-  if (overwrite_exvol_file != NULL && strcasecmp (overwrite_exvol_file, "no") == 0)
+  /* a missing overwrite_config_file means yes, for backward compatibility */
+  overwrite_config = !is_param_no (overwrite_config_file);
+
+  if (is_param_no (overwrite_exvol_file))
     {
       donot_overwrite_exvol = true;
     }
@@ -3330,8 +3341,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
     }
 
   /* copy config file to the directory and update config file */
-  if ((overwrite_config_file == NULL)    /* for backword compatibility */
-      || (strcasecmp (overwrite_config_file, "NO") != 0))
+  if (overwrite_config)
     {
       char strbuf[1024];
       FILE *infile = NULL;
@@ -3738,8 +3748,8 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
       rename (newfilename, oldfilename);
     }
 
-  if ((overwrite_config_file == NULL)    /* for backward compatibility */
-      || (strcasecmp (overwrite_config_file, "NO") != 0))
+  /* remove only the cubrid.conf written above */
+  if (overwrite_config)
     {
       char strbuf[COMPOSED_PATH_MAX];
 
