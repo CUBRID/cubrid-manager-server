@@ -65,6 +65,7 @@ fi
 SYSTEM_TYPE="$host_vendor-$host_os"
 MACHINE_TYPE="$host_cpu"
 export SYSTEM_TYPE MACHINE_TYPE
+AM_CONDITIONAL([BUILD_AIX], [case "$SYSTEM_TYPE" in *aix*) true ;; *) false ;; esac])
 
 case $SYSTEM_TYPE in
     *linux*) SYS_DEFS="-DGCC -DLINUX -D_GNU_SOURCE -DI386 -D_GLIBCXX_USE_CXX11_ABI=0"

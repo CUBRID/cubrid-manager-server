@@ -209,6 +209,8 @@ set(CUB_MANAGER_SOURCES
   ${CMS_SRC_DIR}/cm_db_user_sql.cpp
   ${CMS_SRC_DIR}/cm_arg_limit.cpp
   ${CMS_SRC_DIR}/cm_win_command_line.cpp
+  ${CMS_SRC_DIR}/cm_ha_add_nodes.cpp
+  ${CMS_SRC_DIR}/cm_ha_task_args.cpp
   )
 
 add_executable(cm_admin ${CM_ADMIN_SOURCES})

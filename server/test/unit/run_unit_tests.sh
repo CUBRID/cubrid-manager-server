@@ -28,7 +28,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 
 cxx=${CXX:-g++}
-flags="-std=gnu++11 -Wall -W -I$src"
+flags="-std=gnu++11 -Wall -W -I$src -I$src/../external/jsoncpp/include"
 
 # test name and the server sources it needs
 tests=(
@@ -41,6 +41,7 @@ tests=(
   "test_db_user_sql:cm_db_user_sql.cpp"
   "test_arg_limit:cm_arg_limit.cpp"
   "test_win_command_line:cm_win_command_line.cpp cm_arg_limit.cpp"
+  "test_ha_task_args:cm_ha_task_args.cpp ../external/jsoncpp/src/json_value.cpp ../external/jsoncpp/src/json_reader.cpp ../external/jsoncpp/src/json_writer.cpp"
 )
 
 status=0
