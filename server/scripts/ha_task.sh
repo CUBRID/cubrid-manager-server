@@ -2518,7 +2518,7 @@ ia_secret() {   # ia_secret <var> <question>: without echo
   printf -v "$1" '%s' "$ia_a"
   ia_a=""
 }
-ia_go() { ia_yn "Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0; }; }
+ia_go() { ia_yn "  Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0; }; }
 
 # ---- the node logins
 # ia_logout: the ControlMasters of a login whose job did not start (a job's watch closes its own)
@@ -2680,6 +2680,8 @@ ia_progress() {
               abandoned) tag="$C_Y[left as it is]$C_0" ;;
             esac
             ia_say "    $tag"
+            # the job marks a step undone after each of its undo lines: a later line of it may still fail
+            case $state in rollback_failed|rollback_not_tried) [ -z "${shown[$no:rolled_back]:-}" ] || ia_say "      Only part of this step was undone." ;; esac
             [ -z "$detail" ] || [ "$state" = done ] || [ "$state" = rolled_back ] || ia_wrap 6 "$detail" ;;
         esac
       done < <(tr '\t' '\037' < "$jd/steps")
@@ -2719,12 +2721,17 @@ ia_job() {
   ia_progress "$jd" "$act"
   while kill -0 "$IA_WPID" 2>/dev/null; do wait "$IA_WPID" 2>/dev/null; done
   trap ia_quit INT
-  ia_end "$jd"
+  ia_end "$jd" "$act"
 }
 ia_jobval() { sed -n "s/^$2=//p" "$1/job" 2>/dev/null | head -n 1; }
-ia_end() {   # the job's end as its job file says it
+ia_end() {   # ia_end <job dir> [action]: the job's end as its job file says it
   local jd=$1 st m e
   st=$(ia_jobval "$jd" status) m=$(ia_jobval "$jd" message) e=$(ia_jobval "$jd" error_action)
+  # the undo is asked next (ia_main): what is left on the nodes instead of the job's own advice
+  case ${2:-}:$st in
+    run:fail|run:cancelled|run:interrupted) e="The changes made by the steps that finished are still on the nodes." ;;
+    run:rollback_failed|rollback:rollback_failed) e="Some changes could not be undone and are still on the nodes." ;;
+  esac
   case $st in
     success) ia_say "  $C_G${C_B}Result: finished successfully.$C_0" ;;
     rolled_back) ia_say "  $C_Y${C_B}Result: the changes were undone.$C_0" ;;
@@ -2735,7 +2742,10 @@ ia_end() {   # the job's end as its job file says it
     *) ia_say "  $C_R${C_B}Result: the job ended with the status ${st:-unknown}.$C_0" ;;
   esac
   [ -z "$m" ] || [ "$st" = success ] || ia_wrap 2 "Reason: $m"
-  [ -z "$e" ] || [ "$st" = success ] || ia_wrap 2 "What to do: $e"
+  case ${2:-}:$st in
+    run:fail|run:cancelled|run:interrupted|run:rollback_failed|rollback:rollback_failed) ia_wrap 2 "$e" ;;
+    *) [ -z "$e" ] || [ "$st" = success ] || ia_wrap 2 "What to do: $e" ;;
+  esac
   [ "$st" = success ]
 }
 # ia_check_show <job dir>: the errors and the new warnings of a check stage
@@ -2911,6 +2921,13 @@ ia_check_node() {
   done
 }
 
+# ia_ask_dbs: the databases of a single server to put into HA (IA_DBS; the earlier answer is the default)
+ia_ask_dbs() {
+  local v
+  ia_say "  This server is not in HA yet. The databases on this server are: $(awk 'NF && $1 !~ /^#/ { printf "%s ", $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null)"
+  ia_askv v "  Which databases do you want to put into HA? Separate the names with spaces." "${IA_DBS[*]}" ia_dbs_ok "one or more database names separated by spaces"
+  read -r -a IA_DBS <<< "$v"
+}
 ia_main() {
   local a v s h r p u jd st info rc it f i
   IA_DBARGS=() IA_HS=() IA_EXROLE=()
@@ -2966,9 +2983,7 @@ ia_main() {
     # a single server: the databases to put into HA (asked, or asked again when the check refused them)
     [ "$st" = single ] && [ "$dbs_given" = 0 ] || return 1
     [ ${#IA_DBS[@]} -eq 0 ] || ia_yn "  Do you want to check this server again? You can keep or change the databases." y || return 1
-    ia_say "  This server is not in HA yet. The databases on this server are: $(awk 'NF && $1 !~ /^#/ { printf "%s ", $1 }' "$CUBRID_DATABASES/databases.txt" 2>/dev/null)"
-    ia_askv v "  Which databases do you want to put into HA? Separate the names with spaces." "${IA_DBS[*]}" ia_dbs_ok "one or more database names separated by spaces"
-    read -r -a IA_DBS <<< "$v"
+    ia_ask_dbs
   done
   IA_SRVST=$st IA_GROUP=$(ia_get "$info" ha_group)
   echo
