@@ -4160,7 +4160,7 @@ ts_load() {
   done < "$TS_FILE" 2>/dev/null
   [ $info = 1 ] && [ -n "$TS_TIME" ] && [ -n "$TS_BK" ] && [ -n "$TS_FREE" ] && [ -n "${key:-}" ] || return 1
   [ -n "$(kv "$TS_INFO" VERSION)" ] || return 1
-  printf -v now '%(%s)T' -1
+  now=$(date +%s)
   [ "$now" -ge "$TS_TIME" ] && [ $(( now - TS_TIME )) -le $TS_MAX_AGE ] || return 1
   [ "$key" = "$(ts_key)" ] || return 1
   return 0
@@ -4169,8 +4169,8 @@ ts_load() {
 # left out: the next checks read this server again)
 ts_save() {
   [ "$ACTION" = check_server ] || return 0
-  local tmp="$TS_FILE.$JOB.tmp" now db
-  printf -v now '%(%s)T' -1
+  local tmp="$TS_FILE.$BASHPID.tmp" now db
+  now=$(date +%s)
   if ( umask 077
        { echo "KEY $(ts_key)"; echo "TIME $now"; echo "BK $BK_PATH"; echo "FREE $1"
          for db in "${D[@]}"; do echo "DU $db ${DB_BYTES[$db]:-0}"; [ -z "${DB_EST[$db]:-}" ] || echo "USED $db ${DB_EST[$db]}"; done
@@ -4183,12 +4183,13 @@ ts_save() {
 }
 st_precheck() {
   local want_master=$MASTER_HOST
+  [ "$ACTION" != check_server ] || rm -f "$TS_FILE" 2>/dev/null
   MASTER_HOST=$L
   NODE_LOCAL[$L]=1
   local ts=0
   if ts_load; then
     ts=1; OUT=${TS_INFO%$'\n'}
-    log "this server: the check of $(printf '%(%T)T' "$TS_TIME") (check_server) is taken; its HA mode is read again"
+    log "this server: the check of check_server $(( $(date +%s) - TS_TIME )) s ago is taken; its HA mode is read again"
   else
     on_node "$L" 60 0 info || { fail precheck_failed "cannot read this server: $OUT"; return 1; }
   fi
