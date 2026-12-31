@@ -1,0 +1,10 @@
+{"task":"renamedb",
+"token":"",
+"dbname":"renameadvdb",
+"rename":"renamedadvdb",
+"exvolpath":"none",
+"advanced":"on",
+"volume":[{
+"$CUBRID_DATABASES/renameadvdb/renameadvdb":"$CUBRID_DATABASES/renameadvdb/renameadvdb/sub/renamedadvdb"}],
+"forcedel":"n",
+"test_note":"creation failed"}

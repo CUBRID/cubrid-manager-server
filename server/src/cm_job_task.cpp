@@ -4120,6 +4120,7 @@ tsRenameDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	      if (uCreateDir (v) != ERR_NO_ERROR)
 		{
 		  fclose (outfile);
+		  unlink (tmpfile);
 		  strcpy (_dbmt_error, v);
 		  return ERR_DIR_CREATE_FAIL;
 		}
