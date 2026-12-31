@@ -1565,7 +1565,7 @@ action_for() {
     node_script_missing) echo "Install a CUBRID package that has ha_task.sh in \$CUBRID/share/scripts/ha on the node" ;;
     version_mismatch) echo "Install the same CUBRID version on every node" ;;
     node_script_tampered) echo "Install the same CUBRID package on the node as on this server; if it is the same already, put back the package's ha_task.sh there and find out who changed it" ;;
-    node_script_unsafe) echo "Remove group and other write permission from the node script and its folders" ;;
+    node_script_unsafe) echo "Make the node script and its folders owned by the node's account or root, with no group or other write permission" ;;
     new_node_in_ha) echo "Use a server without HA settings as a new node" ;;
     db_path_conflict) echo "Give the database a folder of its own" ;;
     port_mismatch) echo "Use the same cubrid_port_id on every node" ;;
