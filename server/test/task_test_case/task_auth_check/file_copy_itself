@@ -32,6 +32,14 @@
   "test_note": "a directory cannot be copied to itself or to a directory under it: $CUBRID/tmp/authtest_copy_itself/new"
  },
  {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_hard_link",
+  "test_expect": "failure",
+  "test_note": "source and destination are the same file: $CUBRID/tmp/authtest_copy_hard_link/job.sh"
+ },
+ {
   "task": "viewlog",
   "token": "",
   "path": "$CUBRID/tmp/authtest_copy_itself/job.sh",

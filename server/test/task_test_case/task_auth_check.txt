@@ -23,7 +23,8 @@ file_exec_backup,success
 file_exec_private,success
 // copyfolder: never over an executable file, copies without execute bits (CBRD-27831)
 file_exec_copy,success
-// copyfolder: not onto the source itself nor into a directory under it (CBRD-29376)
+// copyfolder: not onto the source itself nor into a directory under it,
+// and no file onto a hard link of itself (CBRD-29376)
 file_copy_itself,success
 // createdb: cubrid.conf and extvol.spec in genvolpath, never into an executable file;
 // numpage and logsize 1, so that a regression does not create a database (CBRD-27831)

@@ -2078,6 +2078,8 @@ COPY_DIRS = {"authtest_copy_src": {"job.sh": 0o644},
              "authtest_copy_itself": {"job.sh": 0o644}}
 # a link to authtest_copy_itself
 COPY_ITSELF_LINK = "authtest_copy_itself_link"
+# a directory whose job.sh is a hard link to job.sh of authtest_copy_itself
+COPY_HARD_LINK_DIR = "authtest_copy_hard_link"
 # what the case creates with copyfolder
 COPY_NEW_DIRS = ("authtest_copy_new_exec", "authtest_copy_new_plain")
 
@@ -2087,7 +2089,7 @@ def remove_copy_dirs():
     if not CUBRID:
         # Not known yet: the paths would resolve against the current directory.
         return
-    for name in list(COPY_DIRS) + list(COPY_NEW_DIRS):
+    for name in list(COPY_DIRS) + list(COPY_NEW_DIRS) + [COPY_HARD_LINK_DIR]:
         shutil.rmtree(os.path.join(CUBRID, "tmp", name), ignore_errors=True)
     link = os.path.join(CUBRID, "tmp", COPY_ITSELF_LINK)
     if os.path.islink(link):
@@ -2095,7 +2097,7 @@ def remove_copy_dirs():
 
 
 def make_copy_dirs():
-    """Lay COPY_DIRS and COPY_ITSELF_LINK under $CUBRID/tmp (see there)."""
+    """Lay COPY_DIRS, COPY_ITSELF_LINK and COPY_HARD_LINK_DIR under $CUBRID/tmp (see there)."""
     remove_copy_dirs()
     for name, files in COPY_DIRS.items():
         directory = os.path.join(CUBRID, "tmp", name)
@@ -2109,6 +2111,9 @@ def make_copy_dirs():
             os.chmod(path, mode)
     os.symlink(os.path.join(CUBRID, "tmp", "authtest_copy_itself"),
                os.path.join(CUBRID, "tmp", COPY_ITSELF_LINK))
+    os.makedirs(os.path.join(CUBRID, "tmp", COPY_HARD_LINK_DIR))
+    os.link(os.path.join(CUBRID, "tmp", "authtest_copy_itself", "job.sh"),
+            os.path.join(CUBRID, "tmp", COPY_HARD_LINK_DIR, "job.sh"))
 
 
 # Directories of the file_exec_createdb case of task_auth_check, under
