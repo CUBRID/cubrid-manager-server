@@ -5480,11 +5480,17 @@ win_final_path (const std::string &path, std::string &final_path)
 }
 #endif
 
+#if !defined (WINDOWS)
+/* symbolic links followed in one path, as in the Linux kernel (MAXSYMLINKS) */
+#define MAX_SYMLINKS_FOLLOWED 40
+#endif
+
 /*
  * resolve_path () - the path the operating system really opens, so that
  *   another spelling cannot stand in for a protected file, a program
  *   directory ($CUBRID/bin, lib, java) or an allowed directory.
- *   Linux: symbolic links resolved (realpath).
+ *   Linux: symbolic links resolved (realpath), also a link whose target does
+ *   not exist yet.
  *   Windows: the name the file system gives the file (win_final_path ()), so
  *   that 8.3 short names (CM~1.PAS), trailing dots or spaces (cm.pass.), case,
  *   symbolic links and junctions all map to the same path.
@@ -5540,6 +5546,7 @@ resolve_path (const std::string &path)
 #else
   char buf[PATH_MAX];
   std::string head = path, tail;
+  int links = 0;
 
   while (realpath (head.c_str (), buf) == NULL)
     {
@@ -5550,6 +5557,25 @@ resolve_path (const std::string &path)
 	  return path;		/* relative, no ancestor left */
 	}
       std::string last = head.substr (pos + 1);
+
+      /*
+       * A symbolic link whose target does not exist: open () with O_CREAT
+       * creates the target, so go on with the target, not with the name of
+       * the link. More links than the kernel follows cannot be opened.
+       */
+      ssize_t len = last.empty () ? -1 : readlink (head.c_str (), buf, sizeof (buf));
+
+      if (len > 0)
+	{
+	  if (len >= (ssize_t) sizeof (buf) || ++links > MAX_SYMLINKS_FOLLOWED)
+	    {
+	      return path;
+	    }
+	  std::string target (buf, len);
+
+	  head = (target[0] == '/') ? target : head.substr (0, pos + 1) + target;
+	  continue;
+	}
 
       tail = tail.empty () ? last : last + "/" + tail;
       head = (pos == 0) ? "/" : head.substr (0, pos);
