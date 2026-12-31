@@ -166,7 +166,7 @@ main ()
 
   /* the arguments only the manager passes */
   const char *cms_only[] = { "job_dir", "ssh_config", "node_script_sha256", "dba_passwords_fd5", "db_accounts_fd5", "cms_port",
-			     "watch", "cp_dir", "interactive", "interface_version", "help", "node", "ssh_prepare", "ssh_classify"
+			     "watch", "cp_dir", "interactive", "input_file", "interface_version", "help", "node", "ssh_prepare", "ssh_classify"
 			   };
   for (const char *k : cms_only)
     {

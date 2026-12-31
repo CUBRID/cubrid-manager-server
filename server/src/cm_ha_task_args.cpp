@@ -51,7 +51,7 @@ ha_task_cms_arg (const string &arg)
 {
   static const char *args[] = { "--job-dir", "--ssh-config", "--node-script-sha256", "--dba-passwords-fd5",
 				"--db-accounts-fd5", "--cms-port", "--watch", "--cp-dir", "--interactive",
-				"--interface-version", "--help", "--node", "--ssh-prepare", "--ssh-classify"
+				"--input-file", "--interface-version", "--help", "--node", "--ssh-prepare", "--ssh-classify"
 			      };
   for (const char *a : args)
     {
