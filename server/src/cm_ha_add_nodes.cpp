@@ -17,7 +17,7 @@
  */
 
 /*
- * cm_ha_add_nodes.cpp - the manager side of adding HA nodes: it runs $CUBRID/share/cms/ha_task.sh and judges nothing of HA.
+ * cm_ha_add_nodes.cpp - the manager side of adding HA nodes: it runs $CUBRID/share/scripts/ha/ha_task.sh and judges nothing of HA.
  *
  * The script decides and checks everything about the nodes and the databases. The manager
  *   - turns the request into the script's arguments by one fixed rule (cm_ha_task_args.cpp): it knows no argument name,
@@ -77,7 +77,6 @@
 
 #include <openssl/evp.h>
 
-#include "cm_ha_script_hash.h"
 #include "cm_ha_task_args.h"
 
 using std::string;
@@ -298,7 +297,7 @@ namespace
 
   string script_path ()
   {
-    return cubrid_dir () + "/share/cms/ha_task.sh";
+    return cubrid_dir () + "/share/scripts/ha/ha_task.sh";
   }
 
 
@@ -482,40 +481,47 @@ namespace
   }
 
   /*
-   * One of the scripts of this build: "" when it is the built-in file and safe, else the error code
-   * (script_tampered, script_unsafe) with *why. The file is taken by its real path (links resolved); the folders
-   * above the real file and the folders above the path as it is written (where a link sits) are both checked.
-   * keep_fd: the descriptor the file was hashed through is handed back open, so that what was checked is what runs.
+   * The script on this server: "" when it is there and safe, else the error code (script_missing, script_unsafe)
+   * with *why. The file is taken by its real path (links resolved); the folders above the real file and the folders
+   * above the path as it is written (where a link sits) are both checked. *hash: its sha256, which the job compares
+   * with the script on each node. keep_fd: the descriptor the file was hashed through is handed back open, so that
+   * what was checked is what runs.
    */
-  string check_script (const string &path, const char *want, int *keep_fd, string *why)
+  string check_script (const string &path, int *keep_fd, string *hash, string *why)
   {
+    errno = 0;
     char *rp = realpath (path.c_str (), NULL);
+    int rp_errno = errno;
     string real = rp != NULL ? rp : "";
     free (rp);
     int fd = real.empty () ? -1 : open (real.c_str (), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
-    string hex;
     string code;
     group_facts g;
-    if (fd < 0 || fstat (fd, &st) != 0 || !S_ISREG (st.st_mode))
+    if (real.empty () && rp_errno == ENOENT)
       {
-	code = "script_tampered";
+	code = "script_missing";
 	*why = path + " is missing";
+      }
+    else if (fd < 0 || fstat (fd, &st) != 0)
+      {
+	code = "script_unsafe";
+	*why = path + " cannot be read";
+      }
+    else if (!S_ISREG (st.st_mode))
+      {
+	code = "script_unsafe";
+	*why = path + " is not a regular file";
       }
     else if (! (*why = unsafe_reason (real, st, st.st_uid, &g)).empty () || !safe_parents (real, st.st_uid, &g, why)
 	     || (real != path && !safe_parents (path, st.st_uid, &g, why)))
       {
 	code = "script_unsafe";
       }
-    else if (want[0] == '\0')
+    else if (!sha256_fd (fd, hash))
       {
-	code = "script_tampered";
-	*why = path + " was not part of the build of this manager";
-      }
-    else if (!sha256_fd (fd, &hex) || hex != want)
-      {
-	code = "script_tampered";
-	*why = path + " is not the file this manager was built with";
+	code = "script_unsafe";
+	*why = path + " cannot be read";
       }
     if (fd >= 0 && (keep_fd == NULL || !code.empty ()))
       {
@@ -1359,7 +1365,7 @@ namespace
     {
       { "local_ssh_missing", "Install the OpenSSH client (openssh-clients) on this server" },
       { "auth_failed", "Check the password. If it is right, ask the node's administrator whether the account is locked or may log in." },
-      { "script_tampered", "Put the package's file back on this server and find out how it changed." },
+      { "script_missing", "Install a CUBRID package that has ha_task.sh in $CUBRID/share/scripts/ha on this server." },
       { "script_unsafe", "Fix the owner or the permission on this server as the message says." },
       { "interface_mismatch", "Install the CUBRID package whose manager server and ha_task.sh belong together on this server." },
       { "login_timeout", "Find out why logins to the node are slow (sshd UseDNS, PAM), then try again" },
@@ -2481,10 +2487,11 @@ ha_job (Json::Value &request, Json::Value &response)
       return refuse_code ("invalid_request",
 			  "CUBRID is not set for the manager, or its path has characters this feature does not support");
     }
-  /* the script of this build only; ha_task.sh stays open and is run through this descriptor (C4), so what was checked
-     is what runs (the watch, the job and the helpers; the node calls and askpass run the installed file, checked here
-     and by the job on each node) */
-  string sc = check_script (script_path (), HA_TASK_SHA256, &script_fd, &why);
+  /* ha_task.sh stays open and is run through this descriptor (C4), so what was checked is what runs (the watch, the
+     job and the helpers; the node calls and askpass run the installed file, checked here and by the job on each node,
+     which compares each node's file with script_hash) */
+  string script_hash;
+  string sc = check_script (script_path (), &script_fd, &script_hash, &why);
   if (!sc.empty ())
     {
       return refuse_code (sc, why);
@@ -2725,7 +2732,7 @@ ha_job (Json::Value &request, Json::Value &response)
 	}
     }
   wipe (fd5.v);
-  vector<string> argv = ha_task_job_argv (action, dir, ls.cfg, ls.ctl_dir, HA_TASK_SHA256, std::to_string (sco.iCMS_port),
+  vector<string> argv = ha_task_job_argv (action, dir, ls.cfg, ls.ctl_dir, script_hash, std::to_string (sco.iCMS_port),
 					  fd5_flags, req_args);
   /* row 325: a rollback is noted in its job file right before its script starts (removed again when it does not
      start); a script that ends before it writes anything leaves the job as it was, and status says so

@@ -1,6 +1,6 @@
 # HA 노드 추가 — 스크립트 + 전용 CMS API 설계 (v4, 부록 3·3.8·3.9 = v5 구현)
 
-> **POC 범위(먼저 읽을 것)**: 원격 접속은 v5(OpenSSH, 설치형 노드 스크립트, 원인별 오류, 감시 셸, sha256 내장)를 따름(부록 3, 3.8). 스크립트는 `ha_task.sh` 파일 하나이고, 노드 동작·감시·askpass는 같은 파일을 모드(인자)로 골라 씀(3.10). 실패·취소 때는 자동으로 되돌리지 않고 멈춰서 보고함(3.9). 되돌리기·부분 실패·백업 원본 고르기 절에는 "POC: 꺼짐" 또는 "POC 범위 밖"을 붙였고, POC 문서로 옮기지 않음. ssh 대상 OS는 Rocky 8·9와 Ubuntu(OpenSSH 8.0~9.x).
+> **POC 범위(먼저 읽을 것)**: 원격 접속은 v5(OpenSSH, 설치형 노드 스크립트, 원인별 오류, 감시 셸, 노드 스크립트 sha256 비교)를 따름(부록 3, 3.8). 스크립트는 `ha_task.sh` 파일 하나이고, 노드 동작·감시·askpass는 같은 파일을 모드(인자)로 골라 씀(3.10). 실패·취소 때는 자동으로 되돌리지 않고 멈춰서 보고함(3.9). 되돌리기·부분 실패·백업 원본 고르기 절에는 "POC: 꺼짐" 또는 "POC 범위 밖"을 붙였고, POC 문서로 옮기지 않음. ssh 대상 OS는 Rocky 8·9와 Ubuntu(OpenSSH 8.0~9.x).
 
 싱글 DB를 HA로 바꾸고, HA에 슬레이브·레플리카를 여러 대 한 번에 추가하는 기능의 설계임. 동작은 셸 스크립트 하나에 넣고, CMS에는 그 스크립트만 부르는 얇은 전용 API를 둠. runscript는 쓰지 않음.
 
@@ -648,8 +648,8 @@ askpass까지 비밀번호를 넘기는 방법
 
 구조
 
-- CMS 패키지에 노드용 스크립트를 넣음. 12-23부터는 따로 두지 않고 `$CUBRID/share/cms/ha_task.sh` 하나를 노드 모드(`--node`)로 씀. askpass도 같은 파일(3.10)
-- L의 스크립트는 `ssh <노드> '<그 노드의 $CUBRID>/share/cms/ha_task.sh --node'`만 부름. 하위 명령과 인자는 표준 입력으로 보냄(3.8.3). 인자는 호스트·DB 이름·경로·숫자뿐이고 비밀번호는 없음
+- 노드용 스크립트는 패키지가 설치함. 12-23부터는 따로 두지 않고 `ha_task.sh` 하나를 노드 모드(`--node`)로 씀. askpass도 같은 파일(3.10). 12-31부터 엔진 패키지가 `$CUBRID/share/scripts/ha/ha_task.sh`에 설치함(3.11)
+- L의 스크립트는 `ssh <노드> '<그 노드의 $CUBRID>/share/scripts/ha/ha_task.sh --node'`만 부름. 하위 명령과 인자는 표준 입력으로 보냄(3.8.3). 인자는 호스트·DB 이름·경로·숫자뿐이고 비밀번호는 없음
 - L 자신의 노드 동작도 같은 `ha_task.sh --node`를 바로 부름(로컬·원격 같은 코드는 그대로 유지)
 - "노드 동작" 부분(`node_*` 함수)은 `ha_task.sh` 안의 노드 모드 구역에 있음. 작업 모드는 그 구역을 실행하지 않음
 
@@ -684,7 +684,7 @@ askpass까지 비밀번호를 넘기는 방법
 | 질문 | 답 | 근거 |
 |---|---|---|
 | CUBRID 배포판에 CMS가 늘 같이 들어가는지 | 공식 빌드는 늘 들어감. 엔진 저장소가 CMS를 하위 모듈(`cubridmanager`)로 두고 `WITH_CMSERVER` 기본값이 ON이며, tarball·shell·rpm이 같은 설치 규칙을 씀. 하위 모듈이 없을 때만 빠짐(소스에서 직접 빌드하는 경우) | 엔진 `CMakeLists.txt`(`option(WITH_CMSERVER … ON)`, `add_subdirectory(cubridmanager/server)`), `build.sh`(`without_cmserver`), `.gitmodules` |
-| 그래서 노드 스크립트를 엔진·CMS 중 어디에 둘지 | CMS 쪽. 노드 스크립트는 CMS가 떠 있을 필요가 없고 파일만 있으면 됨. CMS를 빼고 빌드한 노드는 `node_script_missing`으로 분명히 거절됨 | 위 |
+| 그래서 노드 스크립트를 엔진·CMS 중 어디에 둘지 | 12-31에 엔진 쪽으로 정함(3.11). 노드 스크립트는 CMS가 떠 있을 필요가 없고 파일만 있으면 됨. 파일이 없는 노드는 `node_script_missing`으로 분명히 거절됨 | 위 |
 | 비로그인 ssh에서 `$CUBRID` 찾기 | 지금 구현을 그대로 씀. 첫 접속(S2)에서 로그인 셸로 `$CUBRID`를 읽어(bash·sh는 `bash -l`, csh·tcsh는 그 셸로 값을 읽음: 지금의 `node_env_bootstrap`) 그 노드의 스크립트 경로를 정함. 노드 스크립트(`ha_task.sh --node`)는 시작할 때 자기 위치에서 `$CUBRID`를 정하고, `$CUBRID_DATABASES`·`LD_LIBRARY_PATH`는 같은 방법으로 로그인 환경에서 읽음 | `ha_task.sh`의 `node_env_bootstrap`, `on_node` |
 | 지금 원격 임시 파일을 어떻게 실행하는지 | `f=$(mktemp) && cat >"$f" && bash -l "$f" node …`: 파일을 실행 파일로 띄우지 않고 `bash`가 읽음. 그래서 /tmp가 noexec여도 영향 없음. 설치형으로 바뀌면 임시 파일 자체가 없어짐 | `on_node` |
 
@@ -696,8 +696,8 @@ askpass까지 비밀번호를 넘기는 방법
 
 패키징·설치 변경
 
-- `server/scripts/ha_task.sh` 하나를 `install(PROGRAMS … DESTINATION ${CMS_SHAREDIR}/cms)`에 넣음(12-23 전에는 `ha_node.sh`·`ha_askpass.sh`·`ha_watch.sh`를 따로 넣었음)
-- 빌드 때 그 sha256을 계산해 헤더를 만들고 cub_manager에 상수(`HA_TASK_SHA256`)로 넣음(3.6)
+- `ha_task.sh` 하나를 엔진 패키지가 `$CUBRID/share/scripts/ha`에 설치함(3.11). CMS 빌드는 스크립트를 설치하지 않음(12-23 전에는 `ha_node.sh`·`ha_askpass.sh`·`ha_watch.sh`를 CMS가 따로 넣었고, 12-31 전에는 CMS가 `share/cms`에 넣었음)
+- 빌드 때 계산하는 sha256 상수는 없음. CMS가 실행할 때마다 이 서버 파일의 sha256을 계산함(3.6)
 - `cm_ssh` 대상, libssh2·OpenSSL 빌드, 고지 설치를 뺌
 
 ### 3.5 ssh 원인별 오류
@@ -715,7 +715,7 @@ askpass까지 비밀번호를 넘기는 방법
 | `auth_failed` | 비밀번호가 틀림(또는 계정 잠김). 다시 시도하지 않음 | 로그인 실패("Permission denied") | C3 | 계정·비밀번호 확인. 잠김(faillock)이면 관리자에게 해제 요청 |
 | `remote_shell_failed` | 원격에서 sh·bash를 실행할 수 없음(로그인 셸이 nologin 등) | 로그인 뒤 첫 명령의 종료 코드 126·127 또는 출력 없음 | S2 | 그 계정의 로그인 셸 확인 |
 | `cubrid_not_found` | 그 계정에 CUBRID 환경이 없음 | 로그인 환경의 `$CUBRID`가 비었거나 `cubrid_rel` 없음 | S2 | CUBRID를 설치한 계정으로 다시 입력 |
-| `node_script_missing` | 노드 스크립트가 없음 | 종료 코드 127 / 파일 없음 | S2 | 그 노드의 CUBRID 패키지(CMS 포함) 확인 |
+| `node_script_missing` | 노드 스크립트가 없음 | 종료 코드 127 / 파일 없음 | S2 | 그 노드에 `share/scripts/ha/ha_task.sh`가 든 CUBRID 패키지를 설치 |
 | `node_script_version_mismatch` | 노드 스크립트 버전이 L과 다름 | 노드 `ha_task.sh`의 `SCRIPT_VERSION` | S2 | 같은 CUBRID 패키지로 맞춤 |
 | `node_script_tampered` | 노드 스크립트 sha256이 L의 기준값과 다름(버전은 같음) | 3.6 | S2 | 패키지 파일로 되돌리고 바뀐 경위 확인 |
 | `node_script_unsafe` | 노드 스크립트나 그 폴더를 다른 사용자가 쓸 수 있음 | 3.6 | S2 | 소유자·권한을 설치 상태로 되돌림 |
@@ -733,23 +733,23 @@ askpass까지 비밀번호를 넘기는 방법
 
 기준 값
 
-- 빌드할 때 `ha_task.sh`의 sha256을 계산해 cub_manager에 상수로 넣음(CMake가 헤더를 생성). 노드·감시·askpass도 같은 파일이므로 기준값은 하나임
-- 같은 서버의 파일(`SHA256SUMS` 등)에 두지 않음. 스크립트를 바꿀 수 있는 사람이 그 파일도 같이 바꿀 수 있기 때문임
+- CMS가 작업을 시작할 때마다 이 서버의 `ha_task.sh`를 소유자·권한 확인에 쓴 fd로 읽어 sha256을 계산함. 노드·감시·askpass도 같은 파일이므로 기준값은 하나임
+- 빌드할 때 넣는 상수는 없음(12-31에 뺌, 3.11). 각 노드의 `ha_task.sh`는 엔진 패키지가 설치한 파일이므로, 노드 파일이 이 서버 파일과 같은지만 비교함
 
 | 무엇을 | 어디서 | 언제 | 다르면 |
 |---|---|---|---|
-| `ha_task.sh`(L) | L의 CMS | C4 직전(스크립트를 띄우기 전), C3 직전(askpass로 쓰기 전) | `script_tampered`로 거절 |
+| `ha_task.sh`(L) | L의 CMS | C4 직전(스크립트를 띄우기 전), C3 직전(askpass로 쓰기 전) | 파일이 없으면 `script_missing`, 소유자·권한이 느슨하면 `script_unsafe`로 거절. 내용은 비교할 기준이 없음 |
 | 각 노드의 `ha_task.sh` | L의 스크립트가 `ssh`로 그 노드의 `sha256sum` 결과를 읽어 CMS가 넘긴 기준값과 비교 | S2 | `node_script_tampered`(버전이 다르면 `node_script_version_mismatch`) + 노드 이름 |
 | 백업 파일 전송(S10) | 받는 노드의 노드 동작 `recv`가 크기·sha256 비교(지금은 헬퍼가 원격 `sha256sum`으로 비교) | S10 끝 | `transfer_failed` |
-| 파일 권한 | L은 CMS, 노드는 S2 | 위와 같은 때 | 스크립트와 그 폴더(`share/cms`, `share`)가 설치 계정 소유가 아니거나 그룹·다른 사용자 쓰기가 있으면 `script_unsafe` / `node_script_unsafe` |
+| 파일 권한 | L은 CMS, 노드는 S2 | 위와 같은 때 | 스크립트와 그 폴더(`share/scripts/ha`, `share/scripts`, `share`)가 설치 계정 소유가 아니거나 그룹·다른 사용자 쓰기가 있으면 `script_unsafe` / `node_script_unsafe` |
 
 - 권한 규칙(파일과 `/`까지의 모든 상위 폴더): 소유자는 그 계정 또는 root. 다른 사용자 쓰기는 언제나 거절. 그룹 쓰기는 그 그룹이 스크립트 파일 소유자의 기본 그룹이고 그 그룹에 다른 사용자가 없을 때만 받아들임(그룹 DB의 보조 멤버가 없고, 다른 계정의 기본 그룹도 아님). 공식 패키지가 `$CUBRID/share`를 775로 깔기 때문임. 조건이 안 맞으면 문구에 폴더·권한과 할 일(`chmod g-w <폴더>`)을 넣어 거절함. 계정 DB를 다 보여 주지 않는 설정(LDAP 등)에서는 "다른 계정의 기본 그룹" 확인이 `getent passwd`가 보여 주는 계정까지만 됨
-- 기준값은 CMS가 스크립트 인자로 넘김(`--node-script-sha256 <값>`). 스크립트가 바뀌었으면 C4에서 이미 거절됐으므로 넘긴 값을 믿을 수 있음
+- 기준값은 CMS가 스크립트 인자로 넘김(`--node-script-sha256 <값>`). 값은 CMS가 확인한 fd에서 계산한 것이고, 작업도 그 fd로 실행되므로 넘긴 값과 실행되는 파일이 같음
 - `sha256sum`은 coreutils에 들어 있어 대상 OS 모두에 있음(OS 11개 실측에서 원격 `sha256sum` 비교가 모두 됨. 대상 목록이 확정되면 그 목록과 다시 맞춤)
 
 한계
 
-- cub_manager 바이너리까지 바꿀 수 있는 공격자는 막지 못함(서명이 아니라 바이너리에 넣은 해시라서). 그 수준은 패키지 서명이나 OS 파일 무결성 도구(AIDE, IMA 등)의 영역임
+- 이 서버의 `ha_task.sh` 내용이 바뀐 것은 잡지 못함(기준값이 그 파일 자체의 해시라서). 소유자·권한 확인으로 다른 사용자가 바꾸는 것만 막음. 그 이상은 패키지 서명이나 OS 파일 무결성 도구(AIDE, IMA 등)의 영역임
 - 확인과 실행 사이의 틈은 권한 확인으로 줄일 뿐 0이 아님(같은 계정이나 root는 그 사이에 바꿀 수 있음)
 - 원격 노드의 확인도 그 노드의 `sha256sum`과 셸을 믿는 것임
 
@@ -898,12 +898,12 @@ C3 `cms_login`(노드마다, 노드끼리는 병렬)
 
 | 차례 | 하는 일 | 제한 | 실패 코드 |
 |---|---|---|---|
-| 0 | L의 `ssh`·`ssh-keyscan`·`ssh-keygen`·`setsid` 확인, `ha_task.sh`(askpass로 씀) 해시·권한 확인 | — | `local_ssh_missing`, `script_tampered`, `script_unsafe` |
+| 0 | L의 `ssh`·`ssh-keyscan`·`ssh-keygen`·`setsid` 확인, `ha_task.sh`(askpass로 씀) 있음·권한 확인 | — | `local_ssh_missing`, `script_missing`, `script_unsafe` |
 | 1 | 새 ControlPath 폴더, 길이 확인, 옛 실행 폴더 마스터 `-O exit` | — | `controlpath_too_long` |
 | 2 | 이름 풀기 | — | `name_unresolved` |
 | 3 | `ssh-keyscan -T 10`, 화면 지문과 같은 키 한 줄만 작업 `known_hosts`에, 그 키 종류로 `HostKeyAlgorithms` 고정. 키를 못 받으면 포트에 직접 접속해 거부·시간 초과를 가림 | 12초 | `port_refused`, `port_timeout`, `hostkey_mismatch` |
 | 4 | 허용 인증 방법 확인(`PreferredAuthentications=none`, `BatchMode=yes`). password가 있으면 그것, 없으면 keyboard-interactive 하나만 | 12초 | `no_password_auth` |
-| 5 | FIFO(`<작업 폴더>/pw.<임의 16자>`, 0600), `ssh -M -N -f`를 제어 터미널 없이(`SSH_ASKPASS=<$CUBRID>/share/cms/ha_task.sh`, `HA_TASK_MODE=askpass`, `SSH_ASKPASS_REQUIRE=force`, `DISPLAY=x`, `HA_ASKPASS_FIFO`). 명령줄 `-o`로 `ControlMaster=yes`, `ControlPersist=yes`, `BatchMode=no`, 고른 방법 하나, `NumberOfPasswordPrompts=1`만 덮어씀 | — | — |
+| 5 | FIFO(`<작업 폴더>/pw.<임의 16자>`, 0600), `ssh -M -N -f`를 제어 터미널 없이(`SSH_ASKPASS=<$CUBRID>/share/scripts/ha/ha_task.sh`, `HA_TASK_MODE=askpass`, `SSH_ASKPASS_REQUIRE=force`, `DISPLAY=x`, `HA_ASKPASS_FIFO`). 명령줄 `-o`로 `ControlMaster=yes`, `ControlPersist=yes`, `BatchMode=no`, 고른 방법 하나, `NumberOfPasswordPrompts=1`만 덮어씀 | — | — |
 | 6 | FIFO를 `O_WRONLY|O_NONBLOCK`으로 엶(ENXIO면 기한 안에서 다시). 붙으면 비밀번호를 한 번 쓰고 닫음. ssh가 askpass를 부르지 않고 끝나면 기다리지 않고 원인을 가림. 기한 넘으면 ssh 프로세스 그룹을 끝냄 | 20초 | `auth_failed`, `port_timeout`, `ssh_failed` 등 |
 | 7 | 비밀번호를 준 뒤 askpass가 한 번 더 붙으면(일회용 코드, 만료 비밀번호 변경) 답하지 않고 ssh를 끝냄(FIFO는 ssh가 끝날 때까지 남겨 둠) | — | `auth_failed`(문구에 "비밀번호 말고 다른 것을 물음") |
 | 8 | FIFO 삭제, 메모리의 비밀번호 지움, `-O check` | 5초 | `auth_failed` |
@@ -915,9 +915,10 @@ C4 앞 확인과 실행
 
 | 무엇을 | 방법 | 다르면 |
 |---|---|---|
-| `ha_task.sh` sha256 | cub_manager 상수(CMake가 server/scripts에서 헤더 생성)와 비교 | `script_tampered` |
+| `ha_task.sh` 있음 | 실제 경로(링크를 따라간 경로)의 일반 파일 | 없으면 `script_missing`, 읽을 수 없거나 일반 파일이 아니면 `script_unsafe` |
+| `ha_task.sh` sha256 | 확인한 fd로 계산해 `--node-script-sha256`으로 넘김(노드 파일과 비교하는 기준값) | — |
 | 소유자·권한 | 파일과 `/`까지 모든 상위 폴더가 CMS 계정 또는 root 소유, 그룹·다른 사용자 쓰기 없음 | `script_unsafe` |
-| 확인과 실행 사이 틈 | `ha_task.sh`는 CMS가 연 fd로 해시하고 그 fd로 실행(감시는 `/dev/fd/4`, 작업은 `/dev/fd/3`, 같은 파일). 스크립트는 `$0`으로 자기 위치를 찾지 않음(`$CUBRID/share/cms` 고정) | — |
+| 확인과 실행 사이 틈 | `ha_task.sh`는 CMS가 연 fd로 해시하고 그 fd로 실행(감시는 `/dev/fd/4`, 작업은 `/dev/fd/3`, 같은 파일). 스크립트는 `$0`으로 자기 위치를 찾지 않음(`$CUBRID/share/scripts/ha` 고정) | — |
 
 감시 셸 `ha_task.sh --watch`(스크립트 쪽이 작성, CMS가 띄움)
 
@@ -929,7 +930,7 @@ C4 앞 확인과 실행
 
 원격 실행(`on_node`)
 
-- 명령 문자열은 고정: `ssh -F "$SSH_CONFIG" -T <host> '<노드의 $CUBRID>/share/cms/ha_task.sh --node'`. 하위 명령과 인자는 표준 입력 앞부분에 보냄: 첫 값은 인자 개수, 그다음 인자마다 NUL로 끝남. `recv`의 파일 내용은 그 뒤에 이어짐. 원격 로그인 셸(csh·tcsh 포함)이 인자를 해석하지 않음
+- 명령 문자열은 고정: `ssh -F "$SSH_CONFIG" -T <host> '<노드의 $CUBRID>/share/scripts/ha/ha_task.sh --node'`. 하위 명령과 인자는 표준 입력 앞부분에 보냄: 첫 값은 인자 개수, 그다음 인자마다 NUL로 끝남. `recv`의 파일 내용은 그 뒤에 이어짐. 원격 로그인 셸(csh·tcsh 포함)이 인자를 해석하지 않음
 - 노드의 `$CUBRID`는 S2 첫 확인(로그인 셸로 읽은 값, 3.4)으로 정함
 - 호출 전 `-O check`. 실패면 그 호출은 하지 않고 바로 `connection_lost`
 - 결과는 지금처럼 `@@BEGIN` / `@@END <종료 코드>` 사이만 읽음. 표준 오류는 따로 받아 마지막 한 줄을 오류 문구로 씀
@@ -1009,13 +1010,30 @@ POC 범위에서는 되돌리기·부분 실패 처리를 빼고, 무슨 오류�
 | 모드 | 고르는 법 | 누가 실행 | 하는 일(전과 같음) |
 |---|---|---|---|
 | askpass | 환경 변수 `HA_TASK_MODE=askpass`(ssh는 askpass에 프롬프트만 인자로 주므로 인자로 고를 수 없음) | L의 ssh(`SSH_ASKPASS`) | `HA_ASKPASS_FIFO`를 20초 안에 한 번 읽어 출력 |
-| 노드 | 첫 인자 `--node` | 노드의 sshd(`ssh <노드> '<$CUBRID>/share/cms/ha_task.sh --node'`), L은 `bash <$CUBRID>/share/cms/ha_task.sh --node` | 표준 입력의 호출 하나(`--job <uuid> <동작> <인자…>`) |
+| 노드 | 첫 인자 `--node` | 노드의 sshd(`ssh <노드> '<$CUBRID>/share/scripts/ha/ha_task.sh --node'`), L은 `bash <$CUBRID>/share/scripts/ha/ha_task.sh --node` | 표준 입력의 호출 하나(`--job <uuid> <동작> <인자…>`) |
 | 감시 | 첫 인자 `--watch` | CMS(`/dev/fd/4 --watch --ssh-config … --cp-dir … -- <작업 인자>`) | 작업을 자식으로 실행(`bash /dev/fd/3 <작업 인자>`), 끝나면 노드 로그아웃·hs 폴더 삭제·`interrupted` 표시 |
 | 작업 | 그 밖(첫 인자 `plan`·`run`·`rollback`·`cleanup`) | 감시 | 지금까지의 `ha_task.sh` |
 
-- 바뀌지 않은 것: 동작, 응답 필드, 상태값, 오류 코드(`node_script_missing`·`node_script_version_mismatch`·`node_script_tampered`·`node_script_unsafe`는 노드의 파일 확인에서, `script_tampered`·`script_unsafe`는 L의 파일 확인에서 그대로 나옴), CMS 태스크 `ha_task` 요청 형식, 작업 폴더의 `steps`·`inflight` 형식과 노드 동작 이름, 노드 프로세스 구조(sshd → 스크립트 한 단계), 감시가 작업의 부모인 것
+- 바뀌지 않은 것: 동작, 응답 필드, 상태값, 오류 코드(`node_script_missing`·`node_script_version_mismatch`·`node_script_tampered`·`node_script_unsafe`는 노드의 파일 확인에서, `script_tampered`·`script_unsafe`는 L의 파일 확인에서 그대로 나옴. 12-31에 `script_tampered`는 `script_missing`으로 바뀜, 3.11), CMS 태스크 `ha_task` 요청 형식, 작업 폴더의 `steps`·`inflight` 형식과 노드 동작 이름, 노드 프로세스 구조(sshd → 스크립트 한 단계), 감시가 작업의 부모인 것
 - 바뀐 것
-  - 해시 상수는 `HA_TASK_SHA256` 하나. CMS가 C4 전에 그 파일 하나를 확인하고, 연 fd를 감시(fd 4)와 작업(fd 3)에 넘김. 노드 확인(S2)은 노드의 `ha_task.sh`를 이 값과 비교하고 `SCRIPT_VERSION` 줄을 읽음
+  - 해시 상수는 `HA_TASK_SHA256` 하나(12-31에 뺌, 3.11). CMS가 C4 전에 그 파일 하나를 확인하고, 연 fd를 감시(fd 4)와 작업(fd 3)에 넘김. 노드 확인(S2)은 노드의 `ha_task.sh`를 이 값과 비교하고 `SCRIPT_VERSION` 줄을 읽음
   - 문구의 파일 이름: `…/ha_node.sh is missing` → `…/ha_task.sh is missing` 등. "cannot start <경로>/ha_task.sh" 모양은 그대로
   - 노드에서 보이는 명령 줄: `…/ha_node.sh` → `…/ha_task.sh --node`
   - ssh 로그인 환경에 `HA_TASK_MODE=askpass`가 더해짐(작업 환경에서는 `HA_ASKPASS_FIFO`와 같이 지움)
+
+### 3.11 스크립트는 엔진이 설치, 빌드 해시 없음(12-31)
+
+- 설치 위치: `$CUBRID/share/scripts/ha/ha_task.sh`(옛 `ha_make_slavedb.sh`와 같은 폴더). 엔진 소스 `contrib/scripts/ha/ha_task.sh`를 엔진 패키지가 설치함. CMS 빌드는 스크립트를 설치하지 않음
+- 빌드 해시 없음: `HA_TASK_SHA256`, 생성 헤더(`cm_ha_script_hash.h`), `cmake/ha_script_hash.cmake`, `Makefile.am`의 해시 규칙을 뺌
+- CMS의 이 서버 파일 확인(C3 직전, C4 직전)
+
+| 확인 | 결과 |
+|---|---|
+| 파일이 없음(링크 대상이 없음 포함) | `script_missing` |
+| 읽을 수 없음, 일반 파일이 아님 | `script_unsafe` |
+| 파일과 `/`까지 상위 폴더의 소유자·권한(3.6 권한 규칙) | `script_unsafe` |
+| 통과 | 그 fd로 sha256을 계산해 `--node-script-sha256`으로 넘기고, 같은 fd로 실행 |
+
+- 노드 확인(S2)은 전과 같음: 각 노드의 `ha_task.sh`를 넘긴 값과 비교해 `node_script_tampered`, 없으면 `node_script_missing`, 권한이 느슨하면 `node_script_unsafe`
+- 없어진 코드: `script_tampered`
+- 한계: 이 서버의 파일 내용이 바뀐 것은 잡지 못함(3.6 한계)
