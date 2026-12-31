@@ -29,6 +29,10 @@
  *   A copy is written under the same rules: never into an executable file,
  *   and a new copy gets the mode of the original without its execute bits.
  *
+ *   copyfolder does not copy a directory onto itself or into a directory
+ *   under it (ut_check_copy_dirs ()), and no file is copied onto itself
+ *   (CBRD-29376).
+ *
  *   Build and run with run_unit_tests.sh in this directory; it needs no
  *   CUBRID build.
  */
@@ -345,6 +349,90 @@ test_copy_file (void)
   check (err[0] == '\0', "a missing original: no reason is set");
 }
 
+/* a copy of same_src.conf to `dest`, the same file, is refused and the file is left as it was */
+static void
+check_same_file (const char *dest, const char *what)
+{
+  char err[512] = "";
+  std::string expect_err = "source and destination are the same file: " + work_path (dest);
+
+  check (copy_file ("same_src.conf", dest, err, sizeof (err)) == CONTENT_WRITE_SAME_FILE, what);
+  check (expect_err == err, what);
+  check (file_text (work_path ("same_src.conf")) == FIXTURE_TEXT, what);
+  check (file_mode (work_path ("same_src.conf")) == 0640, what);
+}
+
+/* a file is not copied onto itself, which would empty it (CBRD-29376) */
+static void
+test_copy_same_file (void)
+{
+  make_file ("same_src.conf", 0640);
+  if (link (work_path ("same_src.conf").c_str (), work_path ("same_hard.conf").c_str ()) != 0
+      || symlink (work_path ("same_src.conf").c_str (), work_path ("same_sym.conf").c_str ()) != 0)
+    {
+      perror (work_dir);
+      exit (2);
+    }
+
+  check_same_file ("same_src.conf", "a copy to the same name is refused");
+  check_same_file ("same_hard.conf", "a copy to a hard link of the source is refused");
+  check_same_file ("same_sym.conf", "a copy to a symbolic link to the source is refused");
+  check (copy_file ("same_src.conf", "same_src.conf", NULL, 0) == CONTENT_WRITE_SAME_FILE,
+	 "a copy to the same name without a buffer for the reason is refused");
+
+  /* another file with the same contents is not the same file */
+  make_file ("same_other.conf", 0640);
+  check (copy_file ("same_src.conf", "same_other.conf", NULL, 0) == CONTENT_WRITE_OK,
+	 "a copy to another file with the same contents is written");
+  check (file_text (work_path ("same_other.conf")) == FIXTURE_TEXT, "another file with the same contents: copied");
+}
+
+/* ut_check_copy_dirs () on `src` and `dest`, both under work_dir */
+static void
+check_copy_dirs (const char *src, const char *dest, bool allowed, const char *what)
+{
+  char err[512] = "";
+  std::string expect_err;
+
+  if (!allowed)
+    {
+      expect_err = "a directory cannot be copied to itself or to a directory under it: " + work_path (dest);
+    }
+  check (ut_check_copy_dirs (work_path (src).c_str (), work_path (dest).c_str (), err, sizeof (err)) == allowed, what);
+  check (expect_err == err, what);
+}
+
+/* copyfolder: not onto the source itself nor into a directory under it (CBRD-29376) */
+static void
+test_copy_dirs (void)
+{
+  if (mkdir (work_path ("tree").c_str (), 0755) != 0 || mkdir (work_path ("tree/sub").c_str (), 0755) != 0
+      || mkdir (work_path ("tree2").c_str (), 0755) != 0
+      || symlink (work_path ("tree").c_str (), work_path ("tree_link").c_str ()) != 0)
+    {
+      perror (work_dir);
+      exit (2);
+    }
+
+  check_copy_dirs ("tree", "tree", false, "the same directory is refused");
+  check_copy_dirs ("tree", "tree/", false, "the same directory with a trailing slash is refused");
+  check_copy_dirs ("tree", "tree/.", false, "the same directory through . is refused");
+  check_copy_dirs ("tree", "tree2/../tree", false, "the same directory through .. is refused");
+  check_copy_dirs ("tree", "tree_link", false, "a link to the source is refused");
+  check_copy_dirs ("tree_link", "tree", false, "a source that is a link to the destination is refused");
+  check_copy_dirs ("tree", "tree/sub", false, "a directory under the source is refused");
+  check_copy_dirs ("tree", "tree/new", false, "a new directory under the source is refused");
+  check_copy_dirs ("tree", "tree/new/deep", false, "a new directory deep under the source is refused");
+  check_copy_dirs ("tree", "tree_link/new", false, "a new directory under a link to the source is refused");
+  check_copy_dirs ("tree", "new/../tree/new", false, "a new directory under the source through a missing one is refused");
+
+  check_copy_dirs ("tree", "tree2", true, "a directory whose name starts with the source name is allowed");
+  check_copy_dirs ("tree", "tree_new", true, "a new directory next to the source is allowed");
+  check_copy_dirs ("tree", "tree/../new", true, "a new directory reached through the source is allowed");
+  check_copy_dirs ("tree/sub", "tree", true, "the parent of the source is allowed");
+  check_copy_dirs ("no_such_dir", "no_such_dir", true, "a missing source is left to the copy");
+}
+
 int
 main (void)
 {
@@ -360,6 +448,8 @@ main (void)
   test_written ();
   test_executable_file ();
   test_copy_file ();
+  test_copy_same_file ();
+  test_copy_dirs ();
 
   if (failures == 0)
     {

@@ -13781,8 +13781,18 @@ ts_copy_folder (nvplist *req, nvplist *res, char *_dbmt_error)
       return ERR_PARAM_MISSING;
     }
 
+  /* folder_copy () trims the paths: check the ones it will use */
+  ut_trim (src_dir);
+  ut_trim (dest_dir);
+
   if (!is_authorized_dirname (src_dir, FOR_READ, _dbmt_error)
       || !is_authorized_dirname (dest_dir, FOR_WRITE, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
+  /* before folder_copy (), which creates dest_dir */
+  if (!ut_check_copy_dirs (src_dir, dest_dir, _dbmt_error, DBMT_ERROR_MSG_SIZE))
     {
       return ERR_WITH_MSG;
     }

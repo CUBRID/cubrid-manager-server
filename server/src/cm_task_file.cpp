@@ -39,6 +39,8 @@
 #include "cm_task_file.h"
 
 #define EXECUTABLE_FILE_ERROR "writing to an executable file is not allowed"
+#define SAME_FILE_ERROR "source and destination are the same file"
+#define COPY_INTO_ITSELF_ERROR "a directory cannot be copied to itself or to a directory under it"
 
 #if defined (WINDOWS)
 /* large enough for the long names GetFinalPathNameByHandle () returns */
@@ -200,6 +202,35 @@ handle_is_executable (HANDLE h)
 #endif
 
 /*
+ * is_same_open_file () - `fd1` and `fd2` are open on the same file, whatever
+ *   name each was opened by (a hard link, a symbolic link). Returns 1 if so,
+ *   0 if not, -1 if it is not known.
+ */
+static int
+is_same_open_file (int fd1, int fd2)
+{
+#if defined (WINDOWS)
+  BY_HANDLE_FILE_INFORMATION info1, info2;
+
+  if (!GetFileInformationByHandle ((HANDLE) _get_osfhandle (fd1), &info1)
+      || !GetFileInformationByHandle ((HANDLE) _get_osfhandle (fd2), &info2))
+    {
+      return -1;
+    }
+  return (info1.dwVolumeSerialNumber == info2.dwVolumeSerialNumber
+	  && info1.nFileIndexHigh == info2.nFileIndexHigh && info1.nFileIndexLow == info2.nFileIndexLow) ? 1 : 0;
+#else
+  struct stat st1, st2;
+
+  if (fstat (fd1, &st1) != 0 || fstat (fd2, &st2) != 0)
+    {
+      return -1;
+    }
+  return (st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino) ? 1 : 0;
+#endif
+}
+
+/*
  * How open_non_executable_for_write () writes the file on Windows: text mode
  * turns "\n" into "\r\n", as fopen (path, "w") does; a copy needs the bytes
  * as they are. Linux makes no difference.
@@ -227,12 +258,19 @@ typedef enum
  *   on `path` before opening, so that no executable file is created, and on
  *   the name of the opened file, before it is truncated. `create_mode` is
  *   not used. `format` picks text or binary mode (T_WRITE_FORMAT).
+ *
+ *   `src_fp` is the open file whose contents will be written, or NULL. If
+ *   `path` is that same file, truncating it would lose the contents before
+ *   they are read, so it is refused and left as it is
+ *   (CONTENT_WRITE_SAME_FILE, with the reason in err_buf). The two open files
+ *   are compared, so no other file can take the place of `path` in between.
  */
 static T_CONTENT_WRITE_RESULT
-open_non_executable_for_write (const char *path, unsigned int create_mode, T_WRITE_FORMAT format, FILE **fp,
-			       char *err_buf, size_t err_size)
+open_non_executable_for_write (const char *path, unsigned int create_mode, T_WRITE_FORMAT format, FILE *src_fp,
+			       FILE **fp, char *err_buf, size_t err_size)
 {
   int fd;
+  int same_file;
   FILE *outfile;
 
   *fp = NULL;
@@ -269,6 +307,18 @@ open_non_executable_for_write (const char *path, unsigned int create_mode, T_WRI
       return CONTENT_WRITE_EXECUTABLE;
     }
 
+  same_file = (src_fp != NULL) ? is_same_open_file (_fileno (src_fp), fd) : 0;
+  if (same_file != 0)
+    {
+      _close (fd);
+      if (same_file < 0)
+	{
+	  return CONTENT_WRITE_OPEN_FAIL;
+	}
+      set_path_reason (err_buf, err_size, SAME_FILE_ERROR, path);
+      return CONTENT_WRITE_SAME_FILE;
+    }
+
   if (_chsize_s (fd, 0) != 0)
     {
       _close (fd);
@@ -302,6 +352,18 @@ open_non_executable_for_write (const char *path, unsigned int create_mode, T_WRI
       close (fd);
       set_path_reason (err_buf, err_size, EXECUTABLE_FILE_ERROR, path);
       return CONTENT_WRITE_EXECUTABLE;
+    }
+
+  same_file = (src_fp != NULL) ? is_same_open_file (fileno (src_fp), fd) : 0;
+  if (same_file != 0)
+    {
+      close (fd);
+      if (same_file < 0)
+	{
+	  return CONTENT_WRITE_OPEN_FAIL;
+	}
+      set_path_reason (err_buf, err_size, SAME_FILE_ERROR, path);
+      return CONTENT_WRITE_SAME_FILE;
     }
 
   /* fopen ("w") does not truncate anything but a regular file either (a FIFO, /dev/null) */
@@ -341,7 +403,7 @@ open_non_executable_for_write (const char *path, unsigned int create_mode, T_WRI
 T_CONTENT_WRITE_RESULT
 ut_open_for_content_write (const char *path, FILE **fp, char *err_buf, size_t err_size)
 {
-  return open_non_executable_for_write (path, 0644, WRITE_AS_TEXT, fp, err_buf, err_size);
+  return open_non_executable_for_write (path, 0644, WRITE_AS_TEXT, NULL, fp, err_buf, err_size);
 }
 
 /*
@@ -410,6 +472,10 @@ ut_is_executable_file (const char *path, char *err_buf, size_t err_size)
  *   executable on the server. An existing `dest` keeps its mode. The bytes
  *   are copied as they are (binary mode on Windows).
  *
+ *   A `dest` that is `src` itself, by the same name or through a link, is
+ *   refused and left as it is (CONTENT_WRITE_SAME_FILE, with the reason in
+ *   err_buf).
+ *
  *   CONTENT_WRITE_OPEN_FAIL: `src` could not be read or `dest` could not be
  *   written; err_buf is not changed. A `dest` that was written only in part
  *   is removed, as file_copy () does.
@@ -444,7 +510,7 @@ ut_copy_file (const char *src, const char *dest, char *err_buf, size_t err_size)
       return CONTENT_WRITE_OPEN_FAIL;
     }
 
-  result = open_non_executable_for_write (dest, mode, WRITE_AS_BINARY, &outfile, err_buf, err_size);
+  result = open_non_executable_for_write (dest, mode, WRITE_AS_BINARY, infile, &outfile, err_buf, err_size);
   if (result != CONTENT_WRITE_OK)
     {
       fclose (infile);
@@ -547,6 +613,117 @@ same_dir (const std::string &a, const std::string &b)
 #else
   return a == b;
 #endif
+}
+
+/*
+ * resolve_dir () - the directory `path` leads to once every missing part of
+ *   it is created, as uCreateDir () does. The parts that exist are resolved by
+ *   ut_get_real_path (); a missing part is kept as written, and a ".." after
+ *   it leads back to where it would be created.
+ */
+static std::string
+resolve_dir (const std::string &path)
+{
+#if defined (WINDOWS)
+  const char *separators = "/\\";
+#else
+  const char *separators = "/";
+#endif
+  std::string real;
+  size_t start;
+
+  if (ut_get_real_path (path.c_str (), real))
+    {
+      return real;
+    }
+
+  /* the root: "/", on Windows also "C:\" or the "\\" of a UNC path */
+  start = path.find_first_not_of (separators);
+#if defined (WINDOWS)
+  if (start == 0 && path.size () >= 3 && path[1] == ':')
+    {
+      start = 3;
+    }
+#endif
+  if (start == std::string::npos)
+    {
+      return path;
+    }
+  real = path.substr (0, start);
+
+  while (start < path.size ())
+    {
+      size_t end = path.find_first_of (separators, start);
+      std::string part = path.substr (start, (end == std::string::npos) ? std::string::npos : end - start);
+
+      if (part == "..")
+	{
+	  real = parent_of (real);
+	}
+      else if (!part.empty () && part != ".")
+	{
+	  std::string next = real;
+	  std::string resolved;
+
+	  if (!next.empty () && next.find_last_of (separators) != next.size () - 1)
+	    {
+	      next += separators[0];
+	    }
+	  next += part;
+	  real = ut_get_real_path (next.c_str (), resolved) ? resolved : next;
+	}
+      if (end == std::string::npos)
+	{
+	  break;
+	}
+      start = end + 1;
+    }
+  return real;
+}
+
+/*
+ * ut_check_copy_dirs () - copyfolder may copy the tree `src_dir` into
+ *   `dest_dir`: `dest_dir` is neither `src_dir` nor a directory under it.
+ *
+ *   Copying a directory onto itself empties every file, as the destination
+ *   is truncated before the source is read; copying it into a directory under
+ *   it never ends, as the copy keeps finding what it has just created. The
+ *   real paths are compared, so a link, "." or ".." does not hide it.
+ *   `dest_dir` does not have to exist. A `src_dir` that does not exist is not
+ *   refused here: the copy itself fails.
+ *
+ *   false: refused, with the reason in err_buf.
+ */
+bool
+ut_check_copy_dirs (const char *src_dir, const char *dest_dir, char *err_buf, size_t err_size)
+{
+  std::string real_src;
+  std::string dir;
+
+  if (src_dir == NULL || dest_dir == NULL || !ut_get_real_path (src_dir, real_src))
+    {
+      return true;
+    }
+
+  /* `dest_dir` and every directory above it */
+  dir = resolve_dir (dest_dir);
+  while (!dir.empty ())
+    {
+      std::string parent;
+
+      if (same_dir (dir, real_src))
+	{
+	  set_path_reason (err_buf, err_size, COPY_INTO_ITSELF_ERROR, dest_dir);
+	  return false;
+	}
+      parent = parent_of (dir);
+      if (parent == dir)
+	{
+	  break;
+	}
+      dir = parent;
+    }
+  return true;
 }
 
 #if !defined (WINDOWS)

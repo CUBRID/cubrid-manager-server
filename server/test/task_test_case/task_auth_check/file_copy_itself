@@ -1,0 +1,56 @@
+[
+ {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_itself",
+  "test_expect": "failure",
+  "test_note": "a directory cannot be copied to itself or to a directory under it: $CUBRID/tmp/authtest_copy_itself"
+ },
+ {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_itself/.",
+  "test_expect": "failure",
+  "test_note": "a directory cannot be copied to itself or to a directory under it: $CUBRID/tmp/authtest_copy_itself/."
+ },
+ {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_itself_link",
+  "test_expect": "failure",
+  "test_note": "a directory cannot be copied to itself or to a directory under it: $CUBRID/tmp/authtest_copy_itself_link"
+ },
+ {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_itself/new",
+  "test_expect": "failure",
+  "test_note": "a directory cannot be copied to itself or to a directory under it: $CUBRID/tmp/authtest_copy_itself/new"
+ },
+ {
+  "task": "copyfolder",
+  "token": "",
+  "srcdir": "$CUBRID/tmp/authtest_copy_itself",
+  "destdir": "$CUBRID/tmp/authtest_copy_hard_link",
+  "test_expect": "failure",
+  "test_note": "source and destination are the same file: $CUBRID/tmp/authtest_copy_hard_link/job.sh"
+ },
+ {
+  "task": "viewlog",
+  "token": "",
+  "path": "$CUBRID/tmp/authtest_copy_itself/job.sh",
+  "start": "1",
+  "end": "10",
+  "test_expect": "success",
+  "test_value": {
+   "log.line": [
+    "#!/bin/sh",
+    "echo authtest copied"
+   ]
+  }
+ }
+]
