@@ -2724,13 +2724,21 @@ ia_job() {
   ia_end "$jd" "$act"
 }
 ia_jobval() { sed -n "s/^$2=//p" "$1/job" 2>/dev/null | head -n 1; }
+# ia_undo_left <job dir>: the run left changes to undo, by the job's own test (undo_pending, group_down): the HA
+# group stopped, or a change in its undo log that is not undone
+ia_undo_left() {
+  [ "$(ia_jobval "$1" group_down)" = yes ] && return 0
+  [ "$(ia_jobval "$1" undone)" != yes ] && [ -s "$1/undo" ] &&
+    awk -F'\t' '$1 == "U" { u[$2] = 1; n++ } $1 == "D" && ($2 in u) { delete u[$2]; n-- } END { exit !(n > 0) }' "$1/undo"
+}
 ia_end() {   # ia_end <job dir> [action]: the job's end as its job file says it
-  local jd=$1 st m e
+  local jd=$1 st m e left=""
   st=$(ia_jobval "$jd" status) m=$(ia_jobval "$jd" message) e=$(ia_jobval "$jd" error_action)
-  # the undo is asked next (ia_main): what is left on the nodes instead of the job's own advice
+  # the undo is asked next (ia_main): what is left on the nodes, instead of the job's advice to roll back; an undo
+  # that failed keeps the job's advice too (the node and the command)
   case ${2:-}:$st in
-    run:fail|run:cancelled|run:interrupted) e="The changes made by the steps that finished are still on the nodes." ;;
-    run:rollback_failed|rollback:rollback_failed) e="Some changes could not be undone and are still on the nodes." ;;
+    run:fail|run:cancelled|run:interrupted) ! ia_undo_left "$jd" || { left="The changes made by the steps that finished are still on the nodes."; e=""; } ;;
+    run:rollback_failed|rollback:rollback_failed) left="Some changes could not be undone and are still on the nodes." ;;
   esac
   case $st in
     success) ia_say "  $C_G${C_B}Result: finished successfully.$C_0" ;;
@@ -2742,10 +2750,8 @@ ia_end() {   # ia_end <job dir> [action]: the job's end as its job file says it
     *) ia_say "  $C_R${C_B}Result: the job ended with the status ${st:-unknown}.$C_0" ;;
   esac
   [ -z "$m" ] || [ "$st" = success ] || ia_wrap 2 "Reason: $m"
-  case ${2:-}:$st in
-    run:fail|run:cancelled|run:interrupted|run:rollback_failed|rollback:rollback_failed) ia_wrap 2 "$e" ;;
-    *) [ -z "$e" ] || [ "$st" = success ] || ia_wrap 2 "What to do: $e" ;;
-  esac
+  [ -z "$left" ] || ia_wrap 2 "$left"
+  [ -z "$e" ] || [ "$st" = success ] || ia_wrap 2 "What to do: $e"
   [ "$st" = success ]
 }
 # ia_check_show <job dir>: the errors and the new warnings of a check stage
@@ -3141,7 +3147,7 @@ ia_main() {
   st=$(ia_jobval "$jd" status) f=0
   case $st in
     rolled_back) rc=3 ;;   # undone by the job itself (--auto-rollback)
-    fail|cancelled|interrupted) ia_yn "  Do you want to undo the changes made by this run?" n k && f=1 ;;
+    fail|cancelled|interrupted) ! ia_undo_left "$jd" || { ia_yn "  Do you want to undo the changes made by this run?" n k && f=1; } ;;
     # the job's own undo (--auto-rollback) did not finish: the same job can be rolled back again
     rollback_failed) ia_yn "  Do you want to try the undo again? Fix the cause on that node first." n k && f=1 ;;
   esac
