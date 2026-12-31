@@ -4071,11 +4071,12 @@ tsRenameDB (nvplist *req, nvplist *res, char *_dbmt_error)
 		}
 	    }
 
-	  if (!strcmp (n, "open") && !strcmp (v, "volume"))
+	  /* v is NULL when the request has an empty string: strcmp () must not get it */
+	  if (uStringEqual (n, "open") && uStringEqual (v, "volume"))
 	    {
 	      flag = 1;
 	    }
-	  else if (!strcmp (n, "close") && !strcmp (v, "volume"))
+	  else if (uStringEqual (n, "close") && uStringEqual (v, "volume"))
 	    {
 	      flag = 0;
 	      break;
@@ -4119,6 +4120,7 @@ tsRenameDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	      if (uCreateDir (v) != ERR_NO_ERROR)
 		{
 		  fclose (outfile);
+		  unlink (tmpfile);
 		  strcpy (_dbmt_error, v);
 		  return ERR_DIR_CREATE_FAIL;
 		}

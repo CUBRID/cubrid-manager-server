@@ -1,0 +1,11 @@
+{"task":"renamedb",
+"token":"",
+"dbname":"renameadvdb",
+"rename":"renamedadvdb",
+"exvolpath":"none",
+"advanced":"on",
+"open":"",
+"volume":[{
+"$CUBRID_DATABASES/renameadvdb/no_such_volume":"$CUBRID_DATABASES/renameadvdb/no_such_volume_new"}],
+"forcedel":"n",
+"test_note":"volume files does not exist"}

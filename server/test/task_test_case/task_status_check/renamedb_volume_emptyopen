@@ -1,0 +1,9 @@
+{"task":"renamedb",
+"token":"",
+"dbname":"renameadvdb",
+"rename":"renamedadvdb",
+"exvolpath":"none",
+"advanced":"on",
+"volume":[{"open":""}],
+"forcedel":"n",
+"test_note":"invalid volume parameters"}

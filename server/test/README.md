@@ -425,6 +425,8 @@ manager가 임시 파일을 쓰는 `$CUBRID/tmp` 에 `<prefix>` 로 시작하는
 - `class-names` 를 임시 파일에 쓰는 task (checkdb의 `checkdb_input_class`, compactdb의
   `compactdb_input_class`) 의 케이스 뒤에 두어, 성공, 실패, `async` 어느 경로로 끝나도 파일이
   지워지는지 확인한다.
+- `renamedb` (advanced=on)가 거부되는 케이스들 뒤에도 두어 control file (`DBMT_task_007`)이 지워지는지
+  확인한다. 007은 `TS_RENAMEDB` 의 값이다.
 - 응답이 작업보다 먼저 오는 서버에서는 `sleep` 뒤에 둔다.
 - `cm_conf`와 마찬가지로 manager가 이 호스트에 있어야 한다.
 

@@ -166,6 +166,16 @@ deletedb_for_renamedb
 // advanced mode maps every permanent volume by hand, so it runs against a
 // database of its own whose volume set is known: <db> and <db>_x001.
 createdb_for_renameadv
+// an empty "open" or "close" must not stop the manager (CBRD-29367). None of
+// these requests renames renameadvdb: the volume is not there or is refused.
+renamedb_emptyopen,failure
+renamedb_emptyclose,failure
+renamedb_volume_emptyopen,failure
+renamedb_volume_emptyclose,failure
+// the new directory is under a volume file, so it cannot be made. 007 is
+// TS_RENAMEDB: the control file must be gone after every refusal above.
+renamedb_volume_errdir,failure
+no_tmp_file DBMT_task_007
 renamedb_advanced
 deletedb_for_renameadv
 unloaddb
