@@ -2887,7 +2887,7 @@ ia_acc_drop() { local i a=(); for (( i = 0; i < ${#IA_ACC[@]}; i += 3 )); do [ "
 # before. A changed host, port or address confirms the host key again; a changed host or user asks the password again.
 # An address given with --node-ip is taken the first time and asked (as the default) when the node is asked again.
 ia_ask_node() {
-  local k=$1 i=$2 fl=() j=0 rc r="" h p u a h0 p0 u0 a0 x
+  local k=$1 i=$2 fl=() j=0 rc r="" h p u a h0 p0 u0 a0 x hp
   read -r -a fl <<< "$3"
   if [ "$k" = ex ]; then IFS=: read -r h p u <<< "${IA_EX[$i]}"; x=12
   else IFS=: read -r r h p u <<< "${IA_NEW[$i]}"; x=13; fi
@@ -2902,7 +2902,10 @@ ia_ask_node() {
       role0) ia_askv r "  What is the role of the first new node? Enter slave or replica." "$r" ia_role_ok "slave or replica"; rc=$? ;;
       role1) ia_askv r "  What is the role of the next new node? Enter slave or replica, or press Enter if there are no more nodes." "" ia_role_end_ok "slave or replica, or press Enter if there are no more nodes"; rc=$?
              [ $rc -ne 0 ] || [ -n "$r" ] || { IA_BACKOK=""; return 1; } ;;
-      host) ia_askv h "  What is the host name of the new $r?" "$h" ia_name "a host name made of letters, digits, '.', '_' or '-', for example node2"; rc=$? ;;
+      host) hp=$h
+            ia_askv h "  What is the host name of the new $r?" "$h" ia_name "a host name made of letters, digits, '.', '_' or '-', for example node2"; rc=$?
+            # another host: the address of the earlier one is not its default
+            [ "$h" = "$hp" ] || { if [ "$h" = "$h0" ]; then a=$a0; else a=""; fi; } ;;
       port) ia_askv p "  What is the SSH port of $h?" "${p:-22}" ia_port "a port number from 1 to 65535, for example 22"; rc=$? ;;
       user) ia_askv u "  Which OS user should be used to log in to $h over SSH?" "${u:-$IA_ME}" ia_name "a user name made of letters, digits, '.', '_' or '-', for example $IA_ME"; rc=$? ;;
       addr)
@@ -2941,12 +2944,16 @@ ia_fval() {   # ia_fval <field> <host> [role port user]: a value as the summarie
     pw) if [ -n "${IA_PW[$2]+x}" ]; then printf 'entered'; else printf 'not entered (asked at the login)'; fi ;;
   esac
 }
-# ia_change <ex|new> <index> <field>: one value of a node asked again (the password without echo)
+# ia_change <ex|new> <index> <field>: one value of a node asked again (the password without echo, the address with
+# the host)
 ia_change() {
   local h u d
   if [ "$1" = ex ]; then IFS=: read -r h d u <<< "${IA_EX[$2]}"; else IFS=: read -r d h d u <<< "${IA_NEW[$2]}"; fi
-  if [ "$3" = pw ]; then ia_secret "IA_PW[$h]" "  What is the OS password of $u on $h? (The input is not shown.)"
-  else ia_ask_node "$1" "$2" "$3" again; fi
+  case $3 in
+    pw) ia_secret "IA_PW[$h]" "  What is the OS password of $u on $h? (The input is not shown.)" ;;
+    host) ia_ask_node "$1" "$2" "host addr" again ;;   # another host: its address is asked too
+    *) ia_ask_node "$1" "$2" "$3" again ;;
+  esac
 }
 # ia_review_node <ex|new> <index>: the values of one node before its check
 ia_review_node() {
