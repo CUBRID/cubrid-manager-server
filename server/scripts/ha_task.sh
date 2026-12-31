@@ -3195,6 +3195,10 @@ ia_main() {
   return $rc
 }
 # ia_summary <run job folder>: what changed, from what this tool already has (the answers, the job file, its steps)
+# ia_kept_master <run job folder>: a promotion to HA master that the undo keeps (it is undone only with
+# --rollback-convert): its steps are still done after the rollback
+ia_kept_master() { [ "$IA_SRVST" = single ] && awk -F'\t' '$2 ~ /^convert_/ && $6 == "done" { f = 1 } END { exit !f }' "$1/steps" 2>/dev/null; }
+ia_kept_master_say() { ia_wrap 2 "This server ($(uname -n)) is still the master of the HA group $1, with the databases ${IA_DLIST[*]}. The promotion to HA master is not undone."; }
 ia_summary() {
   local jd=$1 st s r h g added=() all=() n e
   st=$(ia_jobval "$jd" status)
@@ -3217,9 +3221,15 @@ ia_summary() {
       s=$(ia_jobval "$jd" kept); [ -z "$s" ] || ia_wrap 2 "The old database folders were renamed and not deleted. They are at: $s"
       ;;
     rolled_back)
-      ia_wrap 2 "No node was added. The changes of the run were undone, so the HA group is as it was before the run." ;;
+      if ia_kept_master "$jd"; then
+        ia_wrap 2 "No node was added. The changes for the new nodes were undone."
+        ia_kept_master_say "$g"
+      else
+        ia_wrap 2 "No node was added. The changes of the run were undone, so the HA group is as it was before the run."
+      fi ;;
     rollback_failed)
       ia_wrap 2 "No node was added. The undo did not finish, so some changes of the run are still on the nodes."
+      ! ia_kept_master "$jd" || ia_kept_master_say "$g"
       e=$(ia_jobval "$jd" error_action)
       [ -z "$e" ] || ia_wrap 2 "What to do next: $e" ;;
     *)
