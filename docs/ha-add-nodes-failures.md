@@ -198,7 +198,7 @@
 | `auth_failed` | 비밀번호 틀림, 계정 잠김(faillock), 허용 안 된 계정(AllowUsers·DenyUsers, pam_access), 비밀번호 만료, MaxAuthTries. 다시 시도하지 않음 | C3 | `fail` | 비밀번호 확인, 맞다면 노드 관리자에게 잠김·허용 여부 확인 |
 | `remote_shell_failed` | 원격에서 셸을 실행할 수 없음 | S2 | `fail` | 계정의 로그인 셸 확인 |
 | `cubrid_not_found` | 그 계정에 CUBRID 환경이 없음 | S2 | `fail` | CUBRID 설치 계정으로 다시 입력 |
-| `node_script_missing` / `node_script_version_mismatch` / `node_script_tampered` / `node_script_unsafe` | 노드 스크립트가 없음 / 버전이 다름 / 해시가 다름 / 권한이 느슨함 | S2 | `fail` | 같은 패키지로 맞춤·파일 복구·권한 복구 |
+| `node_script_missing` / `node_script_tampered` / `node_script_unsafe` | 노드 스크립트가 없음 / 해시가 다름(문구에 양쪽 스크립트 버전) / 권한이 느슨함 | S2 | `fail` | 같은 패키지로 맞춤·파일 복구·권한 복구 |
 | `version_mismatch` | CUBRID 전체 버전이 다름(노드 이름과 양쪽 버전) | S2 | `fail` | 같은 버전으로 맞춤 |
 | `master_not_active` | M의 DB 중 active가 아닌 것이 있음(케이스 5·6은 원격 M) | S1·S2 | `fail` | HA 상태 확인 |
 | `copy_log_path_mismatch` | 케이스 5·6: 새 노드의 복제 로그 폴더(실제 경로)가 L과 다름. 복원 때 백업에 든 반영 위치가 지워짐 | S2 | `fail` | 새 노드의 복제 로그 폴더를 L과 같게(`repl_log_home`) 주거나 M에서 실행 |

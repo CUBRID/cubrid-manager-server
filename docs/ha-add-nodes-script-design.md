@@ -677,7 +677,7 @@ askpass까지 비밀번호를 넘기는 방법
 
 버전·위조 확인(S2, 3.6과 같이)
 
-- 노드의 `ha_task.sh`에서 스크립트 버전(`SCRIPT_VERSION=` 줄)과 CUBRID 전체 버전을 읽음. L과 다르면 `node_script_version_mismatch`, 파일이 없으면(원격 종료 코드 127 또는 "No such file") `node_script_missing`. CUBRID 버전이 다르면 지금처럼 `version_mismatch`
+- 노드의 `ha_task.sh`에서 sha256, 스크립트 버전(`SCRIPT_VERSION=` 줄), CUBRID 전체 버전을 읽음. sha256이 L과 다르면 `node_script_tampered`(문구에 양쪽 스크립트 버전), 파일이 없으면(원격 종료 코드 127 또는 "No such file") `node_script_missing`. CUBRID 버전이 다르면 지금처럼 `version_mismatch`
 
 확인한 것
 
@@ -716,8 +716,7 @@ askpass까지 비밀번호를 넘기는 방법
 | `remote_shell_failed` | 원격에서 sh·bash를 실행할 수 없음(로그인 셸이 nologin 등) | 로그인 뒤 첫 명령의 종료 코드 126·127 또는 출력 없음 | S2 | 그 계정의 로그인 셸 확인 |
 | `cubrid_not_found` | 그 계정에 CUBRID 환경이 없음 | 로그인 환경의 `$CUBRID`가 비었거나 `cubrid_rel` 없음 | S2 | CUBRID를 설치한 계정으로 다시 입력 |
 | `node_script_missing` | 노드 스크립트가 없음 | 종료 코드 127 / 파일 없음 | S2 | 그 노드에 `share/scripts/ha/ha_task.sh`가 든 CUBRID 패키지를 설치 |
-| `node_script_version_mismatch` | 노드 스크립트 버전이 L과 다름 | 노드 `ha_task.sh`의 `SCRIPT_VERSION` | S2 | 같은 CUBRID 패키지로 맞춤 |
-| `node_script_tampered` | 노드 스크립트 sha256이 L의 기준값과 다름(버전은 같음) | 3.6 | S2 | 패키지 파일로 되돌리고 바뀐 경위 확인 |
+| `node_script_tampered` | 노드 스크립트 sha256이 L의 기준값과 다름(문구에 양쪽 스크립트 버전) | 3.6 | S2 | 패키지 파일로 되돌리고 바뀐 경위 확인 |
 | `node_script_unsafe` | 노드 스크립트나 그 폴더를 다른 사용자가 쓸 수 있음 | 3.6 | S2 | 소유자·권한을 설치 상태로 되돌림 |
 | `version_mismatch` | CUBRID 전체 버전이 다름 | 노드의 `cubrid_rel` | S2 | 모든 노드를 같은 버전으로 맞춤 |
 | `controlpath_too_long` | ControlPath가 소켓 경로 길이를 넘음 | 길이 계산 | C3 | `$CUBRID`가 짧은 경로가 되게 설치(드묾) |
@@ -739,7 +738,7 @@ askpass까지 비밀번호를 넘기는 방법
 | 무엇을 | 어디서 | 언제 | 다르면 |
 |---|---|---|---|
 | `ha_task.sh`(L) | L의 CMS | C4 직전(스크립트를 띄우기 전), C3 직전(askpass로 쓰기 전) | 파일이 없으면 `script_missing`, 소유자·권한이 느슨하면 `script_unsafe`로 거절. 내용은 비교할 기준이 없음 |
-| 각 노드의 `ha_task.sh` | L의 스크립트가 `ssh`로 그 노드의 `sha256sum` 결과를 읽어 CMS가 넘긴 기준값과 비교 | S2 | `node_script_tampered`(버전이 다르면 `node_script_version_mismatch`) + 노드 이름 |
+| 각 노드의 `ha_task.sh` | L의 스크립트가 `ssh`로 그 노드의 `sha256sum` 결과를 읽어 CMS가 넘긴 기준값과 비교 | S2 | `node_script_tampered` + 노드 이름 |
 | 백업 파일 전송(S10) | 받는 노드의 노드 동작 `recv`가 크기·sha256 비교(지금은 헬퍼가 원격 `sha256sum`으로 비교) | S10 끝 | `transfer_failed` |
 | 파일 권한 | L은 CMS, 노드는 S2 | 위와 같은 때 | 스크립트와 그 폴더(`share/scripts/ha`, `share/scripts`, `share`)가 설치 계정 소유가 아니거나 그룹·다른 사용자 쓰기가 있으면 `script_unsafe` / `node_script_unsafe` |
 
@@ -950,7 +949,7 @@ S2 노드 확인 순서(127 겹침 해소)
 
 1. 셸 확인: `ssh … -T <host> true`. 0이면 다음. "This account is currently not available"(종료 코드 1)이면 `account_no_shell`, 126·127이면 `remote_shell_failed`
 2. `$CUBRID` 읽기: 로그인 셸로 값 읽기(3.4). 비면 `cubrid_not_found`
-3. 노드 스크립트(`ha_task.sh`) 확인: 없으면 `node_script_missing`. `SCRIPT_VERSION`(스크립트 버전 + 빌드 식별자)이 다르면 `node_script_version_mismatch`, 같은데 `SELF_SHA256`이 CMS 기준값과 다르면 `node_script_tampered`, `OWNER`·`MODE`(파일과 `/`까지 상위 폴더)가 느슨하면 `node_script_unsafe`, `CUBRID_VERSION`이 다르면 `version_mismatch`
+3. 노드 스크립트(`ha_task.sh`) 확인: 없으면 `node_script_missing`. `SELF_SHA256`이 CMS 기준값과 다르면 `node_script_tampered`(문구에 양쪽 `SCRIPT_VERSION`), `OWNER`·`MODE`(파일과 `/`까지 상위 폴더)가 느슨하면 `node_script_unsafe`, `CUBRID_VERSION`이 다르면 `version_mismatch`
 4. 결과를 `node_checks` 파일의 그 노드 줄에 씀(임시 파일 + mv)
 
 - 접속 횟수: S2 확인은 C3가 연 마스터 위에서 하므로 새 TCP 접속·인증이 늘지 않음. `ha_check_ssh`와 C3의 keyscan 중복은 남음(fail2ban은 [하])
@@ -1014,7 +1013,7 @@ POC 범위에서는 되돌리기·부분 실패 처리를 빼고, 무슨 오류�
 | 감시 | 첫 인자 `--watch` | CMS(`/dev/fd/4 --watch --ssh-config … --cp-dir … -- <작업 인자>`) | 작업을 자식으로 실행(`bash /dev/fd/3 <작업 인자>`), 끝나면 노드 로그아웃·hs 폴더 삭제·`interrupted` 표시 |
 | 작업 | 그 밖(첫 인자 `plan`·`run`·`rollback`·`cleanup`) | 감시 | 지금까지의 `ha_task.sh` |
 
-- 바뀌지 않은 것: 동작, 응답 필드, 상태값, 오류 코드(`node_script_missing`·`node_script_version_mismatch`·`node_script_tampered`·`node_script_unsafe`는 노드의 파일 확인에서, `script_tampered`·`script_unsafe`는 L의 파일 확인에서 그대로 나옴. 12-31에 `script_tampered`는 `script_missing`으로 바뀜, 3.11), CMS 태스크 `ha_task` 요청 형식, 작업 폴더의 `steps`·`inflight` 형식과 노드 동작 이름, 노드 프로세스 구조(sshd → 스크립트 한 단계), 감시가 작업의 부모인 것
+- 바뀌지 않은 것: 동작, 응답 필드, 상태값, 오류 코드(`node_script_missing`·`node_script_tampered`·`node_script_unsafe`는 노드의 파일 확인에서, `script_tampered`·`script_unsafe`는 L의 파일 확인에서 그대로 나옴. 12-31에 `script_tampered`는 `script_missing`으로 바뀜, 3.11), CMS 태스크 `ha_task` 요청 형식, 작업 폴더의 `steps`·`inflight` 형식과 노드 동작 이름, 노드 프로세스 구조(sshd → 스크립트 한 단계), 감시가 작업의 부모인 것
 - 바뀐 것
   - 해시 상수는 `HA_TASK_SHA256` 하나(12-31에 뺌, 3.11). CMS가 C4 전에 그 파일 하나를 확인하고, 연 fd를 감시(fd 4)와 작업(fd 3)에 넘김. 노드 확인(S2)은 노드의 `ha_task.sh`를 이 값과 비교하고 `SCRIPT_VERSION` 줄을 읽음
   - 문구의 파일 이름: `…/ha_node.sh is missing` → `…/ha_task.sh is missing` 등. "cannot start <경로>/ha_task.sh" 모양은 그대로
