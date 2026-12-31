@@ -2068,13 +2068,16 @@ def make_script_path_files():
         os.symlink(os.path.join(CUBRID, "tmp", "authtest_script_tmp.sh"), path)
 
 
-# Directories of the file_exec_copy case of task_auth_check, under
+# Directories of the file_exec_copy and file_copy_itself cases of task_auth_check, under
 # $CUBRID/tmp: {directory: {file: mode}}. copyfolder must not overwrite the
 # executable job.sh of authtest_copy_dest with job.sh of authtest_copy_src,
 # and copies run.sh of authtest_copy_exec_src without its execute bits.
 COPY_DIRS = {"authtest_copy_src": {"job.sh": 0o644},
              "authtest_copy_dest": {"job.sh": 0o755},
-             "authtest_copy_exec_src": {"run.sh": 0o755}}
+             "authtest_copy_exec_src": {"run.sh": 0o755},
+             "authtest_copy_itself": {"job.sh": 0o644}}
+# a link to authtest_copy_itself
+COPY_ITSELF_LINK = "authtest_copy_itself_link"
 # what the case creates with copyfolder
 COPY_NEW_DIRS = ("authtest_copy_new_exec", "authtest_copy_new_plain")
 
@@ -2086,10 +2089,13 @@ def remove_copy_dirs():
         return
     for name in list(COPY_DIRS) + list(COPY_NEW_DIRS):
         shutil.rmtree(os.path.join(CUBRID, "tmp", name), ignore_errors=True)
+    link = os.path.join(CUBRID, "tmp", COPY_ITSELF_LINK)
+    if os.path.islink(link):
+        os.remove(link)
 
 
 def make_copy_dirs():
-    """Lay COPY_DIRS under $CUBRID/tmp (see there)."""
+    """Lay COPY_DIRS and COPY_ITSELF_LINK under $CUBRID/tmp (see there)."""
     remove_copy_dirs()
     for name, files in COPY_DIRS.items():
         directory = os.path.join(CUBRID, "tmp", name)
@@ -2101,6 +2107,8 @@ def make_copy_dirs():
                         else "#!/bin/sh\necho authtest copied\n")
             # chmod, not the mode of open(): the umask must not take bits away
             os.chmod(path, mode)
+    os.symlink(os.path.join(CUBRID, "tmp", "authtest_copy_itself"),
+               os.path.join(CUBRID, "tmp", COPY_ITSELF_LINK))
 
 
 # Directories of the file_exec_createdb case of task_auth_check, under

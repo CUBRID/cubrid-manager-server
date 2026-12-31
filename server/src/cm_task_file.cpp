@@ -39,6 +39,7 @@
 #include "cm_task_file.h"
 
 #define EXECUTABLE_FILE_ERROR "writing to an executable file is not allowed"
+#define COPY_INTO_ITSELF_ERROR "a directory cannot be copied to itself or to a directory under it"
 
 #if defined (WINDOWS)
 /* large enough for the long names GetFinalPathNameByHandle () returns */
@@ -547,6 +548,117 @@ same_dir (const std::string &a, const std::string &b)
 #else
   return a == b;
 #endif
+}
+
+/*
+ * resolve_dir () - the directory `path` leads to once every missing part of
+ *   it is created, as uCreateDir () does. The parts that exist are resolved by
+ *   ut_get_real_path (); a missing part is kept as written, and a ".." after
+ *   it leads back to where it would be created.
+ */
+static std::string
+resolve_dir (const std::string &path)
+{
+#if defined (WINDOWS)
+  const char *separators = "/\\";
+#else
+  const char *separators = "/";
+#endif
+  std::string real;
+  size_t start;
+
+  if (ut_get_real_path (path.c_str (), real))
+    {
+      return real;
+    }
+
+  /* the root: "/", on Windows also "C:\" or the "\\" of a UNC path */
+  start = path.find_first_not_of (separators);
+#if defined (WINDOWS)
+  if (start == 0 && path.size () >= 3 && path[1] == ':')
+    {
+      start = 3;
+    }
+#endif
+  if (start == std::string::npos)
+    {
+      return path;
+    }
+  real = path.substr (0, start);
+
+  while (start < path.size ())
+    {
+      size_t end = path.find_first_of (separators, start);
+      std::string part = path.substr (start, (end == std::string::npos) ? std::string::npos : end - start);
+
+      if (part == "..")
+	{
+	  real = parent_of (real);
+	}
+      else if (!part.empty () && part != ".")
+	{
+	  std::string next = real;
+	  std::string resolved;
+
+	  if (!next.empty () && next.find_last_of (separators) != next.size () - 1)
+	    {
+	      next += separators[0];
+	    }
+	  next += part;
+	  real = ut_get_real_path (next.c_str (), resolved) ? resolved : next;
+	}
+      if (end == std::string::npos)
+	{
+	  break;
+	}
+      start = end + 1;
+    }
+  return real;
+}
+
+/*
+ * ut_check_copy_dirs () - copyfolder may copy the tree `src_dir` into
+ *   `dest_dir`: `dest_dir` is neither `src_dir` nor a directory under it.
+ *
+ *   Copying a directory onto itself empties every file, as the destination
+ *   is truncated before the source is read; copying it into a directory under
+ *   it never ends, as the copy keeps finding what it has just created. The
+ *   real paths are compared, so a link, "." or ".." does not hide it.
+ *   `dest_dir` does not have to exist. A `src_dir` that does not exist is not
+ *   refused here: the copy itself fails.
+ *
+ *   false: refused, with the reason in err_buf.
+ */
+bool
+ut_check_copy_dirs (const char *src_dir, const char *dest_dir, char *err_buf, size_t err_size)
+{
+  std::string real_src;
+  std::string dir;
+
+  if (src_dir == NULL || dest_dir == NULL || !ut_get_real_path (src_dir, real_src))
+    {
+      return true;
+    }
+
+  /* `dest_dir` and every directory above it */
+  dir = resolve_dir (dest_dir);
+  while (!dir.empty ())
+    {
+      std::string parent;
+
+      if (same_dir (dir, real_src))
+	{
+	  set_path_reason (err_buf, err_size, COPY_INTO_ITSELF_ERROR, dest_dir);
+	  return false;
+	}
+      parent = parent_of (dir);
+      if (parent == dir)
+	{
+	  break;
+	}
+      dir = parent;
+    }
+  return true;
 }
 
 #if !defined (WINDOWS)
