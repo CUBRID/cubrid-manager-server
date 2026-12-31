@@ -2612,7 +2612,8 @@ ia_login() {
         hostkey_unknown)
           ia_say "  The SSH host key fingerprint of $h is $(ia_get "$it" hostkey_sha256) ($(ia_get "$it" hostkey_type))."
           if ia_yn "  Does this fingerprint match the host key of $h?" n k; then IA_FP[$h]=$(ia_get "$it" hostkey_sha256); need=1; else bad=1 IA_LFAIL+=" hostkey"; fi ;;
-        *) ia_say "  $(ia_get "$it" message)"; a=$(ia_get "$it" action); [ -z "$a" ] || ia_say "  What to do: $a"; bad=1 IA_LFAIL+=" $code" ;;
+        *) ia_say "  $(ia_get "$it" message)"; a=$(ia_get "$it" action); [ -z "$a" ] || ia_say "  What to do: $a"; bad=1 IA_LFAIL+=" $code"
+           [ "$code" != hostkey_mismatch ] || unset "IA_FP[$h]" ;;   # the key changed: confirmed again at the next login
       esac
     done < <(printf '%s' "$out" | ia_jv nodes | ia_items)
     [ $bad = 0 ] || { ia_logout; return 1; }
@@ -2634,6 +2635,7 @@ ia_login() {
         out=$(bash /dev/fd/3 --ssh-classify --host "$h" --port "${IA_PORT[$h]}" < "$log" 3<"$IA_NS")
         ia_say "  $(ia_get "$out" message)"; a=$(ia_get "$out" action); [ -z "$a" ] || ia_say "  What to do: $a"
         IA_LFAIL=$(ia_get "$out" code)
+        [ "$IA_LFAIL" != hostkey_mismatch ] || unset "IA_FP[$h]"
       fi
       ia_logout; return 1
     done
@@ -2920,6 +2922,7 @@ ia_codes() {
 ia_node_failed() {
   local k=$1 i=$2 h=$3 c f="" w d=1 n v
   c=" $IA_LFAIL $(ia_codes "$4" | tr '\n' ' ') "
+  [[ $c != *" hostkey_mismatch "* ]] || unset "IA_FP[$h]"   # the key changed: checking again asks its fingerprint
   case $c in
     *" name_unresolved "*) f=addr w="Enter the IP address of $h again" ;;
     *" port_refused "*|*" port_timeout "*) f="port addr" w="Enter the SSH port and the IP address of $h again" ;;
@@ -3080,13 +3083,13 @@ ia_in_errors() {
 }
 # ia_read_file <file>: the keys and values of the file in IA_IN (their lines in IA_INL); 1 with the problems shown.
 # A key with "password" is taken only from a regular file of this account that nobody else may read or write (600 or
-# 400), as the descriptor it is read from shows.
+# 400), as the descriptor it is read from shows (the type from the mode bits: stat names it in the locale's language).
 ia_read_file() {
   local f=$1 fd line n=0 k v e=() st o m t pw=0 h nn s
   [ -n "$f" ] || { ia_err "The option --input-file has no file name. Give it as --input-file=<file>."; return 1; }
   [ -f "$f" ] || { ia_err "The input file $f was not found, or it is not a regular file."; return 1; }
   { exec {fd}<"$f"; } 2>/dev/null || { ia_err "The input file $f could not be read. Check its permissions."; return 1; }
-  st=$(stat -L -c '%u %a %F' "/dev/fd/$fd" 2>/dev/null)
+  st=$(stat -L -c '%u %a %f' "/dev/fd/$fd" 2>/dev/null)
   while IFS= read -r line <&"$fd" || [ -n "$line" ]; do
     n=$((n + 1)); line=${line%$'\r'}
     [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
@@ -3110,7 +3113,7 @@ ia_read_file() {
   line="" v=""
   if [ $pw = 1 ]; then
     read -r o m t <<< "$st"
-    if [ "$t" != "regular file" ] || [ "$o" != "$(id -u)" ] || [[ ! $m =~ ^[0-7]+$ ]] || (( 8#$m & 8#077 )); then
+    if [[ ! $t =~ ^[0-9a-f]+$ ]] || (( (16#$t & 16#F000) != 16#8000 )) || [ "$o" != "$(id -u)" ] || [[ ! $m =~ ^[0-7]+$ ]] || (( 8#$m & 8#077 )); then
       for k in "${!IA_IN[@]}"; do IA_IN[$k]=""; done; IA_IN=() IA_INL=()
       ia_err "The input file $f has passwords, so it has to be a regular file of $IA_ME that nobody else can read or write (mode 600 or 400). It is owned by uid ${o:-unknown} with mode ${m:-unknown}. Change it with chown $IA_ME and chmod 600, then run the command again."
       return 1
