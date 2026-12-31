@@ -19,6 +19,7 @@ $CUBRID/share/scripts/ha/ha_task.sh --input-file=<파일> [작업 옵션]
 - `#`으로 시작하는 줄과 빈 줄은 건너뜀. 줄 끝 CR(윈도에서 만든 파일)은 지움
 - `키 =`처럼 값을 비우면 "빈 값으로 답함", 키가 없으면 "화면에서 물음"
 - 파일은 실행하지 않고(source 아님) 읽기만 함
+- 비밀번호가 없는 파일은 권한을 보지 않음. 그래도 파일의 값이 그대로 작업에 쓰이므로 다른 계정이 쓸 수 없게 둘 것
 
 ## 키
 
@@ -43,6 +44,7 @@ $CUBRID/share/scripts/ha/ha_task.sh --input-file=<파일> [작업 옵션]
 - `node.<호스트명>.*` 중 `new_nodes`에 없는 호스트명은 기존 노드의 값으로 씀. 1단계 점검 뒤 그 호스트명이 이 서버의 HA 그룹에 없으면 멈춤
 - `pk_user.<DB>`·`pk_password.<DB>`·`dba_password.<DB>`의 DB가 이번 작업의 DB가 아니면 멈춤
 - 명령 줄 옵션과 파일이 같은 값을 주면 거절함: `db`와 `--db`, `new_nodes`와 `--new`, 같은 호스트의 `node.*`와 `--existing`·`--new`, `node.<호스트명>.address`와 `--node-ip`, `name_resolution`과 `--name-resolution`, `start_ha`와 `--no-start-ha`, `transfer_limit_mb`와 `--transfer-limit-mb`, `backup_path`와 `--backup-path`, `remote_backup_path`와 `--remote-backup-path`
+  - `--existing`·`--new`로 준 호스트는 `node.<호스트명>.password`도 파일에 쓸 수 없음(그 호스트의 비밀번호는 화면에서 물음)
 
 ## 예시
 
