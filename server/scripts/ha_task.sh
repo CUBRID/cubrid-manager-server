@@ -24,6 +24,8 @@
 #   HA_TASK_MODE=askpass ha_task.sh <prompt>      SSH_ASKPASS for the manager's ssh logins (askpass mode)
 #   ha_task.sh --interactive [job options]       asks on this terminal and runs the stages as the manager does
 #                                                 (interactive mode)
+#   ha_task.sh --input-file=<file> [job options] the same, with the answers in a file of "key = value" lines; what
+#                                                 the file does not give is asked
 #   ha_task.sh --ssh-prepare ... / --ssh-classify ...   host keys and login method of the nodes before the manager's
 #                                                 logins, and the code of a failed ssh call (ssh helper modes, below)
 #
@@ -2304,14 +2306,20 @@ fi
 # Exit: 0 the run succeeded, or the answers stopped it before a change; 1 a stage failed or was refused, or the run did
 # not succeed (and its undo, if asked, did not end rolled_back); 3 the run did not succeed and its undo ended
 # rolled_back (no node was added); 2 a wrong call; 130 Ctrl-C while asking.
-if [ "${1:-}" = --interactive ]; then
-shift
+# --input-file=<file> (also --input-file <file>, alone or after --interactive): the answers read from a file of
+# "key = value" lines before the first stage (never run as code). A key that is there answers its question, an empty
+# value too; a key that is not there is asked. The file is checked as a whole before any login, and a problem ends the
+# call with 2 (the messages name the line and the key, never a value). The questions of the checking stages 1 to 5
+# whether to go on are not asked; the host keys, the agreements and whether to run are asked as without the file.
+if case ${1:-} in --interactive|--input-file|--input-file=*) true ;; *) false ;; esac; then
+[ "$1" != --interactive ] || shift
 {
 unset SSH_ASKPASS SSH_ASKPASS_REQUIRE HA_ASKPASS_FIFO HA_TASK_MODE
 umask 077
-IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_LFAIL="" IA_ME=$(id -un)
+IA_NS="" IA_SHA="" IA_ROOT="" IA_JD="" IA_WPID="" IA_FRESH="" IA_CFG="" IA_CP="" IA_LFAIL="" IA_IF="" IA_IFSET="" IA_MISS="" IA_NEWF=""
+IA_ME=$(id -un)
 IA_REST=() IA_DBS=() IA_NEW=() IA_EX=() IA_IP=() IA_OPT=() IA_CONF=() IA_ACC=() IA_DBA=() IA_ARGS=() IA_DLIST=()
-declare -A IA_PW=() IA_FP=() IA_ADDR=() IA_PORT=() IA_USER=() IA_AUTH=() IA_SEEN=() IA_IPGIVEN=()
+declare -A IA_PW=() IA_FP=() IA_ADDR=() IA_PORT=() IA_USER=() IA_AUTH=() IA_SEEN=() IA_IPGIVEN=() IA_IN=() IA_INL=()
 
 ia_say() { printf '%s\n' "$*"; }
 ia_err() { printf 'ha_task.sh --interactive: %s\n' "$*" >&2; }
@@ -2474,7 +2482,7 @@ ia_notes() {
   done < <(printf '%s\n' "${out[@]}" | sort -s -t $'\037' -k1,1)
 }
 # the passwords leave this shell's memory (the end, Ctrl-C, a stop)
-ia_forget() { local k; for k in "${!IA_PW[@]}"; do IA_PW[$k]=""; done; IA_PW=(); IA_ACC=(); IA_DBA=(); }
+ia_forget() { local k; for k in "${!IA_PW[@]}"; do IA_PW[$k]=""; done; for k in "${!IA_IN[@]}"; do IA_IN[$k]=""; done; IA_PW=(); IA_IN=(); IA_ACC=(); IA_DBA=(); }
 ia_quit() {
   echo; [ -z "$IA_JD" ] || rm -f -- "$IA_JD"/pw.* 2>/dev/null; ia_logout; ia_forget
   # a new job's folder where no job started yet (Ctrl-C while logging in)
@@ -2547,7 +2555,7 @@ ia_secret() {   # ia_secret <var> <question>: without echo
   printf -v "$1" '%s' "$ia_a"
   ia_a=""
 }
-ia_go() { ia_yn "  Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0; }; }
+ia_go() { [ -z "$IA_IFSET" ] || return 0; ia_yn "  Do you want to continue?" y || { ia_logout; ia_forget; ia_say "Stopped. Nothing was changed."; exit 0; }; }
 
 # ---- the node logins
 # ia_logout: the ControlMasters of a login whose job did not start (a job's watch closes its own)
@@ -2855,9 +2863,11 @@ ia_askc() {
 # ia_ask_pk <db> [earlier user]: the database user and password for the primary key check of <db> (none when empty)
 ia_ask_pk() {
   local u p
-  ia_askc u "  Which database user should be used to check the tables of $1?" "Press Enter to skip this check." "skip this check" "${2:-}" ia_user_ok "a user name"
+  if [ -z "${2+x}" ] && ia_in "pk_user.$1"; then u=${IA_IN[pk_user.$1]}
+  else ia_askc u "  Which database user should be used to check the tables of $1?" "Press Enter to skip this check." "skip this check" "${2:-}" ia_user_ok "a user name"; fi
   [ -n "$u" ] || return 0
-  ia_secret p "  What is the password of the database user $u in $1? (The input is not shown.)"
+  if [ -z "${2+x}" ] && ia_in "pk_password.$1"; then p=${IA_IN[pk_password.$1]}
+  else ia_secret p "  What is the password of the database user $u in $1? (The input is not shown.)"; fi
   IA_ACC+=("$1" "$u" "$p"); p=""
 }
 ia_acc_user() { local i; for (( i = 0; i < ${#IA_ACC[@]}; i += 3 )); do [ "${IA_ACC[i]}" != "$1" ] || printf '%s\n' "${IA_ACC[i + 1]}"; done; }
@@ -2892,7 +2902,7 @@ ia_ask_node() {
     unset "IA_FP[$h]" "IA_PW[$h]" "IA_AUTH[$h]"
   else
     [ "$p" = "$p0" ] && [ "$a" = "$a0" ] || unset "IA_FP[$h]" "IA_AUTH[$h]"
-    [ "$u" = "$u0" ] || unset "IA_PW[$h]" "IA_AUTH[$h]"
+    [ -z "$u0" ] || [ "$u" = "$u0" ] || unset "IA_PW[$h]" "IA_AUTH[$h]"
   fi
   if [ -n "$a" ]; then IA_ADDR[$h]=$a; else unset "IA_ADDR[$h]"; fi
   ia_node_from "$h" "$p" "$u"
@@ -2941,7 +2951,8 @@ ia_node_failed() {
 # ---- the options: asked once, then again (those that failed) when a check fails
 IA_NR="" IA_HA="" IA_TL="" IA_BK="" IA_RBK=""
 ia_ask_opts() {   # ia_ask_opts <all | names and/or paths>
-  if [ "$1" = all ] || [[ " $1 " == *" names "* ]]; then
+  if [ "$1" = all ] && ia_in name_resolution; then IA_NR=${IA_IN[name_resolution]}
+  elif [ "$1" = all ] || [[ " $1 " == *" names "* ]]; then
     if ! ia_given --name-resolution; then
       ia_wrap 2 "CUBRID needs the IP address of each node's host name. It can read them from /etc/hosts (or DNS) or from \$CUBRID/conf/cubrid_hosts.conf."
       ia_wrap 2 "auto: use cubrid_hosts.conf if this server is not in HA yet or a node already uses that file; otherwise use /etc/hosts as now, and write nothing."
@@ -2950,12 +2961,21 @@ ia_ask_opts() {   # ia_ask_opts <all | names and/or paths>
     fi
   fi
   if [ "$1" = all ]; then
-    ia_given --no-start-ha || { if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; }
-    ia_given --transfer-limit-mb || ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit"
+    if ia_in start_ha; then IA_HA=${IA_IN[start_ha]:0:1}
+    else ia_given --no-start-ha || { if ia_yn "  Do you want to start HA on the new nodes at the end?" "${IA_HA:-y}"; then IA_HA=y; else IA_HA=n; fi; }; fi
+    if ia_in transfer_limit_mb; then IA_TL=${IA_IN[transfer_limit_mb]}
+    else ia_given --transfer-limit-mb || ia_askv IA_TL "  What is the maximum speed of each backup transfer, in MB per second? Enter 0 for no limit." "${IA_TL:-16}" ia_limit_ok "a whole number of MB per second, or 0 for no limit"; fi
   fi
   if [ "$1" = all ] || [[ " $1 " == *" paths "* ]]; then
-    ia_given --backup-path || ia_askc IA_BK "  In which folder on this server should the backup be created?" "Press Enter to use \$CUBRID_DATABASES." "use \$CUBRID_DATABASES" "$IA_BK" ia_path_ok "an absolute path such as /data/backup"
-    ia_given --remote-backup-path || ia_askc IA_RBK "  In which folder on the new nodes should the backup be stored?" "Press Enter to use \$CUBRID_DATABASES of each node." "use \$CUBRID_DATABASES of each node" "$IA_RBK" ia_path_ok "an absolute path such as /data/backup"
+    if [ "$1" = all ] && ia_in backup_path; then IA_BK=${IA_IN[backup_path]}
+    else ia_given --backup-path || ia_askc IA_BK "  In which folder on this server should the backup be created?" "Press Enter to use \$CUBRID_DATABASES." "use \$CUBRID_DATABASES" "$IA_BK" ia_path_ok "an absolute path such as /data/backup"; fi
+    if [ "$1" = all ] && ia_in remote_backup_path; then IA_RBK=${IA_IN[remote_backup_path]}
+    else ia_given --remote-backup-path || ia_askc IA_RBK "  In which folder on the new nodes should the backup be stored?" "Press Enter to use \$CUBRID_DATABASES of each node." "use \$CUBRID_DATABASES of each node" "$IA_RBK" ia_path_ok "an absolute path such as /data/backup"; fi
+  fi
+  if [ "$1" = all ]; then
+    local k t=()
+    for k in name_resolution start_ha transfer_limit_mb backup_path remote_backup_path; do ! ia_in $k || t+=("$k = ${IA_IN[$k]}"); done
+    [ ${#t[@]} -eq 0 ] || ia_wrap 2 "From the input file: $(printf '%s, ' "${t[@]}" | sed 's/, $//')"
   fi
   IA_OPT=()
   ia_given --name-resolution || IA_OPT+=(--name-resolution "$IA_NR")
@@ -3006,6 +3026,155 @@ ia_ask_dbs() {
   ia_askv v "  Which databases do you want to put into HA? Separate the names with spaces." "${IA_DBS[*]}" ia_dbs_ok "one or more database names separated by spaces"
   read -r -a IA_DBS <<< "$v"
 }
+# ---- the input file (--input-file)
+ia_in() { [ -n "${IA_IN[$1]+x}" ]; }
+ia_in_key() {   # ia_in_key <key>: a key the file may have
+  local h
+  case $1 in
+    db|new_nodes|name_resolution|start_ha|transfer_limit_mb|backup_path|remote_backup_path) return 0 ;;
+    pk_user.*|pk_password.*|dba_password.*) ia_name "${1#*.}" ;;
+    node.*.role|node.*.port|node.*.user|node.*.address|node.*.password) h=${1#node.}; ia_name "${h%.*}" ;;
+    *) return 1 ;;
+  esac
+}
+ia_in_ok() {   # ia_in_ok <key> <value>: the same checks as the answers (a password is any text)
+  local h a=()
+  case $1 in
+    db) ia_dbs_ok "$2" ;;
+    new_nodes) read -r -a a <<< "$2"; [ ${#a[@]} -gt 0 ] || return 1
+               for h in "${a[@]}"; do ia_name "$h" || return 1; done
+               [ -z "$(printf '%s\n' "${a[@]}" | sort | uniq -d)" ] ;;
+    node.*.role) ia_role_ok "$2" ;;
+    node.*.port) ia_port "$2" ;;
+    node.*.user) ia_name "$2" ;;
+    node.*.address) ia_addr_ok "$2" ;;
+    name_resolution) ia_nameres_ok "$2" ;;
+    start_ha) [ "$2" = yes ] || [ "$2" = no ] ;;
+    transfer_limit_mb) ia_limit_ok "$2" ;;
+    backup_path|remote_backup_path) ia_path_ok "$2" ;;
+    pk_user.*) ia_user_ok "$2" ;;
+    *) return 0 ;;
+  esac
+}
+ia_in_what() {   # ia_in_what <key>: what to enter, as the question says it
+  case $1 in
+    db) echo "one or more database names separated by spaces" ;;
+    new_nodes) echo "the host names of the new nodes separated by spaces, each once, made of letters, digits, '.', '_' or '-'" ;;
+    node.*.role) echo "slave or replica" ;;
+    node.*.port) echo "a port number from 1 to 65535, for example 22" ;;
+    node.*.user) echo "a user name made of letters, digits, '.', '_' or '-'" ;;
+    node.*.address) echo "an IPv4 address such as 192.168.1.12, or leave it empty to connect by host name" ;;
+    name_resolution) echo "auto or cubrid_hosts" ;;
+    start_ha) echo "yes or no" ;;
+    transfer_limit_mb) echo "a whole number of MB per second, or 0 for no limit" ;;
+    backup_path|remote_backup_path) echo "an absolute path such as /data/backup, or leave it empty" ;;
+    pk_user.*) echo "a user name, or leave it empty to skip the check" ;;
+  esac
+}
+# ia_in_errors <problem...>: the problems of the input file in the order of their lines; 1 when there is none
+ia_in_errors() {
+  [ $# -gt 0 ] || return 1
+  printf 'ha_task.sh: the input file %s has these problems:\n' "$IA_IF" >&2
+  printf '%s\n' "$@" | sort -t ' ' -k2,2n | sed 's/^/  /' >&2
+  printf 'Fix the input file and run the command again.\n' >&2
+}
+# ia_read_file <file>: the keys and values of the file in IA_IN (their lines in IA_INL); 1 with the problems shown.
+# A key with "password" is taken only from a regular file of this account that nobody else may read or write (600 or
+# 400), as the descriptor it is read from shows.
+ia_read_file() {
+  local f=$1 fd line n=0 k v e=() st o m t pw=0 h nn s
+  [ -n "$f" ] || { ia_err "The option --input-file has no file name. Give it as --input-file=<file>."; return 1; }
+  [ -f "$f" ] || { ia_err "The input file $f was not found, or it is not a regular file."; return 1; }
+  { exec {fd}<"$f"; } 2>/dev/null || { ia_err "The input file $f could not be read. Check its permissions."; return 1; }
+  st=$(stat -L -c '%u %a %F' "/dev/fd/$fd" 2>/dev/null)
+  while IFS= read -r line <&"$fd" || [ -n "$line" ]; do
+    n=$((n + 1)); line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ $line != *=* ]]; then e+=("line $n: there is no '=' in this line. Write each value as key = value."); continue; fi
+    k=${line%%=*} v=${line#*=}
+    k=${k#"${k%%[![:space:]]*}"}; k=${k%"${k##*[![:space:]]}"}
+    v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+    if ! ia_in_key "$k"; then
+      case $k in
+        node.*|pk_user.*|pk_password.*|dba_password.*) [[ $k =~ ^[A-Za-z0-9._-]+$ ]] && e+=("line $n: the key $k is not known. See the list of keys.") || e+=("line $n: the key is not known. See the list of keys.") ;;
+        *) e+=("line $n: the key is not known. See the list of keys.") ;;
+      esac
+      continue
+    fi
+    if [ -n "${IA_INL[$k]:-}" ]; then e+=("line $n: $k is given again (first on line ${IA_INL[$k]}). Give each key once."); continue; fi
+    IA_IN[$k]=$v IA_INL[$k]=$n
+    [[ $k != *password* ]] || pw=1
+    ia_in_ok "$k" "$v" || e+=("line $n: $k: the value is not valid. Enter $(ia_in_what "$k").")
+  done
+  exec {fd}<&-
+  line="" v=""
+  if [ $pw = 1 ]; then
+    read -r o m t <<< "$st"
+    if [ "$t" != "regular file" ] || [ "$o" != "$(id -u)" ] || [[ ! $m =~ ^[0-7]+$ ]] || (( 8#$m & 8#077 )); then
+      for k in "${!IA_IN[@]}"; do IA_IN[$k]=""; done; IA_IN=() IA_INL=()
+      ia_err "The input file $f has passwords, so it has to be a regular file of $IA_ME that nobody else can read or write (mode 600 or 400). It is owned by uid ${o:-unknown} with mode ${m:-unknown}. Change it with chown $IA_ME and chmod 600, then run the command again."
+      return 1
+    fi
+  fi
+  # the command line and the file give a value in one place only
+  nn=" ${IA_IN[new_nodes]:-} "
+  ! ia_in db || [ ${#IA_DBS[@]} -eq 0 ] || e+=("line ${IA_INL[db]}: db is also given with --db on the command line. Give it in one place.")
+  ! ia_in new_nodes || [ ${#IA_NEW[@]} -eq 0 ] || e+=("line ${IA_INL[new_nodes]}: new_nodes is also given with --new on the command line. Give it in one place.")
+  for k in name_resolution:--name-resolution start_ha:--no-start-ha transfer_limit_mb:--transfer-limit-mb backup_path:--backup-path remote_backup_path:--remote-backup-path; do
+    ! ia_in "${k%%:*}" || ! ia_given "${k#*:}" || e+=("line ${IA_INL[${k%%:*}]}: ${k%%:*} is also given with ${k#*:} on the command line. Give it in one place.")
+  done
+  for k in "${!IA_IN[@]}"; do
+    case $k in
+      node.*)
+        h=${k#node.}; h=${h%.*}
+        [[ $k != *.role || $nn == *" $h "* ]] || e+=("line ${IA_INL[$k]}: $k: $h is not in new_nodes, and only a new node has a role.")
+        for s in "${IA_EX[@]}" "${IA_NEW[@]}"; do
+          s=${s#slave:}; s=${s#replica:}
+          [ "${s%%:*}" != "$h" ] || e+=("line ${IA_INL[$k]}: $k: $h is also given with --existing or --new on the command line. Give it in one place.")
+        done
+        [[ $k != *.address ]] || [ -z "${IA_IPGIVEN[$h]:-}" ] || e+=("line ${IA_INL[$k]}: $k is also given with --node-ip on the command line. Give it in one place.") ;;
+      pk_password.*)
+        [ -n "${IA_IN[pk_user.${k#*.}]:-}" ] || e+=("line ${IA_INL[$k]}: $k is given without a user in pk_user.${k#*.}.") ;;
+    esac
+  done
+  if ia_in_errors "${e[@]}"; then ia_forget; IA_INL=(); return 1; fi
+}
+# ia_in_after <hosts of the HA group> | ia_in_dbs: the hosts and databases of the file that this work does not have
+ia_in_hosts() {
+  local k h e=() hs=" $* " nn=" ${IA_IN[new_nodes]:-} "
+  for k in "${!IA_IN[@]}"; do
+    case $k in node.*) h=${k#node.}; h=${h%.*}
+      [[ $nn == *" $h "* || $hs == *" $h "* ]] || e+=("line ${IA_INL[$k]}: $k: $h is not in new_nodes and not a node of the HA group of this server.") ;;
+    esac
+  done
+  ! ia_in_errors "${e[@]}"
+}
+ia_in_dbs() {
+  local k d e=()
+  for k in "${!IA_IN[@]}"; do
+    case $k in pk_user.*|pk_password.*|dba_password.*) d=${k#*.}
+      [[ " ${IA_DLIST[*]} " == *" $d "* ]] || e+=("line ${IA_INL[$k]}: $k: $d is not one of the databases of this work (${IA_DLIST[*]}).") ;;
+    esac
+  done
+  ! ia_in_errors "${e[@]}"
+}
+# ia_in_node <ex|new> <index>: the values of a node that the file gives (shown), the others in IA_MISS to be asked
+ia_in_node() {
+  local k=$1 i=$2 r="" h p u t=() m=""
+  if [ "$k" = ex ]; then IFS=: read -r h p u <<< "${IA_EX[$i]}"; else IFS=: read -r r h p u <<< "${IA_NEW[$i]}"; fi
+  if [ "$k" = new ]; then if ia_in "node.$h.role"; then r=${IA_IN[node.$h.role]}; t+=("role $r"); else m+=" role"; fi; fi
+  if ia_in "node.$h.port"; then p=${IA_IN[node.$h.port]}; t+=("SSH port $p"); else m+=" port"; fi
+  if ia_in "node.$h.user"; then u=${IA_IN[node.$h.user]}; t+=("OS user $u"); else m+=" user"; fi
+  if ia_in "node.$h.address"; then
+    if [ -n "${IA_IN[node.$h.address]}" ]; then IA_ADDR[$h]=${IA_IN[node.$h.address]}; t+=("IP address ${IA_ADDR[$h]}")
+    else unset "IA_ADDR[$h]"; t+=("no IP address (by host name)"); fi
+  else m+=" addr"; fi
+  if ia_in "node.$h.password"; then IA_PW[$h]=${IA_IN[node.$h.password]}; t+=("the OS password"); fi
+  ia_node_from "$h" "$p" "$u"
+  if [ "$k" = ex ]; then IA_EX[$i]="$h:$p:$u"; else IA_NEW[$i]="$r:$h:$p:$u"; fi
+  [ ${#t[@]} -eq 0 ] || ia_wrap 2 "From the input file: $(printf '%s, ' "${t[@]}" | sed 's/, $//')"
+  IA_MISS=${m# }
+}
 ia_main() {
   local a v s h r p u jd st info rc it f i
   IA_DBARGS=() IA_HS=() IA_EXROLE=()
@@ -3034,16 +3203,25 @@ ia_main() {
           --db) IA_DBS+=("$2") ;;
         esac
         shift 2 ;;
+      --interactive) shift ;;
+      --input-file=*) IA_IF=${1#--input-file=} IA_IFSET=1; shift ;;
+      --input-file) [ $# -ge 2 ] || { ia_err "The option --input-file has no file name. Give it as --input-file=<file>."; return 2; }
+                    IA_IF=$2 IA_IFSET=1; shift 2 ;;
       --job-dir|--ssh-config|--node-script-sha256|--cms-port|--dba-passwords-fd5|--db-accounts-fd5|--abandon-node|--overwrite-changed|--confirm-abandon-unchecked)
         ia_err "The option $1 cannot be used with --interactive. Remove it and run the command again."; return 2 ;;
       *) IA_REST+=("$1"); shift ;;
     esac
   done
   local dbs_given=${#IA_DBS[@]}
+  if [ -n "$IA_IFSET" ]; then
+    ia_read_file "$IA_IF" || return 2
+    ! ia_in db || read -r -a IA_DBS <<< "${IA_IN[db]}"
+  fi
   ia_colors
   echo
   ia_wrap 0 "${C_B}HA nodes$C_0: adds slave and replica nodes to the HA group of this server. If this server does not use HA yet, it is first set up as the HA master." 0
   ia_say "Running on $(uname -n) as $IA_ME."
+  [ -z "$IA_IFSET" ] || ia_wrap 0 "The answers are read from the input file $IA_IF. What it does not give is asked." 0
   ia_stages
 
   # 1 this server
@@ -3076,6 +3254,7 @@ ia_main() {
   if [ "$st" = single ]; then IA_DLIST=("${IA_DBS[@]}"); else mapfile -t IA_DLIST < <(ia_list "$info" ha_db_list); fi
   ia_wrap 2 "These databases will be in HA after the run: ${IA_DLIST[*]}"
   # the primary key check: an account per database, asked once, used by this check and the plan
+  [ -z "$IA_IFSET" ] || ia_in_dbs || return 2
   ia_wrap 2 "HA replicates only tables that have a primary key. A database user can check the tables of each database."
   for s in "${IA_DLIST[@]}"; do ia_ask_pk "$s"; done
   # a database whose check could not log in (pk_check_failed): its user asked again while the user wants
@@ -3100,24 +3279,35 @@ ia_main() {
       IA_EX[$i]="$(ia_get "$it" host)::" IA_EXROLE[$i]=$(ia_get "$it" role)
     done < <(printf '%s' "$info" | ia_jv group_nodes | ia_items)
   fi
+  if [ -n "$IA_IFSET" ]; then
+    v=(); for s in "${IA_EX[@]}"; do v+=("${s%%:*}"); done
+    ia_in_hosts "${v[@]}" || return 2
+  fi
   if [ ${#IA_EX[@]} -eq 0 ]; then
     ia_say "  This server is not in HA yet, so there are no existing nodes. This stage is skipped."
   fi
   for i in "${!IA_EX[@]}"; do
     h=${IA_EX[$i]%%:*}
     echo; ia_say "  $C_B$h${IA_EXROLE[$i]:+ (${IA_EXROLE[$i]})}, existing node $((i + 1)) of ${#IA_EX[@]}$C_0"
-    [ $a = 1 ] || { ia_say "  The next questions are about the existing node $h (${IA_EXROLE[$i]:-node})."; ia_ask_node ex "$i" "port user addr"; }
+    if [ $a = 0 ]; then
+      IA_MISS="port user addr"
+      [ -z "$IA_IFSET" ] || ia_in_node ex "$i"
+      [ -z "$IA_MISS" ] || { ia_say "  The next questions are about the existing node $h (${IA_EXROLE[$i]:-node})."; ia_ask_node ex "$i" "$IA_MISS"; }
+    fi
     ia_go
     ia_check_node ex "$i" || return 1
   done
 
   # 3 new nodes: each one asked about and checked before the next
+  if ia_in new_nodes; then for h in ${IA_IN[new_nodes]}; do IA_NEW+=(":$h::"); done; IA_NEWF=1; fi
   ia_banner 3 "New nodes" "This stage asks for the new nodes one at a time. Each new node is logged in to and checked as soon as it is entered. Nothing is changed."
-  if [ ${#IA_NEW[@]} -gt 0 ]; then   # given with --new: not asked
+  if [ ${#IA_NEW[@]} -gt 0 ]; then   # given with --new or in new_nodes of the input file: not asked (what the file lacks is)
     v=${#IA_NEW[@]}
     for i in "${!IA_NEW[@]}"; do
-      s=${IA_NEW[$i]#*:}
-      echo; ia_say "  $C_B${s%%:*} (${IA_NEW[$i]%%:*}), new node $((i + 1)) of $v$C_0"
+      s=${IA_NEW[$i]#*:} r=${IA_NEW[$i]%%:*}
+      [ -z "$IA_NEWF" ] || r=${IA_IN[node.${s%%:*}.role]:-}
+      echo; ia_say "  $C_B${s%%:*}${r:+ ($r)}, new node $((i + 1)) of $v$C_0"
+      if [ -n "$IA_NEWF" ]; then ia_in_node new "$i"; [ -z "$IA_MISS" ] || ia_ask_node new "$i" "$IA_MISS"; fi
       ia_go
       ia_check_node new "$i"; rc=$?
       [ $rc -ne 1 ] || return 1
@@ -3216,7 +3406,8 @@ ia_main() {
     IA_CONF+=("--${f//_/-}")
   done < <(ia_list "$info" confirm_required)
   while IFS= read -r s; do
-    ia_secret p "  What is the password of the database user dba in $s? Press Enter if dba has no password. (The input is not shown.)"
+    if ia_in "dba_password.$s"; then p=${IA_IN[dba_password.$s]}
+    else ia_secret p "  What is the password of the database user dba in $s? Press Enter if dba has no password. (The input is not shown.)"; fi
     IA_DBA+=("$s" "$p"); p=""
   done < <(ia_list "$info" dba_password_needed)
   ia_yn "  Do you want to run the steps now?" n k || { ia_forget; ia_say "Stopped. Nothing was changed."; return 0; }
