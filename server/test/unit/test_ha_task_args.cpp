@@ -118,8 +118,8 @@ main ()
   expect_args ("{\"db\": [\"demodb\", \"testdb\"]}", "[--db] [demodb] [--db] [testdb]");
   expect_args ("{\"db\": []}", "");
   expect_args ("{\"db\": [\"a\", 2]}", "[--db] [a] [--db] [2]");
-  expect_args ("{\"new\": [\"slave:h2:22:cubrid\"], \"node_ip\": [\"h2=192.168.3.81\"]}",
-	       "[--new] [slave:h2:22:cubrid] [--node-ip] [h2=192.168.3.81]");
+  expect_args ("{\"new\": [\"slave:h2:22:cubrid\"], \"node_ip\": [\"h2=192.0.2.81\"]}",
+	       "[--new] [slave:h2:22:cubrid] [--node-ip] [h2=192.0.2.81]");
   expect_args ("{\"no_start_ha\": true}", "[--no-start-ha]");
   expect_args ("{\"no_start_ha\": false}", "");
   expect_args ("{\"confirm_full_restart\": true, \"auto_rollback\": false, \"db\": [\"d1\"]}",
