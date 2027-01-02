@@ -3197,6 +3197,23 @@ is_param_no (const char *value)
   return uStringEqualIgnoreCase (value, "n") || uStringEqualIgnoreCase (value, "no");
 }
 
+/*
+ * remove_created_dirs () - createdb failed: remove, with everything in them,
+ *   the directories this request created, the last one first. A directory that
+ *   was there before the request is never in `dirs`, as it can hold files of
+ *   the user or of another database.
+ */
+static void
+remove_created_dirs (const std::vector<std::string> &dirs)
+{
+  for (size_t i = dirs.size (); i > 0; i--)
+    {
+      std::string dir = dirs[i - 1];
+
+      uRemoveDir (&dir[0], REMOVE_DIR_FORCED);
+    }
+}
+
 int
 tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 {
@@ -3225,14 +3242,12 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   char cmd_name[CUBRID_CMD_NAME_LEN];
   const char *argv[20];
   int argc = 0;
-  int gen_dir_created, log_dir_created, ext_dir_created;
+  std::vector<std::string> created_dirs;	/* removed if createdb fails */
   char *overwrite_exvol_file = NULL;
 
   targetdir[0] = '\0';
   extvolfile[0] = '\0';
   createdb_err_file[0] = '\0';
-
-  gen_dir_created = log_dir_created = ext_dir_created = 0;
 
   if ((dbname = nv_get_val (req, "dbname")) == NULL)
     {
@@ -3353,7 +3368,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
       else
 	{
-	  gen_dir_created = 1;
+	  created_dirs.push_back (genvolpath);
 	}
     }
 
@@ -3367,7 +3382,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
       else
 	{
-	  log_dir_created = 1;
+	  created_dirs.push_back (logvolpath);
 	}
     }
 
@@ -3435,7 +3450,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 		}
 	      else
 		{
-		  ext_dir_created = 1;
+		  created_dirs.push_back (val[2]);
 		}
 	    }
 	}
@@ -3493,38 +3508,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (read_error_file (createdb_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) < 0)
     {
-      int pos, len, i;
-      char *tn, *tv;
-      char buf[1024], *val[3];
-
-      if ((access (genvolpath, F_OK) == 0) && (gen_dir_created))
-	{
-	  uRemoveDir (genvolpath, REMOVE_DIR_FORCED);
-	}
-      if ((logvolpath != NULL) && (access (logvolpath, F_OK) == 0)
-	  && (log_dir_created))
-	{
-	  uRemoveDir (logvolpath, REMOVE_DIR_FORCED);
-	}
-
-      nv_locate (req, "exvol", &pos, &len);
-      for (i = pos; i < len + pos; ++i)
-	{
-	  nv_lookup (req, i, &tn, &tv);
-	  if (tv == NULL)
-	    {
-	      continue;
-	    }
-	  strcpy_limit (buf, tv, sizeof (buf));
-	  if (string_tokenize2 (buf, val, 3, ';') < 0)
-	    {
-	      continue;
-	    }
-	  if ((access (val[2], F_OK) == 0) && (ext_dir_created))
-	    {
-	      uRemoveDir (val[2], REMOVE_DIR_FORCED);  /* ext vol path */
-	    }
-	}
+      remove_created_dirs (created_dirs);
       unlink (createdb_err_file);
       return ERR_WITH_MSG;
     }
@@ -3532,38 +3516,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (retval < 0)
     {
-      int pos, len, i;
-      char *tn, *tv;
-      char buf[1024], *val[3];
-
-      if (access (genvolpath, F_OK) == 0)
-	{
-	  uRemoveDir (genvolpath, REMOVE_DIR_FORCED);
-	}
-      if (logvolpath != NULL && access (logvolpath, F_OK) == 0)
-	{
-	  uRemoveDir (logvolpath, REMOVE_DIR_FORCED);
-	}
-
-      nv_locate (req, "exvol", &pos, &len);
-      for (i = pos; i < len + pos; ++i)
-	{
-	  nv_lookup (req, i, &tn, &tv);
-	  if (tv == NULL)
-	    {
-	      continue;
-	    }
-	  strcpy_limit (buf, tv, sizeof (buf));
-	  if (string_tokenize2 (buf, val, 3, ';') < 0)
-	    {
-	      continue;
-	    }
-	  if (access (val[2], F_OK) == 0)
-	    {
-	      uRemoveDir (val[2], REMOVE_DIR_FORCED);  /* ext vol path */
-	    }
-	}
-
+      remove_created_dirs (created_dirs);
       sprintf (_dbmt_error, "%s", argv[0]);
       return ERR_SYSTEM_CALL;
     }

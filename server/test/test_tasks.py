@@ -2114,6 +2114,8 @@ CREATEDB_SPEC_TEXT = "# overwritedb fixture\nNAME keep\n"
 # createdb_overwrite_no (CBRD-29375): authtest_exec_both tells that createdb
 # leaves cubrid.conf alone, because the error names extvol.spec. authtest_exvol
 # has an additional volume file.
+# createdb_fail_keep_dirs (CBRD-29375): keep.txt tells whether a failed createdb
+# left the directories that were there before it.
 # createdb_overwrite_create (CBRD-29375): creates overwritedb for real, so
 # cubrid.conf and extvol.spec are regular files, and the additional volume
 # files are empty, because the engine overwrites an empty file but not one that
@@ -2123,6 +2125,8 @@ CREATEDB_DIRS = {"authtest_exec_spec": {"extvol.spec": EXEC_FIXTURE},
                  "authtest_exec_both": {"cubrid.conf": EXEC_FIXTURE,
                                         "extvol.spec": EXEC_FIXTURE},
                  "authtest_exvol": {"authtest_exvol_x001": EXEC_FIXTURE},
+                 "authtest_fail": {"keep.txt": (0o644, "keep\n")},
+                 "authtest_fail_ext": {"keep.txt": (0o644, "keep\n")},
                  "overwritedb": {"cubrid.conf": (0o644, CREATEDB_CONF_TEXT),
                                  "extvol.spec": (0o644, CREATEDB_SPEC_TEXT),
                                  "overwritedb_x001": (0o644, ""),

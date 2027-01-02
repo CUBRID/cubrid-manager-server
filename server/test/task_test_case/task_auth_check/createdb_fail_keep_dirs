@@ -1,0 +1,54 @@
+[
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_faildb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_fail",
+  "logvolpath": "$CUBRID_DATABASES/authtest_fail",
+  "exvol": [
+   {
+    "authtest_fail_x001": "data;1;$CUBRID_DATABASES/authtest_fail/new",
+    "authtest_fail_x002": "data;1;$CUBRID_DATABASES/authtest_fail",
+    "authtest_fail_x003": "data;1;$CUBRID_DATABASES/authtest_fail_ext"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "log_volume_size",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/authtest_fail/keep.txt": "0644",
+   "$CUBRID_DATABASES/authtest_fail_ext/keep.txt": "0644",
+   "$CUBRID_DATABASES/authtest_fail/new": "none"
+  }
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_faildb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_fail/gen",
+  "logvolpath": "$CUBRID_DATABASES/authtest_fail/gen",
+  "exvol": [
+   {
+    "authtest_fail_x001": "data;1;$CUBRID_DATABASES/authtest_fail/new",
+    "authtest_fail_x002": "data;1;$CUBRID_DATABASES/authtest_fail_ext"
+   }
+  ],
+  "test_expect": "failure",
+  "test_note": "log_volume_size",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/authtest_fail/keep.txt": "0644",
+   "$CUBRID_DATABASES/authtest_fail_ext/keep.txt": "0644",
+   "$CUBRID_DATABASES/authtest_fail/gen": "none",
+   "$CUBRID_DATABASES/authtest_fail/new": "none"
+  }
+ }
+]

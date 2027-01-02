@@ -29,6 +29,9 @@ file_exec_createdb,success
 // createdb: cubrid.conf in genvolpath is left alone whatever overwrite_config_file
 // is, and "n" and "no" of overwrite_exvol_file (CBRD-29375)
 createdb_overwrite_no,success
+// createdb that fails removes only the directories it created, not the ones that
+// were there; the engine refuses the log size before it creates a file (CBRD-29375)
+createdb_fail_keep_dirs,success
 // runscript: only a script directly under $CUBRID/conf that only the user CMS
 // runs as and root can change (CBRD-27831); assumes the suite runs as that user
 script_path,success
