@@ -3169,7 +3169,7 @@ exvol_file_exists (nvplist *req, char *_dbmt_error)
  * open_db_dir_file_for_write () - open `path`, a file createdb writes in a
  *   directory the request names, with ut_open_for_content_write (): an
  *   executable file there is refused and left as it is, as the contents
- *   written come from the request and from files a task can write.
+ *   written come from the request.
  *
  *   return: ERR_NO_ERROR with *fp open; ERR_WITH_MSG for an executable file,
  *     the reason in _dbmt_error; ERR_FILE_OPEN_FAIL with `path` in
@@ -3218,7 +3218,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 #if defined(WINDOWS)
   char logvolpath_buf[1024];
 #endif
-  char *overwrite_config_file = NULL;
   char targetdir[PATH_MAX];
   char extvolfile[COMPOSED_PATH_MAX];
   char createdb_err_file[PATH_MAX];
@@ -3228,7 +3227,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   int argc = 0;
   int gen_dir_created, log_dir_created, ext_dir_created;
   char *overwrite_exvol_file = NULL;
-  bool overwrite_config = true;
 
   targetdir[0] = '\0';
   extvolfile[0] = '\0';
@@ -3280,11 +3278,13 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   genvolpath = nv_get_val (req, "genvolpath");
   logvolpath = nv_get_val (req, "logvolpath");
-  overwrite_config_file = nv_get_val (req, "overwrite_config_file");
   overwrite_exvol_file = nv_get_val (req, "overwrite_exvol_file");
 
-  /* a missing overwrite_config_file means yes, for backward compatibility */
-  overwrite_config = !is_param_no (overwrite_config_file);
+  /*
+   * overwrite_config_file is accepted for compatibility and ignored: the
+   * engine reads only $CUBRID/conf/cubrid.conf (or CUBRID_CONF_FILE), so
+   * createdb neither writes nor removes a cubrid.conf in genvolpath.
+   */
 
   if (genvolpath == NULL)
     {
@@ -3383,109 +3383,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
       char errbuf[CM_STRERROR_BUF_LEN];
       sprintf (_dbmt_error, "%s: %s\n", genvolpath, STRERROR_R (errno, errbuf, sizeof (errbuf)));
       return ERR_WITH_MSG;
-    }
-
-  /* copy config file to the directory and update config file */
-  if (overwrite_config)
-    {
-      char strbuf[1024];
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char dstrbuf[COMPOSED_PATH_MAX];
-      int open_err;
-
-#if !defined (DO_NOT_USE_CUBRIDENV)
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/conf/%s", sco.szCubrid,
-		CUBRID_CUBRID_CONF);
-#else
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/%s", CUBRID_CONFDIR,
-		CUBRID_CUBRID_CONF);
-#endif
-      infile = fopen (dstrbuf, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, dstrbuf);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/%s", targetdir, CUBRID_CUBRID_CONF);
-      open_err = open_db_dir_file_for_write (dstrbuf, &outfile, _dbmt_error);
-      if (open_err != ERR_NO_ERROR)
-	{
-	  fclose (infile);
-	  return open_err;
-	}
-
-      while (fgets (strbuf, sizeof (strbuf), infile))
-	{
-	  const char *param;
-
-	  param = "data_buffer_pages";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  param = "media_failure_support";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  param = "max_clients";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  fputs (strbuf, outfile);
-	}
-      fclose (infile);
-      fclose (outfile);
-    }
-
-  /* remove warning out of space message.
-  * judge creation failed if created page size is smaller then
-  * 343 page, write message with volumn expend to error file.
-  */
-  if (0)
-    {
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char oldfilename[PATH_MAX];
-      char newfilename[PATH_MAX];
-      memset (oldfilename, '\0', sizeof (oldfilename));
-      memset (newfilename, '\0', sizeof (newfilename));
-
-      snprintf (oldfilename, PATH_MAX - 1, "%s/%s", targetdir,
-		CUBRID_CUBRID_CONF);
-      infile = fopen (oldfilename, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, oldfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (newfilename, PATH_MAX - 1, "%s/tempcubrid.conf", targetdir);
-      outfile = fopen (newfilename, "w");
-      if (outfile == NULL)
-	{
-	  fclose (infile);
-	  strcpy (_dbmt_error, newfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      fclose (infile);
-      fclose (outfile);
-
-      unlink (oldfilename);
-      rename (newfilename, oldfilename);
     }
 
   /* construct spec file */
@@ -3722,63 +3619,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
    * caller's session, not in conlist.
    */
   dbmt_user_session_set_dblogin (nv_get_val (req, "_TOKEN"), dbname, "dba", "");
-
-  /* restore warn out of space value */
-  if (0)
-    {
-      char strbuf[1024];
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char oldfilename[PATH_MAX];
-      char newfilename[PATH_MAX];
-      memset (oldfilename, '\0', sizeof (oldfilename));
-      memset (newfilename, '\0', sizeof (newfilename));
-
-      snprintf (oldfilename, PATH_MAX - 1, "%s/%s", targetdir,
-		CUBRID_CUBRID_CONF);
-      infile = fopen (oldfilename, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, oldfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (newfilename, PATH_MAX - 1, "%s/tempcubrid.conf", targetdir);
-      outfile = fopen (newfilename, "w");
-      if (outfile == NULL)
-	{
-	  fclose (infile);
-	  strcpy (_dbmt_error, newfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      while (fgets (strbuf, sizeof (strbuf), infile))
-	{
-	  const char *p;
-	  p = "warn_outofspace_factor";
-	  if (!strncmp (strbuf, p, strlen (p)))
-	    {
-	      fprintf (outfile, "%s", p);
-	      continue;
-	    }
-
-	  fputs (strbuf, outfile);
-	}
-      fclose (infile);
-      fclose (outfile);
-
-      unlink (oldfilename);
-      rename (newfilename, oldfilename);
-    }
-
-  /* remove only the cubrid.conf written above */
-  if (overwrite_config)
-    {
-      char strbuf[COMPOSED_PATH_MAX];
-
-      snprintf (strbuf, sizeof (strbuf), "%s/%s", targetdir, CUBRID_CUBRID_CONF);
-      unlink (strbuf);
-    }
 
   if (extvolfile[0] != '\0')
     {
