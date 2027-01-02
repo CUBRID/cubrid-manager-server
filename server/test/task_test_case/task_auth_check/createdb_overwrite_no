@@ -1,0 +1,100 @@
+[
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_exec_bothdb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "exvol": [],
+  "overwrite_config_file": "n",
+  "test_expect": "failure",
+  "test_note": "writing to an executable file is not allowed: $CUBRID_DATABASES/authtest_exec_both/extvol.spec",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/authtest_exec_both/cubrid.conf": "0755"
+  }
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_exec_bothdb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "exvol": [],
+  "overwrite_config_file": "y",
+  "test_expect": "failure",
+  "test_note": "writing to an executable file is not allowed: $CUBRID_DATABASES/authtest_exec_both/extvol.spec",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/authtest_exec_both/cubrid.conf": "0755"
+  }
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_exec_bothdb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exec_both",
+  "exvol": [],
+  "test_expect": "failure",
+  "test_note": "writing to an executable file is not allowed: $CUBRID_DATABASES/authtest_exec_both/extvol.spec",
+  "test_file_mode": {
+   "$CUBRID_DATABASES/authtest_exec_both/cubrid.conf": "0755"
+  }
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_exvoldb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exvol",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exvol",
+  "exvol": [
+   {
+    "authtest_exvol_x001": "data;1;$CUBRID_DATABASES/authtest_exvol"
+   }
+  ],
+  "overwrite_config_file": "n",
+  "overwrite_exvol_file": "n",
+  "test_expect": "failure",
+  "test_note": "ext volume files exists: authtest_exvol_x001"
+ },
+ {
+  "task": "createdb",
+  "token": "",
+  "dbname": "authtest_exvoldb",
+  "numpage": "1",
+  "pagesize": "4096",
+  "logsize": "1",
+  "logpagesize": "4096",
+  "charset": "en_US",
+  "genvolpath": "$CUBRID_DATABASES/authtest_exvol",
+  "logvolpath": "$CUBRID_DATABASES/authtest_exvol",
+  "exvol": [
+   {
+    "authtest_exvol_x001": "data;1;$CUBRID_DATABASES/authtest_exvol"
+   }
+  ],
+  "overwrite_config_file": "n",
+  "overwrite_exvol_file": "NO",
+  "test_expect": "failure",
+  "test_note": "ext volume files exists: authtest_exvol_x001"
+ }
+]

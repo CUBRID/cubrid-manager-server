@@ -3120,10 +3120,56 @@ is_authorized_exvol_paths (nvplist *req, char *_dbmt_error)
 }
 
 /*
+ * exvol_file_exists () - createdb with overwrite_exvol_file "n": whether a
+ *   file is already at PATH/NAME of any extended volume of the "exvol" section
+ *   of `req`. Called after is_authorized_exvol_paths () and before createdb
+ *   creates or writes anything, so that a refused request changes no file.
+ *
+ *   return: true if there is any, with all of their names in _dbmt_error.
+ */
+static bool
+exvol_file_exists (nvplist *req, char *_dbmt_error)
+{
+  int pos, len, i;
+  char *tn, *tv;
+  char buf[1024], *val[3];
+  char vol_path[PATH_MAX];
+  std::string names;
+
+  nv_locate (req, "exvol", &pos, &len);
+  for (i = pos; i < len + pos; ++i)
+    {
+      nv_lookup (req, i, &tn, &tv);
+      if (tn == NULL || tv == NULL)
+	{
+	  continue;
+	}
+      strcpy_limit (buf, tv, sizeof (buf));
+      if (string_tokenize2 (buf, val, 3, ';') < 0)
+	{
+	  continue;		/* skipped by createdb as well */
+	}
+      snprintf (vol_path, sizeof (vol_path), "%s/%s", val[2], tn);
+      if (access (vol_path, F_OK) == 0)
+	{
+	  names += names.empty () ? "" : ", ";
+	  names += tn;
+	}
+    }
+
+  if (names.empty ())
+    {
+      return false;
+    }
+  snprintf (_dbmt_error, DBMT_ERROR_MSG_SIZE, "ext volume files exists: %s", names.c_str ());
+  return true;
+}
+
+/*
  * open_db_dir_file_for_write () - open `path`, a file createdb writes in a
  *   directory the request names, with ut_open_for_content_write (): an
  *   executable file there is refused and left as it is, as the contents
- *   written come from the request and from files a task can write.
+ *   written come from the request.
  *
  *   return: ERR_NO_ERROR with *fp open; ERR_WITH_MSG for an executable file,
  *     the reason in _dbmt_error; ERR_FILE_OPEN_FAIL with `path` in
@@ -3141,6 +3187,30 @@ open_db_dir_file_for_write (const char *path, FILE **fp, char *_dbmt_error)
     default:
       strcpy_limit (_dbmt_error, path, DBMT_ERROR_MSG_SIZE);
       return ERR_FILE_OPEN_FAIL;
+    }
+}
+
+/* "n" or "no", ignoring case; false if the parameter is missing */
+static bool
+is_param_no (const char *value)
+{
+  return uStringEqualIgnoreCase (value, "n") || uStringEqualIgnoreCase (value, "no");
+}
+
+/*
+ * remove_created_dirs () - createdb failed: remove, with everything in them,
+ *   the directories this request created, the last one first. A directory that
+ *   was there before the request is never in `dirs`, as it can hold files of
+ *   the user or of another database.
+ */
+static void
+remove_created_dirs (const std::vector<std::string> &dirs)
+{
+  for (size_t i = dirs.size (); i > 0; i--)
+    {
+      std::string dir = dirs[i - 1];
+
+      uRemoveDir (&dir[0], REMOVE_DIR_FORCED);
     }
 }
 
@@ -3165,7 +3235,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 #if defined(WINDOWS)
   char logvolpath_buf[1024];
 #endif
-  char *overwrite_config_file = NULL;
   char targetdir[PATH_MAX];
   char extvolfile[COMPOSED_PATH_MAX];
   char createdb_err_file[PATH_MAX];
@@ -3173,16 +3242,12 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
   char cmd_name[CUBRID_CMD_NAME_LEN];
   const char *argv[20];
   int argc = 0;
-  int gen_dir_created, log_dir_created, ext_dir_created;
+  std::vector<std::string> created_dirs;	/* removed if createdb fails */
   char *overwrite_exvol_file = NULL;
-  bool donot_overwrite_exvol = false;
-  bool extvol_file_exists = false;
 
   targetdir[0] = '\0';
   extvolfile[0] = '\0';
   createdb_err_file[0] = '\0';
-
-  gen_dir_created = log_dir_created = ext_dir_created = 0;
 
   if ((dbname = nv_get_val (req, "dbname")) == NULL)
     {
@@ -3228,13 +3293,13 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   genvolpath = nv_get_val (req, "genvolpath");
   logvolpath = nv_get_val (req, "logvolpath");
-  overwrite_config_file = nv_get_val (req, "overwrite_config_file");
   overwrite_exvol_file = nv_get_val (req, "overwrite_exvol_file");
 
-  if (overwrite_exvol_file != NULL && strcasecmp (overwrite_exvol_file, "no") == 0)
-    {
-      donot_overwrite_exvol = true;
-    }
+  /*
+   * overwrite_config_file is accepted for compatibility and ignored: the
+   * engine reads only $CUBRID/conf/cubrid.conf (or CUBRID_CONF_FILE), so
+   * createdb neither writes nor removes a cubrid.conf in genvolpath.
+   */
 
   if (genvolpath == NULL)
     {
@@ -3279,6 +3344,12 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
       return ERR_WITH_MSG;
     }
 
+  /* before any directory or file is created or written */
+  if (is_param_no (overwrite_exvol_file) && exvol_file_exists (req, _dbmt_error))
+    {
+      return ERR_WITH_MSG;
+    }
+
   /* caculate dbvolsize & logvolsize */
   snprintf (dbvolsize, sizeof (dbvolsize) - 1, "%lldB",
 	    ((long long) atoi (dbpagesize) * (long long) atoi (dbpagenum)));
@@ -3297,7 +3368,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
       else
 	{
-	  gen_dir_created = 1;
+	  created_dirs.push_back (genvolpath);
 	}
     }
 
@@ -3311,7 +3382,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 	}
       else
 	{
-	  log_dir_created = 1;
+	  created_dirs.push_back (logvolpath);
 	}
     }
 
@@ -3329,110 +3400,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
       return ERR_WITH_MSG;
     }
 
-  /* copy config file to the directory and update config file */
-  if ((overwrite_config_file == NULL)    /* for backword compatibility */
-      || (strcasecmp (overwrite_config_file, "NO") != 0))
-    {
-      char strbuf[1024];
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char dstrbuf[COMPOSED_PATH_MAX];
-      int open_err;
-
-#if !defined (DO_NOT_USE_CUBRIDENV)
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/conf/%s", sco.szCubrid,
-		CUBRID_CUBRID_CONF);
-#else
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/%s", CUBRID_CONFDIR,
-		CUBRID_CUBRID_CONF);
-#endif
-      infile = fopen (dstrbuf, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, dstrbuf);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (dstrbuf, sizeof (dstrbuf), "%s/%s", targetdir, CUBRID_CUBRID_CONF);
-      open_err = open_db_dir_file_for_write (dstrbuf, &outfile, _dbmt_error);
-      if (open_err != ERR_NO_ERROR)
-	{
-	  fclose (infile);
-	  return open_err;
-	}
-
-      while (fgets (strbuf, sizeof (strbuf), infile))
-	{
-	  const char *param;
-
-	  param = "data_buffer_pages";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  param = "media_failure_support";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  param = "max_clients";
-	  if (!strncmp (strbuf, param, strlen (param))
-	      && nv_get_val (req, param))
-	    {
-	      fprintf (outfile, "%s=%s\n", param, nv_get_val (req, param));
-	      continue;
-	    }
-
-	  fputs (strbuf, outfile);
-	}
-      fclose (infile);
-      fclose (outfile);
-    }
-
-  /* remove warning out of space message.
-  * judge creation failed if created page size is smaller then
-  * 343 page, write message with volumn expend to error file.
-  */
-  if (0)
-    {
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char oldfilename[PATH_MAX];
-      char newfilename[PATH_MAX];
-      memset (oldfilename, '\0', sizeof (oldfilename));
-      memset (newfilename, '\0', sizeof (newfilename));
-
-      snprintf (oldfilename, PATH_MAX - 1, "%s/%s", targetdir,
-		CUBRID_CUBRID_CONF);
-      infile = fopen (oldfilename, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, oldfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (newfilename, PATH_MAX - 1, "%s/tempcubrid.conf", targetdir);
-      outfile = fopen (newfilename, "w");
-      if (outfile == NULL)
-	{
-	  fclose (infile);
-	  strcpy (_dbmt_error, newfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      fclose (infile);
-      fclose (outfile);
-
-      unlink (oldfilename);
-      rename (newfilename, oldfilename);
-    }
-
   /* construct spec file */
   if (1)
     {
@@ -3443,7 +3410,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 #if defined(WINDOWS)
       char val2_buf[1024];
 #endif
-      char extvol_path[PATH_MAX];
       int open_err;
 
       snprintf (extvolfile, sizeof (extvolfile), "%s/extvol.spec", targetdir);
@@ -3484,33 +3450,12 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 		}
 	      else
 		{
-		  ext_dir_created = 1;
-		}
-	    }
-
-	  snprintf (extvol_path, PATH_MAX - 1, "%s/%s", val[2], tn);
-
-	  if (donot_overwrite_exvol && access (extvol_path, F_OK) == 0)
-	    {
-	      if (!extvol_file_exists)
-		{
-		  sprintf (_dbmt_error, "ext volume files exists: %s", tn);
-		  extvol_file_exists = true;
-		}
-	      else
-		{
-		  strcat (_dbmt_error, ", ");
-		  strcat (_dbmt_error, tn);
+		  created_dirs.push_back (val[2]);
 		}
 	    }
 	}
 
       fclose (outfile);
-    }
-
-  if (extvol_file_exists)
-    {
-      return ERR_WITH_MSG;
     }
 
   /* construct command */
@@ -3563,38 +3508,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (read_error_file (createdb_err_file, _dbmt_error, DBMT_ERROR_MSG_SIZE) < 0)
     {
-      int pos, len, i;
-      char *tn, *tv;
-      char buf[1024], *val[3];
-
-      if ((access (genvolpath, F_OK) == 0) && (gen_dir_created))
-	{
-	  uRemoveDir (genvolpath, REMOVE_DIR_FORCED);
-	}
-      if ((logvolpath != NULL) && (access (logvolpath, F_OK) == 0)
-	  && (log_dir_created))
-	{
-	  uRemoveDir (logvolpath, REMOVE_DIR_FORCED);
-	}
-
-      nv_locate (req, "exvol", &pos, &len);
-      for (i = pos; i < len + pos; ++i)
-	{
-	  nv_lookup (req, i, &tn, &tv);
-	  if (tv == NULL)
-	    {
-	      continue;
-	    }
-	  strcpy_limit (buf, tv, sizeof (buf));
-	  if (string_tokenize2 (buf, val, 3, ';') < 0)
-	    {
-	      continue;
-	    }
-	  if ((access (val[2], F_OK) == 0) && (ext_dir_created))
-	    {
-	      uRemoveDir (val[2], REMOVE_DIR_FORCED);  /* ext vol path */
-	    }
-	}
+      remove_created_dirs (created_dirs);
       unlink (createdb_err_file);
       return ERR_WITH_MSG;
     }
@@ -3602,38 +3516,7 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
 
   if (retval < 0)
     {
-      int pos, len, i;
-      char *tn, *tv;
-      char buf[1024], *val[3];
-
-      if (access (genvolpath, F_OK) == 0)
-	{
-	  uRemoveDir (genvolpath, REMOVE_DIR_FORCED);
-	}
-      if (logvolpath != NULL && access (logvolpath, F_OK) == 0)
-	{
-	  uRemoveDir (logvolpath, REMOVE_DIR_FORCED);
-	}
-
-      nv_locate (req, "exvol", &pos, &len);
-      for (i = pos; i < len + pos; ++i)
-	{
-	  nv_lookup (req, i, &tn, &tv);
-	  if (tv == NULL)
-	    {
-	      continue;
-	    }
-	  strcpy_limit (buf, tv, sizeof (buf));
-	  if (string_tokenize2 (buf, val, 3, ';') < 0)
-	    {
-	      continue;
-	    }
-	  if (access (val[2], F_OK) == 0)
-	    {
-	      uRemoveDir (val[2], REMOVE_DIR_FORCED);  /* ext vol path */
-	    }
-	}
-
+      remove_created_dirs (created_dirs);
       sprintf (_dbmt_error, "%s", argv[0]);
       return ERR_SYSTEM_CALL;
     }
@@ -3689,63 +3572,6 @@ tsCreateDB (nvplist *req, nvplist *res, char *_dbmt_error)
    * caller's session, not in conlist.
    */
   dbmt_user_session_set_dblogin (nv_get_val (req, "_TOKEN"), dbname, "dba", "");
-
-  /* restore warn out of space value */
-  if (0)
-    {
-      char strbuf[1024];
-      FILE *infile = NULL;
-      FILE *outfile = NULL;
-      char oldfilename[PATH_MAX];
-      char newfilename[PATH_MAX];
-      memset (oldfilename, '\0', sizeof (oldfilename));
-      memset (newfilename, '\0', sizeof (newfilename));
-
-      snprintf (oldfilename, PATH_MAX - 1, "%s/%s", targetdir,
-		CUBRID_CUBRID_CONF);
-      infile = fopen (oldfilename, "r");
-      if (infile == NULL)
-	{
-	  strcpy (_dbmt_error, oldfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      snprintf (newfilename, PATH_MAX - 1, "%s/tempcubrid.conf", targetdir);
-      outfile = fopen (newfilename, "w");
-      if (outfile == NULL)
-	{
-	  fclose (infile);
-	  strcpy (_dbmt_error, newfilename);
-	  return ERR_FILE_OPEN_FAIL;
-	}
-
-      while (fgets (strbuf, sizeof (strbuf), infile))
-	{
-	  const char *p;
-	  p = "warn_outofspace_factor";
-	  if (!strncmp (strbuf, p, strlen (p)))
-	    {
-	      fprintf (outfile, "%s", p);
-	      continue;
-	    }
-
-	  fputs (strbuf, outfile);
-	}
-      fclose (infile);
-      fclose (outfile);
-
-      unlink (oldfilename);
-      rename (newfilename, oldfilename);
-    }
-
-  if ((overwrite_config_file == NULL)    /* for backward compatibility */
-      || (strcasecmp (overwrite_config_file, "NO") != 0))
-    {
-      char strbuf[COMPOSED_PATH_MAX];
-
-      snprintf (strbuf, sizeof (strbuf), "%s/%s", targetdir, CUBRID_CUBRID_CONF);
-      unlink (strbuf);
-    }
 
   if (extvolfile[0] != '\0')
     {

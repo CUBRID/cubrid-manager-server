@@ -147,7 +147,7 @@ server/test/
    - `remove_exec_write_files()`로 `file_exec_*` 케이스의 파일 정리 (4.8 참고)
    - `remove_script_files()`로 `runscript` 스크립트와 `script_path` 케이스의 파일 정리 (4.8 참고)
    - `remove_copy_dirs()`로 `file_exec_copy` 케이스의 디렉터리 정리 (4.8 참고)
-   - `remove_createdb_dirs()`로 `file_exec_createdb` 케이스의 디렉터리 정리 (4.8 참고)
+   - `remove_createdb_dirs()`로 `file_exec_createdb`, `createdb_overwrite_no`, `createdb_fail_keep_dirs`, `createdb_overwrite_create` 케이스의 디렉터리 정리 (4.8, 5.2 참고)
    - 마지막의 `clean_env()`와 같은 일을 **시작 시점에 먼저** 한 번 더 한다.
      `SIGKILL`로 죽은 실행은 `finally`에 도달하지 못해 잔재를 남기는데, 그것이
      다음 실행까지 번지지 않게 하려는 것이다.
@@ -187,8 +187,8 @@ server/test/
      쓰기 가능, 바깥을 가리키는 링크, 하위 디렉터리), `$CUBRID/tmp`, `$CUBRID_DATABASES`에 만든다 (4.8 참고)
    - `make_copy_dirs()`가 `file_exec_copy` 케이스의 복사 원본과 실행 파일이 있는 대상 디렉터리를
      `$CUBRID/tmp`에 만든다 (4.8 참고)
-   - `make_createdb_dirs()`가 `file_exec_createdb` 케이스의 실행 가능한 `cubrid.conf`, `extvol.spec`이 든
-     디렉터리를 `$CUBRID_DATABASES`에 만든다 (4.8 참고)
+   - `make_createdb_dirs()`가 `file_exec_createdb`, `createdb_overwrite_no`, `createdb_fail_keep_dirs`, `createdb_overwrite_create` 케이스의 `cubrid.conf`, `extvol.spec`, 추가 볼륨 파일, `keep.txt`가 든
+     디렉터리를 `$CUBRID_DATABASES`에 만든다 (4.8, 5.2 참고)
    - 중단된 실행이 남긴 dbmt 사용자 `yifan`을 best-effort로 제거
    - `wait_for_mon_data()`가 첫 모니터링 수집이 끝날 때까지 대기
      (그 전에는 `vol_mon`이 없어 `set_mon_interval`이 실패한다)
@@ -731,7 +731,9 @@ python3 test_tasks.py --dump <name> [<name> ...]
 | `file_exec_write` | admin | `writeandsaveconf`가 실행 권한이 있는 기존 파일(0755, 0700, 그리고 owner·group·others 비트 하나씩만 있는 0744·0654·0645)과 실행 파일을 가리키는 심볼릭 링크를 `writing to an executable file is not allowed`로 거부하고, 파일의 내용(`viewlog`)과 모드(`test_file_mode`)가 그대로임. 실행 권한이 없는 기존 파일(0640)은 쓰이고 모드가 유지되며, 새 파일은 0644로 만들어짐. 새 파일의 모드는 CMS의 umask가 022(기본)라고 전제한다. umask 0에서 실행 권한 없이 만들어지는 것은 단위 테스트(`unit/test_file_write`)가 확인한다. 거부된 요청은 백업(`.bak`)을 만들지 않고, 0640 파일의 새 백업은 0640에 원래 내용을 가짐. 파일은 `build_env()`가 `$CUBRID/tmp`에 만든다(CBRD-27831) |
 | `file_exec_backup` | admin | 실행 권한이 없는 파일(0640)이라도 그 백업 `<file>.bak`이 실행 파일(0755)이면 `writeandsaveconf`가 백업 경로를 담은 `writing to an executable file is not allowed: <file>.bak`로 거부하고, 파일과 백업의 내용·모드가 그대로임(CBRD-27831) |
 | `file_exec_copy` | admin | `copyfolder`가 대상 디렉터리의 실행 파일(0755 `job.sh`)을 덮어쓰지 않고 `writing to an executable file is not allowed: <file>`로 실패하며, 그 파일의 내용·모드가 그대로임. 실행 파일(0755)을 새 위치로 복사하면 실행 비트가 빠진 0644가 되고(원본은 0755 그대로), 일반 파일은 기존처럼 복사됨. 새 복사본의 모드는 CMS의 umask가 022(기본)라고 전제한다(CBRD-27831) |
-| `file_exec_createdb` | admin | `createdb`가 `genvolpath`의 실행 가능한 `cubrid.conf`(0755)와, `overwrite_config_file: NO`일 때 실행 가능한 `extvol.spec`(0755)에 쓰지 않고 `writing to an executable file is not allowed: <file>`로 실패하며, 파일의 내용·모드가 그대로임. 디렉터리는 `build_env()`가 `$CUBRID_DATABASES`에 만든다. `numpage`·`logsize` 1이라 회귀해도 DB가 만들어지지 않음(CBRD-27831) |
+| `file_exec_createdb` | admin | `createdb`가 `genvolpath`의 실행 가능한 `extvol.spec`(0755)에 쓰지 않고 `writing to an executable file is not allowed: <file>`로 실패하며, 파일의 내용·모드가 그대로임. 디렉터리는 `build_env()`가 `$CUBRID_DATABASES`에 만든다. `numpage`·`logsize` 1이라 회귀해도 DB가 만들어지지 않음(CBRD-27831) |
+| `createdb_overwrite_no` | admin | `overwrite_config_file`이 `n`, `y`이거나 생략되어도 `createdb`가 `genvolpath`의 `cubrid.conf`를 건드리지 않음(둘 다 실행 파일인데 오류가 `extvol.spec`을 가리킴). `overwrite_exvol_file`이 `n`·`NO`이면 이미 있는 추가 볼륨 파일 때문에 실패함. 디렉터리는 `build_env()`가 만들고, 모두 DB 생성 전에 실패함. 생성에 성공하는 경우는 `task_result_check`의 `createdb_overwrite_create`가 확인함(5.2 참고)(CBRD-29375) |
+| `createdb_fail_keep_dirs` | admin | `createdb`가 실패하면 이번 요청이 만든 디렉터리만 지우고, 원래 있던 디렉터리는 그 안의 파일(`keep.txt`)과 함께 남김. 추가 볼륨 하나는 새 디렉터리, 나머지는 기존 `genvolpath`와 다른 기존 디렉터리를 가리키는 요청과, `genvolpath`도 새 디렉터리인 요청을 보낸다. `logsize` 1이 로그 볼륨의 최소 크기보다 작아 엔진이 파일을 만들기 전에 거부한다(오류가 `log_volume_size`를 가리킴). 디렉터리는 `build_env()`가 만든다(CBRD-29375) |
 | `file_exec_private` | admin | `writeprivatedata`(`confname: ../../tmp/...`)가 `file_exec_write`와 같은 실행 파일과 링크를 거부하고 내용·모드가 그대로임. 실행 권한이 없는 파일(0600)은 쓰이고 모드가 유지되며, 새 파일은 0644로 만들어짐(CBRD-27831) |
 | `script_path` | admin | `runscript`가 `$CUBRID/conf` 바로 아래의 0700 스크립트는 실행하고, 하위 디렉터리·`$CUBRID/tmp`·`$CUBRID_DATABASES`·`$CUBRID/bin`의 파일과 바깥을 가리키는 `$CUBRID/conf` 안의 링크(`only a script directly under`), 디렉터리(`not a regular file`), 없는 파일, group·others 쓰기 가능(0775, 0757) 스크립트를 사유별 문구로 거부. `writeandsaveconf`로 `$CUBRID/conf`에 만든 스크립트는 0644라 `the script is not executable`로 거부. 다른 소유자와 `$CUBRID/conf` 디렉터리 검사는 대상 서버를 바꿔야 해서 단위 테스트(`unit/test_script_path`)가 확인한다. 러너가 CMS와 같은 사용자로 돌고, `$CUBRID/conf`와 그 위의 디렉터리가 CMS 사용자나 root 소유이며 group/others 쓰기 권한이 없다고(sticky bit는 예외) 전제한다. `runscript`는 디버그 빌드 전용이라 요청마다 `test_debug_only`가 있고, release 빌드(CI)에서는 모두 `Undefined request - runscript`로 실패해야 통과한다(CBRD-27831) |
 | `file_cubrid_bin` | admin | `writeandsaveconf`·`writeprivatedata`·`copyfolder`(dest)로 `$CUBRID/bin` 아래에 쓰지 못하고, `resetlog`·`removelog`로 비우거나 지우지 못함. 회귀해도 bin 아래 파일이 생기거나 지워지지 않도록 없는 경로를 쓴다 |
@@ -993,6 +995,15 @@ task_test_case/task_status_check/unloaddb_optional  # as-dba 등 선택 파라�
 상태를 만드는 task는 자기 DB를 따로 쓴다. `createdb_optional` / `loaddb_optional`은
 `optionaldb`를 만들어 쓰고 `deletedb_for_optional`로 지운다. 새 DB 이름은
 `TEST_DBS`에 추가해야 중단된 실행의 잔재가 다음 실행에서 정리된다.
+
+`createdb_overwrite_create`는 한 케이스 안에서 `overwritedb`를 세 번 만들고 지운다.
+`overwrite_config_file`이 `n`, `y`이거나 생략되었을 때 모두 생성에 성공한 뒤에도 `genvolpath`의 일반 파일
+`cubrid.conf`(0644)가 내용까지 그대로인지, `overwrite_exvol_file`이 `y`이거나 생략되면
+이미 있는 추가 볼륨 파일이 생성을 막지 않는지 확인한다(CBRD-29375). 그보다 먼저
+`overwrite_exvol_file`이 `n`이라 거절된 요청이 이미 있는 `cubrid.conf`와 `extvol.spec`의
+내용을 바꾸지 않고, 다른 추가 볼륨의 새 디렉터리도 만들지 않는지 확인한다. 이미 있는 볼륨 파일은
+`build_env()`가 만드는 빈 파일이다. 엔진은 빈 파일은 덮어쓰지만, CUBRID 볼륨이 아닌
+내용이 든 파일이면 생성을 거부한다.
 
 적용할 수 없는 값은 이 목록의 다른 케이스처럼 `"none"`으로 채워 키 자체는 보낸다
 (예: `loaddb_optional`의 `trigger`, `schema-file-list` — demodb 덤프에는 해당 파일이 없다).
